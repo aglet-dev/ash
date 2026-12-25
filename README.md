@@ -26,8 +26,9 @@ test result: ok. 12 passed; 0 failed
   `cd` inside a command changes nothing for the next, and the output says where the command has
   run. Several directories run at the same time, and their outputs never mix.
 - **Long output costs little.** Of a failure, the lines that look like errors are shown with
-  what belongs to them, wherever they are. The whole output stays in a log, so nothing has to
-  run twice.
+  what belongs to them, wherever they are, and every failed test by its name. Tests that have
+  passed and warnings of the same kind are only counted. The whole output stays in a log, so nothing
+  has to run twice.
 - **What repeats is not repeated.** If the same command fails again, only the failures that are
   new or different are shown, and one line for each of the others.
 - **Several steps are one call.** A script in JavaScript runs commands, looks at their results
@@ -39,9 +40,8 @@ test result: ok. 12 passed; 0 failed
 - **Command lines have one meaning.** `ash` reads `&&`, `|` and `>` by itself. What it does
   not know, it refuses instead of guessing.
 
-**Status: in development.** Five of six parts are done: running commands, sessions, jobs in the
-background, commands that run again, and scripts. There is no release yet, and options may still
-change. [REQ.md](REQ.md) (in Chinese) has the whole plan.
+**Status: in development.** All of this works, but options may still change before version 1.0.
+[REQ.md](REQ.md) (in Chinese) has the whole plan.
 
 **The only supported platform is macOS on Apple silicon (arm64).** The others come later.
 It is developed on Linux, where it works too, but nobody promises that. The code for Windows is
@@ -144,7 +144,7 @@ backslash before a letter stays, so that `.\build.cmd` works.
 | `--stdin` | Let the command read the input of `ash` |
 | `--session ID` | Use this session |
 | `--full` | Show the output even if it is mostly that of the last time |
-| `--raw` | Print the output as it came |
+| `--raw` | Print the output as it came, except for values from `--env-file` |
 | `--json` | One JSON object |
 
 | Exit code | Meaning |
@@ -157,8 +157,8 @@ backslash before a letter stays, so that `.\build.cmd` works.
 | 128 + N | Ended by signal N |
 
 These variables take the place of options: `ASH_SESSION`, `ASH_DETACH_AFTER`,
-`ASH_JOB_TIMEOUT`, `ASH_CONCURRENCY`, `ASH_MAX_CHARS`, `ASH_MAX_TOTAL_CHARS` and `ASH_DIFF`,
-which is `on` or `off`. With `--detach-after off`, the time limit is 110 seconds or
+`ASH_JOB_TIMEOUT`, `ASH_CONCURRENCY`, `ASH_MAX_CHARS`, `ASH_MAX_TOTAL_CHARS`, and `ASH_DIFF` and
+`ASH_STATS`, which are `on` or `off`. With `--detach-after off`, the time limit is 110 seconds or
 `ASH_TIMEOUT`, so that `ash` is faster than the 120 seconds of many hosts.
 
 ### Variables from a file
@@ -168,8 +168,17 @@ ash run --env-file .env -- cargo test
 ash use ./api --env-file .env
 ```
 
-Only the path is recorded, and the file is read at each start. The values are in no record and in
-no output of `ash`. But what the command itself prints is shown and logged. Of two values, that
+Only the path is recorded, and the file is read at each start. The values are in no record. If a
+command prints one, `ash` shows `***` in its place, also in what a script of `ash eval` returns and
+with `--raw`. This is against accidents, and no protection against somebody who wants to see them:
+
+- A value of less than 8 characters is shown, such as a port, and so are common words like
+  `production`, paths that exist, and addresses of this machine without a login.
+- A value that is encoded, split or cut is not recognised, nor one that the file does not have any more.
+- What you type as `KEY=VALUE` or with `--env` is not hidden.
+- The log on your machine has the output as it was. Scripts get the real values from `ash.run`.
+
+Of two values, that
 of `KEY=VALUE` before the command counts, then that of its `--env-file`, then `--env` of `ash use`
 and `ash bind`, their `--env-file`, and then what `ash` itself has. `ash skills run` lists the forms
 that such a file can have. What programs read in different ways, such as a `$` without quotes, is
@@ -198,7 +207,7 @@ New is every failure that says something else than before. Only line numbers, ti
 numbers of threads, temporary paths and the order do not count. A failure that is missing may be
 fixed, or a build may have broken off before it, so `ash` does not call it fixed. Each report
 stands for itself: it names all failures that are left. It is only used if it is shorter than
-the usual output, and never with `--json`, `--raw` or `--full`.
+the usual output, or short and less than the command has printed, and never with `--json`, `--raw` or `--full`.
 
 ## In the background
 
@@ -338,6 +347,29 @@ Errors are found by [ard](https://github.com/aglet-dev/ard), with the rules of `
 --log`. There is no common form for errors, so it can miss some. If it finds none in a failure,
 `ash` says so.
 
+## What it saves
+
+```sh
+ash stats
+```
+
+It adds up how many bytes commands have printed, and how many of them `ash` has shown with its own
+lines. Only these numbers are kept, by day and command, in one small file on your machine. It has no
+command and no output, and `ash` sends nothing anywhere. `ASH_STATS=off` keeps none.
+
+These are the characters shown of some real logs with the usual limits:
+
+| Log | Printed | Shown |
+| :-- | --: | --: |
+| `cargo test`, 2 of 500 tests failed | 28,508 | 1,133 |
+| `cargo clippy`, 125 warnings of 5 kinds | 42,855 | 3,232 |
+| `ruff check`, 60 findings | 4,220 | 949 |
+| `cargo check`, 2 errors after 54 crates | 2,869 | 1,317 |
+| `cargo test`, 12 of 60 tests failed | 4,404 | 3,109 |
+| `vitest`, 15 of 30 tests failed | 6,101 | 6,141 |
+
+The last one has little else than failures, so all of it is shown, and the first line of `ash` is on top.
+
 ## What is ended, and what is not
 
 Each command runs under a small process of its own, the supervisor, which ends with it. After
@@ -349,7 +381,11 @@ the time limit, all processes of the command are asked to end, and killed 2 seco
   so, `ash status` lists it, and `ash stop`, `ash end` or the end of the session by time ends it.
 - If the supervisor of a job in the background is killed with SIGKILL, the job goes on without
   one. `ash status` lists it as `lost`, and `ash stop` ends it.
-- A process that starts a session of its own, as daemons do, is out of reach.
+- A daemon starts a session of its own, as that of Gradle does. `ash` finds it by the variable
+  `ASH_RUN`, which every process of a command inherits, and treats it in the same way. A daemon that ran
+  before is left alone. `env -u ASH_RUN tmux` starts something that has to outlive the session.
+- A process that clears its variables, or a program of macOS itself, is out of reach once it has left
+  the command.
 
 ## Developing
 
@@ -358,7 +394,8 @@ cargo test
 cargo test --release --test performance -- --ignored --nocapture
 ```
 
-`tests/tools.rs` needs `ard` and `aed` on `PATH`.
+`tests/tools.rs` needs `ard` and `aed` on `PATH`. A real build with Gradle takes `gradle` and a JDK:
+`cargo test --test gradle -- --ignored --nocapture`.
 
 A log is read with the code in `vendor/ard`, a submodule. After an update of it, run the tests
 again: `tests/output.rs` compares the errors that both find.
@@ -366,6 +403,9 @@ again: `tests/output.rs` compares the errors that both find.
 After a change of `Cargo.lock`, run `tools/notices.py`, which writes `THIRD-PARTY-LICENSES`.
 
 ## License
+
+To count tests that have passed, to group warnings, never to print more than the command, and to add up what
+was saved are ideas of [rtk](https://github.com/rtk-ai/rtk). None of its code is in here.
 
 [MIT](LICENSE). [THIRD-PARTY-LICENSES](THIRD-PARTY-LICENSES) has the licenses of the code by others
 that the program contains.

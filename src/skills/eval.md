@@ -60,9 +60,10 @@ What the script returns is printed as JSON, or else what it has written with `co
   column }`, also titles and summaries. `moreErrors` counts the others. `file` is `null` unless the
   form is clear and the file is there, so use `errors.filter(e => e.file)`. Only `code` tells
   whether it was a success. `logLine` is for `ash log RUN:LINE`.
+- Values from files with variables reach the script, but what it returns or prints has `***` instead.
 - `input` is a string that the command reads. It is not kept, so it can hold a secret.
-- With `detachAfterMs`, a command that takes longer goes on in the background, also after the
-  script: `status` is `'detached'` and `jobId` its name.
+- With `detachAfterMs`, a command that takes longer goes on in the background: `status` is
+  `'detached'` and `jobId` its name.
 - 4 commands run at the same time, or as many as `-j` says. The others wait.
 
 ## Find, change, test
@@ -106,7 +107,7 @@ If you know the change already, the second one is enough. `aed skills apply` exp
   nothing was written, `error.data.problems` has every edit that did not fit, and
   `ash.aed(error.data.retry, { input })` takes only the correction.
 - If an answer was cut short, it has `truncated: true` and `next`: `ash.ard(data.next)` has more.
-- `String.raw` keeps every backslash. For a text with a backtick or `${`, call `aed apply` itself.
+- `String.raw` keeps every backslash. For a backtick or `${`, call `aed apply` itself.
 - Changes stay if the script fails later. `aed undo` takes them back.
 
 ## A server for a test
@@ -128,7 +129,7 @@ jobs, use `Promise.race` with `ash.wait`: the others go on.
 - The exit code is 0 even if commands have failed. To fail, `throw new Error('...')`: 1 stands for
   any error in the script. 125 is `ash` itself.
 - A result longer than `--max-chars` is cut, and the path of a file with all of it is printed.
-- Lines that start with `[ash]` go to standard error, so the result can go to another program.
+- Lines that start with `[ash]` go to standard error.
 
 ## Arguments and options
 

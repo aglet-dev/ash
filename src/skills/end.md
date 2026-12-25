@@ -22,7 +22,7 @@ ash end --keep-logs      # but keep the logs of runs that have failed
 - With `--keep-logs`, it prints the folder that has the logs. They are deleted after 7 days.
 - If there is nothing to end, that is no error.
 
-A process that has moved to a session of its own, as daemons do, is out of reach.
+A daemon that a command has started, such as that of Gradle, ends too. One that was there before stays.
 
 ## Arguments and options
 

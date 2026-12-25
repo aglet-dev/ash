@@ -30,6 +30,7 @@ have succeeded, and one that still runs.
 - Lines are shown without colours, and of a progress bar only the last state.
 - `ash log 12:22-` goes on to the end. If the lines do not fit in `--max-chars`, the last
   line has the command that continues.
+- Values from files with variables are shown as `***`.
 - `ash log 12 --raw` prints the log as the command has written it, without any limit. To
   search in it, use `ash log 12 --raw | grep PATTERN`.
 - The exit code is 0 if there is such a log, whatever the result of the command was, and 125

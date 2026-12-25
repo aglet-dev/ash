@@ -115,7 +115,7 @@ impl Drop for Project {
     }
 }
 
-/// Criterion 52
+/// Criterion 55
 #[test]
 #[ignore = "needs gradle, a JDK and the network"]
 fn builds_of_gradle_and_their_daemon() {

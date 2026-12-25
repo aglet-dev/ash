@@ -211,7 +211,7 @@ fn gradle_failures(count: usize) -> String {
     )
 }
 
-/// Criterion 45
+/// Criterion 48
 #[test]
 fn every_failed_test_is_named() {
     let workspace = Workspace::new();
@@ -273,7 +273,7 @@ fn every_failed_test_is_named() {
     assert!(result["failed_tests_unlisted"].as_u64().unwrap() > 0);
 }
 
-/// Criterion 47
+/// Criterion 51
 #[test]
 fn tests_that_have_passed_are_counted() {
     let workspace = Workspace::new();
@@ -303,7 +303,7 @@ fn tests_that_have_passed_are_counted() {
     assert!(output.out.contains(expected), "{}", output.out);
 }
 
-/// Criterion 49: what `ash` prints without its header is never longer than what
+/// Criterion 52: what `ash` prints without its header is never longer than what
 /// the command has printed.
 #[test]
 fn nothing_gets_longer() {

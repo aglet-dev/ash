@@ -117,7 +117,7 @@ fn look_through(folder: &Path, look: &impl Fn(&Path, &str)) {
     }
 }
 
-/// Criterion 46: whatever way an output is shown, it does not have the values.
+/// Criterion 49: whatever way an output is shown, it does not have the values.
 #[test]
 fn values_from_a_file_are_hidden() {
     const TOKEN: &str = "tok-4711-abcdef";

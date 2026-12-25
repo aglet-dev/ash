@@ -38,6 +38,14 @@ fn ash_adds_less_than_ten_milliseconds() {
     };
     let direct = measure(plain);
     let with_ash = measure(|| workspace.command(&["run", "--", "aid", "out", "x"]));
+    // Only to see where the time goes
+    let without_stats = measure(|| {
+        let mut command = workspace.command(&["run", "--", "aid", "out", "x"]);
+        command.env("ASH_STATS", "off");
+        command
+    });
+    let help = measure(|| workspace.command(&["--version"]));
+    println!("--version {help:?}, without numbers {without_stats:?}");
     let added = (with_ash.0 - direct.0, with_ash.1.saturating_sub(direct.1));
     println!("direct {direct:?}, with ash {with_ash:?}, added {added:?} (median, 95th of 100)");
     // Windows takes longer to start a process, and is not supported yet.

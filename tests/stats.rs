@@ -11,7 +11,7 @@ fn data(workspace: &Workspace) -> Value {
     output.json()["data"].clone()
 }
 
-/// Criterion 51
+/// Criterion 54
 #[test]
 fn what_is_printed_and_shown_is_counted() {
     let workspace = Workspace::new();
@@ -73,7 +73,7 @@ fn what_is_printed_and_shown_is_counted() {
     assert!(file.split_whitespace().all(is_known), "{file}");
 }
 
-/// Criterion 51
+/// Criterion 54
 #[test]
 fn it_can_be_switched_off_and_never_fails_a_command() {
     let workspace = Workspace::new();

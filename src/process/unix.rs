@@ -324,13 +324,19 @@ fn name_of(pid: u32) -> String {
     name.unwrap_or_default().trim_end().to_owned()
 }
 
+/// Those of this user, since nobody may read the variables of others.
 #[cfg(target_os = "macos")]
 fn all_pids() -> Vec<u32> {
+    // From `sys/proc_info.h`
+    const PROC_UID_ONLY: u32 = 4;
     let mut pids = vec![0_i32; 16 * 1024];
     let size = size_of_val(&pids[..]) as i32;
     // SAFETY: the call writes at most `size` bytes to the array.
-    let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) };
-    pids.truncate(usize::try_from(count).unwrap_or(0));
+    let written = unsafe {
+        let user = libc::geteuid();
+        libc::proc_listpids(PROC_UID_ONLY, user, pids.as_mut_ptr().cast(), size)
+    };
+    pids.truncate(usize::try_from(written).unwrap_or(0) / size_of::<i32>());
     let pids = pids.into_iter().filter(|pid| *pid > 0);
     pids.map(|pid| pid as u32).collect()
 }
@@ -340,8 +346,11 @@ fn all_pids() -> Vec<u32> {
 /// variables.
 #[cfg(target_os = "macos")]
 fn environment(pid: u32, buffer: &mut Vec<u8>) -> Option<&[u8]> {
-    // As much as a program can be given
-    buffer.resize(1 << 20, 0);
+    // As much as a program can be given. The system hands out empty memory
+    // without writing to it.
+    if buffer.is_empty() {
+        *buffer = vec![0; 1 << 20];
+    }
     let mut size = buffer.len();
     let mut name = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as i32];
     // SAFETY: the call reads three numbers, and writes at most `size` bytes to

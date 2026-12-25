@@ -41,7 +41,7 @@ not seen this time (fixed, or not reached):
 [ash] full log: ash log 14
 ```
 
-A command that fails again only shows what is different, if that is shorter. It does not matter
+A command that fails again only shows what is different, if that saves something. It does not matter
 whether you use `ash again` or write the same command again.
 
 - `new` has every failure that is new or that says something else, such as another value.

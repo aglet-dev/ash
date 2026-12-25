@@ -326,7 +326,7 @@ fn what_was_put_in_the_background_goes_on() {
     assert!(all_gone(&processes, Duration::ZERO));
 }
 
-/// Criterion 50: a daemon that begins a session of its own goes on, but it is
+/// Criterion 53: a daemon that begins a session of its own goes on, but it is
 /// known, and ends with the session.
 #[cfg(unix)]
 #[test]

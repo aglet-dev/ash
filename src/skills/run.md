@@ -28,8 +28,8 @@ ash run --shell 'for f in *.rs; do wc -l "$f"; done'     # a text for the shell
 - `'...'`, `"..."`, `\`: Quotes. Before a letter, `\` stays as it is, as in `.\x.exe`.
 
 Everything else is refused, and nothing runs: `$VAR`, `$(...)`, `*`, `~`, `{a,b}`, `&`, `( )`,
-heredocs, `if`, `for`, `cd`, `export` and the like. The message has the command to use
-instead. Put a sign in single quotes to pass it as it is.
+heredocs, `if`, `for`, `cd` and the like. The message has the command to use instead. Single quotes
+pass a sign as it is.
 
 ## Several directories
 
@@ -39,47 +39,50 @@ ash run -C api -C web -- git status --short
 
 Each `-C` is a target. All are checked before anything runs. They run at the same time, 4 at
 most, and `-j 1` runs one after the other. The output comes in the order of the command
-line, never mixed. One failure does not stop the others, unless you add `--fail-fast`: then those
-that run are ended, and the rest is not started. They are listed as `cancelled`, and the exit
-code is that of the failure.
+line, never mixed. One failure does not stop the others, unless you add `--fail-fast`: then the
+others are ended or not started, and listed as `cancelled`.
 
 If `ash bind` has given directories names, `ash @api -- cargo test` runs in one of them with its
-variables, and `ash @all -- git status` in all. Options come before the command, as in `ash @api
---timeout 5m 'npm ci && npm test'`. `-s api` does the same and can be mixed with `-C`.
+variables, and `ash @all -- git status` in all. Options come before the command. `-s api` does
+the same, also next to `-C`.
 
 ## Variables
 
 `--env-file .env` reads variables for the command, so that no secret has to stand in it. Only the
-path is recorded, and the file is read at each start, also by `ash again`. Of two values, that
+path is recorded, and the file is read at each start. Of two values, that
 of `KEY=VALUE` before the command counts, then that of `--env-file`, then those of `ash use` or
-`ash bind`, and then those that `ash` itself has. What a command prints is shown and logged,
-secrets too.
+`ash bind`, and then those that `ash` itself has.
+
+If the command prints a value from the file, `ash` shows `***`, also with `--raw`. It does not hide
+values of less than 8 characters, encoded ones, common words, existing paths or what you type. The log on
+this machine has the output as it was.
 
 The file has lines such as `KEY=value`, `export KEY=value  # comment`, `KEY='as it is, $ and \ too'`
 and `KEY="a\tb"`, with `\n`, `\r`, `\t`, `\"`, `\\`, `\$` and `` \` ``. Values in quotes can have
-several lines. Programs differ in how they read a `$` or a `\` elsewhere, so that is refused, and
-nothing runs. The message has the number of the line, never what it says.
+several lines. A `$` or a `\` elsewhere is refused, and nothing runs. The message has the number of the
+line, never what it says.
 
 ## Output
 
-- Without `-C` or a name, the command runs in the directory that `ash use` has chosen, or
-  else in the current one. The first line has the whole path.
-- What fits in `--max-chars` is shown whole, without colours and progress bars.
-- Of a longer output, a success shows the last 20 lines. A failure shows the beginning, the
-  end, and the lines in between that look like errors, with what belongs to them. If no line
-  looks like one, `ash` says so. The reason may then be in what is left out.
-- `[ash: lines 22-240 left out]` marks what is missing. `ash log 12:22-240` prints it.
-- If the same command has failed here before, only what has changed is shown: the failures that
-  are new or different, and one line for each of the others. `ash skills again` has an example.
-  `--full` shows the output as usual.
-- `--raw` prints everything as it came. With one target, there is nothing else on standard
-  output, so it can go to a file or to another program.
+- Without `-C` or a name, the command runs in the directory of `ash use`, or else in the current one.
+  The first line has the whole path.
+- Up to 2000 characters are shown whole, without colours and progress bars.
+- Of a longer failure, you see the lines that look like errors with what belongs to them, and the
+  end. If no line looks like one, `ash` says so. The reason may then be in what is left out.
+- Every failed test that the log names is shown, or listed with its line. If there is no room
+  for that, the last line says how many are missing.
+- A longer success is shown up to `--max-chars`, or else its last 20 lines.
+- `[ash: lines 22-240 left out]` marks what is missing. `ash log 12:22-240` prints it. Tests that
+  have passed are only counted. `[ash: 24 more like this: src/a.rs:2:15, 3:15]` has the places of
+  the same warning.
+- If the same command has failed here before, only the failures that are new or different are shown,
+  and one line for each of the others. `--full` shows the output as usual.
+- `--raw` prints everything as it came. With one target, nothing else is on standard output.
 
 `exit=N` in the first line becomes `timeout`, `signal=SIGSEGV`, `spawn-error` (not found or
 not executable), `interrupted`, `stopped` (by `ash stop` or `ash end`),
 `cancelled` (by `--fail-fast`), `output-limit` (more
-than 1 GB) or `lost`. With `--json`, it is `status`, and each result has `run`, `dir`,
-`exit_code`, `output`, `truncated` and `log`.
+than 1 GB) or `lost`. With `--json`, it is `status`.
 
 ## Commands that take long
 
@@ -92,9 +95,8 @@ than 1 GB) or `lost`. With `--json`, it is `status`, and each result has `run`, 
 
 15 seconds after the call, `ash` returns with exit code 75, and what still runs goes on as if
 nothing had happened. `ash wait 12` prints the result as `ash run` would have done, and `ash
-stop 12` ends it. With several directories, those that have ended are shown as usual, and the
-last lines name both the failures and the `ash wait` command. If one has failed, the exit code
-is that of the failure and not 75.
+stop 12` ends it. With several directories, the last lines name both the failures and the `ash wait`
+command. If one has failed, the exit code is that of the failure and not 75.
 
 - `--detach-after 60s` waits longer, and `--detach-after off` until the end.
 - `--timeout` is the limit after which a command is ended, also in the background: 30 minutes,
@@ -106,9 +108,9 @@ is that of the failure and not 75.
 At the time limit, and if `ash` is interrupted, the command and everything it has started is
 ended, and what it has printed so far is shown. When a command has ended by itself, processes
 that it leaves behind and that still hold its output are ended after half a second. If their
-output goes to a file, they go on: `ash` says so, `ash status` lists them, and `ash stop 12` or
-`ash end` ends them. A process that moves to a session of its own, as daemons do, is out of
-reach.
+output goes to a file, they go on, and so does a daemon such as that of Gradle: `ash` says so,
+`ash status` lists them, and `ash stop 12` or `ash end` ends them. A daemon that ran before is left
+alone. `env -u ASH_RUN tmux` starts one that has to outlive the session.
 
 ## Arguments and options
 

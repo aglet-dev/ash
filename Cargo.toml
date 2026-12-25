@@ -1,6 +1,6 @@
 [package]
 name = "ash"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 description = "Run commands in several directories with output of a bounded size, for AI agents"
 repository = "https://github.com/aglet-dev/ash"
