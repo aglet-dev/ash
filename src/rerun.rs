@@ -18,6 +18,7 @@ use crate::model::{Error, ErrorCode};
 use crate::output::{Standing, Target};
 use crate::protocol::{Job, Status};
 use crate::record::Record;
+use crate::secrets::Secrets;
 use crate::session::{Id, Position, Session, State};
 use crate::targets::{Origin, Place, directory};
 use crate::text::{ash, command_line};
@@ -46,14 +47,16 @@ pub fn compare_all(targets: &mut [Target], session: &Session) {
         if target.standing() == Standing::Failed
             && let Some(record) = session.load(target.run)
         {
-            target.changes = report(&record, session).ok().flatten();
+            let secrets = &target.secrets;
+            let changes = report(&record, session, secrets);
+            target.changes = changes.ok().flatten();
         }
     }
 }
 
 /// What has changed since the last run of the same command. `None` if there is
 /// nothing to compare with, or not for sure.
-fn report(record: &Record, session: &Session) -> io::Result<Option<String>> {
+fn report(record: &Record, session: &Session, secrets: &Secrets) -> io::Result<Option<String>> {
     let has_failed = |record: &Record| {
         record.outcome.status == Status::Exited && record.outcome.exit_code != Some(0)
     };
@@ -66,7 +69,7 @@ fn report(record: &Record, session: &Session) -> io::Result<Option<String>> {
         return Ok(None);
     };
     let dir = record.job.place.dir.shown();
-    let read = |record: &Record| Log::read(record.job.log.as_path(), &dir);
+    let read = |record: &Record| Log::read(record.job.log.as_path(), secrets, &dir);
     let (Some(old), Some(new)) = (read(&before)?, read(record)?) else {
         return Ok(None);
     };
@@ -317,8 +320,8 @@ enum Part {
 impl Log {
     /// `None` if the log is too long, no text, or without a line that is
     /// recognised as an error.
-    fn read(path: &Path, dir: &str) -> io::Result<Option<Self>> {
-        let Some(lines) = fold::judged_lines(path, MAX_LOG_BYTES)? else {
+    fn read(path: &Path, secrets: &Secrets, dir: &str) -> io::Result<Option<Self>> {
+        let Some(lines) = fold::judged_lines(path, secrets, MAX_LOG_BYTES)? else {
             return Ok(None);
         };
         let mut log = Self {
@@ -414,16 +417,20 @@ fn regex(pattern: &str) -> Regex {
 
 /// The name of a test that has failed, before what it has to say.
 static HEADING: LazyLock<Regex> = LazyLock::new(|| {
-    regex(
-        r"^(?:---- .+ ----$|_{3,} .+ _{3,}$|\s*● |not ok |\s*--- FAIL: |(?:FAIL|ERROR): \w+ \(|\s*\d+\) )",
-    )
+    regex(concat!(
+        r"^(?:---- .+ ----$|_{3,} .+ _{3,}$|\s*● |not ok |\s*--- FAIL: |(?:FAIL|ERROR): \w+ \(|\s*\d+\) ",
+        // Gradle, Vitest, Maven
+        r"|[^\s>].* > .+ FAILED$|\s*FAIL\s+\S.* > |\[ERROR\] .* <<< (?:FAILURE|ERROR)!$)",
+    ))
 });
 
 /// Where a failure ends: results of tests, and lines between parts of a log.
 static BORDER: LazyLock<Regex> = LazyLock::new(|| {
     regex(concat!(
         r"^(?:test .* \.\.\. |test result: |failures:$|ok\s|(?:PASS|FAIL|FAILED)\b|=== |={5,}",
-        r"|\s*--- |\s*[✓✔✕✗✘√×] |[= ]*\d+ (?:tests? )?(?:failed|passed|failing|passing)|Ran \d)",
+        r"|\s*--- |\s*[✓✔✕✗✘√×] |[= ]*\d+ (?:tests? )?(?:failed|passed|failing|passing)|Ran \d",
+        // Gradle, Maven
+        r"|\d+ tests? completed\b|BUILD (?:FAILED|SUCCESSFUL)\b|FAILURE: |> Task |\[\w+\] (?:Tests run|Results|BUILD)\b)",
     ))
 });
 

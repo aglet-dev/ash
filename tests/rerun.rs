@@ -188,6 +188,37 @@ fn a_value_that_has_changed_is_shown() {
     assert!(output.out.contains(expected), "{}", output.out);
 }
 
+/// Each test counts for itself, also if only its name differs.
+#[test]
+fn failures_of_gradle_are_told_apart() {
+    let workspace = Workspace::new();
+    let gradle = |tests: &[u32]| {
+        let mut text = "> Task :compileJava UP-TO-DATE\n".repeat(60) + "> Task :test FAILED\n\n";
+        for n in tests {
+            text += &format!(
+                "CalcTest > adds{n}() FAILED\n    java.lang.AssertionError at CalcTest.java:{n}\n\n"
+            );
+        }
+        text + "30 tests completed, 3 failed\n\nBUILD FAILED in 3s\n"
+    };
+    fail(&workspace, &[], &gradle(&[1, 2, 3]));
+    let output = fail(&workspace, &[], &gradle(&[2, 3, 4]));
+    assert!(is_report(&output), "{}", output.out);
+    let new =
+        "new:\n  CalcTest > adds4() FAILED\n    java.lang.AssertionError at CalcTest.java:4\n";
+    let new = new.replace("\n  CalcTest", "\nCalcTest");
+    assert!(output.out.contains(&new), "{}", output.out);
+    for line in [
+        "  CalcTest > adds2() FAILED\n",
+        "  CalcTest > adds3() FAILED\n",
+    ] {
+        let (_, unchanged) = output.out.split_once("unchanged since #1").unwrap();
+        assert!(unchanged.contains(line), "{}", output.out);
+    }
+    let gone = "(fixed, or not reached):\n  CalcTest > adds1() FAILED\n";
+    assert!(output.out.contains(gone), "{}", output.out);
+}
+
 /// Criterion 30: lines, times and the order do not matter.
 #[test]
 fn what_differs_each_time_is_no_change() {

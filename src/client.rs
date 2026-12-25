@@ -306,6 +306,8 @@ fn spawn(given: Option<Input>, copy: bool) -> io::Result<Spawned> {
     let mut command = Command::new(std::env::current_exe()?);
     command
         .arg(supervisor::COMMAND)
+        // It belongs to no command, not even to the one that has called `ash`.
+        .env_remove(process::MARK)
         .stdin(its_input)
         .stdout(its_output)
         .stderr(error);

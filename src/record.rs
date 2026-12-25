@@ -105,6 +105,7 @@ impl Record {
                 group: leader.pid,
                 supervisor: self.supervisor,
                 members: vec![*leader],
+                detached: None,
             }));
         }
         let left = left.iter().map(Left::now);

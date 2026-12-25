@@ -117,6 +117,127 @@ fn look_through(folder: &Path, look: &impl Fn(&Path, &str)) {
     }
 }
 
+/// Criterion 46: whatever way an output is shown, it does not have the values.
+#[test]
+fn values_from_a_file_are_hidden() {
+    const TOKEN: &str = "tok-4711-abcdef";
+    let workspace = Workspace::new();
+    workspace.put(
+        "vars",
+        format!("TOKEN={TOKEN}\nPORT=3000\nKEY='two \"words\" here'\n"),
+    );
+    let file = ["--env-file", "vars"];
+    let line = "aid env TOKEN; aid env PORT; aid env KEY; aid fail 3";
+    let expected = "TOKEN=***\nPORT=3000\nKEY=***\n";
+    let note = "[ash] *** stands for a value from --env-file; ";
+    let mut said = String::new();
+    let mut run = |args: &[&str]| {
+        let output = workspace.run(args);
+        said += &output.out;
+        said += &output.error;
+        output
+    };
+
+    let output = run(&[&["run"], &file[..], &[line]].concat());
+    assert_eq!((output.exit, &*output.body()), (3, expected), "{output:?}");
+    assert!(output.out.contains(note), "{}", output.out);
+    for args in [
+        &["log"][..],
+        &["log", "1:1-3"],
+        &["log", "1", "--tail", "9"],
+        &["again"],
+    ] {
+        let output = run(args);
+        assert!(output.out.contains(expected), "{args:?}: {output:?}");
+        assert!(output.out.contains(note), "{args:?}: {output:?}");
+    }
+    for args in [&["log", "1", "--raw"][..], &["again", "1", "--raw"]] {
+        let output = run(args);
+        assert!(output.out.contains(expected), "{args:?}: {output:?}");
+        assert!(output.error.contains(note), "{args:?}: {output:?}");
+    }
+    let json = run(&["log", "1", "--json"]).json();
+    assert_eq!(json["data"]["output"], expected);
+    let json = run(&[&["run", "--json"], &file[..], &[line]].concat()).json();
+    let result = &json["data"]["results"][0];
+    assert_eq!(result["output"], expected);
+    assert!(
+        result["notes"][0].as_str().unwrap().contains("***"),
+        "{result}"
+    );
+
+    // A value that the command itself has typed is there as well.
+    let output = run(&[
+        &["run"],
+        &file[..],
+        &["--shell", "echo tok-4711-abcdef; exit 1"],
+    ]
+    .concat());
+    assert_eq!(output.body(), "***\n");
+
+    // In the background, and from the variables of a name or the session
+    run(&["use", "a", "--env-file", "vars"]);
+    run(&["bind", "b", "b", "--env-file", "vars"]);
+    for start in [&["run"][..], &["run", "-s", "b"]] {
+        assert_eq!(run(&[start, &[line]].concat()).body(), expected);
+    }
+    run(&[
+        "start",
+        "srv",
+        "aid env TOKEN; aid env KEY; aid sleep 600000",
+    ]);
+    let output = run(&["wait", "srv", "--timeout", "2s"]);
+    assert!(output.out.contains("TOKEN=***\nKEY=***\n"), "{output:?}");
+    for args in [
+        &["status"][..],
+        &["status", "srv"],
+        &["status", "srv", "--json"],
+        &["status", "--json"],
+        &["log", "srv"],
+        &["log", "srv", "--raw"],
+        &["log", "srv", "--json"],
+        &["restart", "srv"],
+        &["stop", "srv"],
+        &["again", "srv"],
+    ] {
+        run(args);
+    }
+
+    // A program gets what the command has printed, and only its result has none.
+    let code = "
+const { stdout } = await ash.run(['aid', 'env', 'TOKEN']);
+console.log('seen', stdout.trim(), stdout.length);
+return { stdout, same: stdout === 'TOKEN=' + ['tok', '4711', 'abcdef'].join('-') + '\\n' };
+";
+    let script = workspace.put("a/x.js", code);
+    let output = run(&["eval", "-f", &script]);
+    let result: Value = serde_json::from_str(&output.out).unwrap_or_else(|_| panic!("{output:?}"));
+    assert_eq!(result, json!({ "stdout": "TOKEN=***\n", "same": true }));
+    let (_, console) = output.error.rsplit_once(' ').unwrap();
+    let console = std::fs::read_to_string(console.trim()).unwrap();
+    assert_eq!(console, "seen TOKEN=*** 22\n");
+    run(&["eval", "--json", "-f", &script]);
+    let code =
+        "const { stdout } = await ash.run(['aid', 'env', 'TOKEN']); throw new Error(stdout);";
+    let output = run(&["eval", "-f", &workspace.put("a/x.js", code)]);
+    assert_eq!(output.exit, 1, "{output:?}");
+
+    assert!(!said.contains(TOKEN) && !said.contains("4711"), "{said}");
+    // What the command has printed is still in the log.
+    assert_eq!(
+        workspace.log(1),
+        format!("TOKEN={TOKEN}\nPORT=3000\nKEY=two \"words\" here\n").as_bytes()
+    );
+
+    // If the file is gone, nobody knows the values any more, and it says so.
+    std::fs::remove_file(workspace.path("vars")).unwrap();
+    let output = workspace.run(&["log", "1"]);
+    assert!(
+        output.out.contains("now, so its values are not hidden\n"),
+        "{output:?}"
+    );
+}
+
 /// Criterion 44
 #[test]
 fn a_directory_on_path_is_a_value_too() {

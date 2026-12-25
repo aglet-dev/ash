@@ -5,7 +5,7 @@
 //! then on belongs to a new one. Only then its commands are ended and its files
 //! deleted. If that is interrupted, a later call goes on with it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -15,9 +15,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::model::{Error, ErrorCode};
 use crate::process::{self, Identity};
+use crate::protocol::{Left, Status};
 use crate::record::Record;
 use crate::session::{Expired, Session, private_folder};
-use crate::supervisor::{LAST_WAIT, STOP_GRACE};
+use crate::supervisor::{LAST_WAIT, STOP_GRACE, detached};
 
 /// The hidden command that runs `main`.
 pub const COMMAND: &str = "__sweep";
@@ -70,7 +71,7 @@ fn end_if(
     drop(lock);
     let records = records(&folder);
     let mut ended = Ended {
-        stopped: stop_all(&records),
+        stopped: stop_all(&folder, &records),
         ..Ended::default()
     };
     let is_log = |path: &PathBuf| path.extension().is_some_and(|name| name == "log");
@@ -191,9 +192,39 @@ fn run_of(file: &Path) -> Option<u64> {
     name.split('.').next()?.parse().ok()
 }
 
-/// Ends every command of these runs, and what they have left. Returns what that
-/// was.
-fn stop_all(records: &[Record]) -> Vec<String> {
+/// Processes with the mark of a session that no record knows: what a daemon has
+/// started after its command had ended. With the number of the run.
+pub fn strays(folder: &Path, records: &[Record]) -> Vec<(u64, Left)> {
+    let Some(id) = process::folder_id(folder) else {
+        return Vec::new();
+    };
+    let start = process::mark_of(id, 0);
+    let start = start.trim_end_matches('0');
+    let marked = process::marked(start, None);
+    if marked.is_empty() {
+        return Vec::new();
+    }
+    let mut known: HashSet<u32> = HashSet::new();
+    let mut open: HashSet<u64> = HashSet::new();
+    for record in records {
+        known.extend(record.left().iter().map(|left| left.group));
+        if record.is_open() {
+            known.extend(record.groups.iter().map(|leader| leader.pid));
+            open.insert(record.job.run);
+        }
+    }
+    let left = detached(marked, Identity::own(), |group| known.contains(&group));
+    let left = left.into_iter().filter_map(|left| {
+        let mark = &left.detached.as_ref()?.mark;
+        Some((mark.strip_prefix(start)?.parse().ok()?, left))
+    });
+    // A command that still runs has not left anything yet.
+    left.filter(|(run, _)| !open.contains(run)).collect()
+}
+
+/// Ends every command of the runs in this folder, and what they have left.
+/// Returns what that was.
+fn stop_all(folder: &Path, records: &[Record]) -> Vec<String> {
     let open: Vec<&Record> = records.iter().filter(|record| record.is_open()).collect();
     // One supervisor can have several.
     let mut supervisors: BTreeMap<u32, (Identity, Vec<Identity>)> = BTreeMap::new();
@@ -220,15 +251,34 @@ fn stop_all(records: &[Record]) -> Vec<String> {
             scope.spawn(|| end_left(record, STOP_GRACE));
         }
     });
+    // What is still there now belongs to nobody any more.
+    let ended = |record: &Record| {
+        let mut record = record.clone();
+        record.outcome.status = Status::Stopped;
+        record
+    };
+    let strays = strays(folder, &records.iter().map(ended).collect::<Vec<_>>());
+    end_groups(strays.iter().map(|(_, left)| left), STOP_GRACE);
     let mut stopped: Vec<&Record> = open.into_iter().chain(left).collect();
+    let runs: HashSet<u64> = strays.iter().map(|(run, _)| *run).collect();
+    let is_new = |record: &&Record| {
+        let is_known = stopped.iter().any(|other| other.job.run == record.job.run);
+        runs.contains(&record.job.run) && !is_known
+    };
+    let more: Vec<&Record> = records.iter().filter(is_new).collect();
+    stopped.extend(more);
     stopped.sort_by_key(|record| record.job.run);
     stopped.into_iter().map(Record::title).collect()
 }
 
 /// Ends what a command has left running.
 pub fn end_left(record: &Record, grace: Duration) {
+    end_groups(record.left().iter(), grace);
+}
+
+pub fn end_groups<'a>(left: impl Iterator<Item = &'a Left>, grace: Duration) {
     thread::scope(|scope| {
-        for left in record.left() {
+        for left in left {
             scope.spawn(move || process::end_group(left.group, grace));
         }
     });
@@ -264,6 +314,7 @@ fn start_sweeper() {
     let mut command = Command::new(program);
     // Each session has its own limit, and this one is only for that of the call.
     command.arg(COMMAND).env_remove("ASH_SESSION_TTL");
+    command.env_remove(process::MARK);
     command.stdin(Stdio::null());
     #[allow(clippy::zombie_processes, reason = "it outlives this process")]
     let _ = command.stdout(Stdio::null()).stderr(Stdio::null()).spawn();
@@ -279,7 +330,7 @@ pub fn main() -> io::Result<()> {
         if name.starts_with(ENDED) {
             clear(&folder);
         } else if name.starts_with(ENDED_WITH_LOGS) {
-            stop_all(&records(&folder));
+            stop_all(&folder, &records(&folder));
             if age(&folder.join("logs")).is_none_or(|age| age >= KEPT) {
                 clear(&folder);
             }
@@ -296,7 +347,7 @@ pub fn main() -> io::Result<()> {
 }
 
 fn clear(folder: &Path) {
-    stop_all(&records(folder));
+    stop_all(folder, &records(folder));
     let _ = delete(folder);
 }
 

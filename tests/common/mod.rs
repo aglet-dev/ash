@@ -94,6 +94,8 @@ impl Workspace {
         for name in ["TMPDIR", "TMP", "TEMP"] {
             command.env(name, self.path("tmp"));
         }
+        // Not among the numbers of whoever runs the tests
+        command.env("XDG_STATE_HOME", self.path("state"));
         for name in [
             "ASH_MAX_CHARS",
             "ASH_MAX_TOTAL_CHARS",
@@ -103,6 +105,8 @@ impl Workspace {
             "ASH_DETACH_AFTER",
             "ASH_JOB_TIMEOUT",
             "ASH_DIFF",
+            "ASH_STATS",
+            "ASH_RUN",
         ] {
             command.env_remove(name);
         }

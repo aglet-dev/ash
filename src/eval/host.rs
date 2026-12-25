@@ -26,6 +26,7 @@ use crate::model::{Error, ErrorCode};
 use crate::output::Target;
 use crate::protocol::Status;
 use crate::record::Record;
+use crate::secrets::Secrets;
 use crate::session::{Id, Session};
 use crate::supervisor::STOP_GRACE;
 use crate::targets::{Place, directory};
@@ -136,6 +137,10 @@ pub struct Host {
     services: Vec<Service>,
     /// What goes on after the script.
     left: Vec<Command>,
+    /// The script gets the output of its commands as it is, but nobody else.
+    pub secrets: Secrets,
+    /// Bytes that its commands have printed.
+    pub printed: u64,
 }
 
 // ----- What the script gives and gets -----
@@ -391,6 +396,8 @@ impl Host {
         Self {
             session,
             current,
+            secrets: Secrets::of(&place),
+            printed: 0,
             place,
             config,
             job_timeout,
@@ -424,8 +431,13 @@ impl Host {
         }
     }
 
+    /// Hides the values of this place from now on.
+    fn learn(&mut self, place: &Place) {
+        self.secrets = std::mem::take(&mut self.secrets).and(&Secrets::of(place));
+    }
+
     fn place(
-        &self,
+        &mut self,
         args: &Args,
         slot: Option<String>,
         cwd: Option<String>,
@@ -448,6 +460,7 @@ impl Host {
             Paths::Several(files) => files,
         });
         place.own_env.files = env_file::paths(files, &self.current);
+        self.learn(&place);
         Ok(place)
     }
 
@@ -593,9 +606,18 @@ impl Host {
 
     /// Takes note of the end of an operation. Has to be called for each.
     pub fn done(&mut self, op: Op, result: &Result<String, Failure>) {
+        let value = result.as_ref().ok();
+        let value: Option<Value> = value.and_then(|value| serde_json::from_str(value).ok());
+        let value = value.unwrap_or_default();
+        let results = value
+            .as_array()
+            .map_or(std::slice::from_ref(&value), Vec::as_slice);
+        let logs = results
+            .iter()
+            .filter_map(|result| result["logPath"].as_str());
+        let sizes = logs.filter_map(|log| Path::new(log).metadata().ok());
+        self.printed += sizes.map(|log| log.len()).sum::<u64>();
         if let Some(Running { mut command, .. }) = self.running.remove(&op)
-            && let Ok(value) = result
-            && let Ok(Value::Object(value)) = serde_json::from_str(value)
             && let Some(Value::String(job)) = value.get("jobId")
         {
             command.job = Some(job.clone());
@@ -687,6 +709,7 @@ impl Host {
         args.end()?;
         let limit = args.millis("timeoutMs", options.timeout_ms)?;
         let record = self.session.find(Some(&id))?;
+        self.learn(&record.job.place);
         let session = self.session.clone();
         Ok(self.later(move || {
             let mode = record.job.capture;
@@ -734,6 +757,7 @@ impl Host {
         };
         args.end()?;
         let record = self.session.find(Some(&id))?;
+        self.learn(&record.job.place);
         let (mut text, _) = plain_end(record.job.log.as_path())?;
         if let Some(tail) = tail {
             let lines = text.split_inclusive('\n').rev().take(tail as usize);

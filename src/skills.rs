@@ -10,7 +10,7 @@ use serde::Serialize;
 use crate::Cli;
 
 /// The skill of the program comes first.
-const SKILLS: [(&str, &str); 14] = [
+const SKILLS: [(&str, &str); 15] = [
     ("ash", include_str!("skills/ash.md")),
     ("run", include_str!("skills/run.md")),
     ("again", include_str!("skills/again.md")),
@@ -25,6 +25,7 @@ const SKILLS: [(&str, &str); 14] = [
     ("bind", include_str!("skills/bind.md")),
     ("unbind", include_str!("skills/unbind.md")),
     ("end", include_str!("skills/end.md")),
+    ("stats", include_str!("skills/stats.md")),
 ];
 
 /// Stands in each of these files where the options belong.

@@ -19,10 +19,12 @@ use crate::capture::{self, Capture, Writers};
 use crate::client::receive_until;
 use crate::cmdline::{Link, Redirect, Simple, Step, Stream};
 use crate::model::exit;
-use crate::process::{self, Args, Exit, Force, Group, Identity, Launch, STOP_ALL, STOP_SOME};
+use crate::process::{
+    self, Args, Exit, FileId, Force, Group, Identity, Launch, STOP_ALL, STOP_SOME,
+};
 use crate::program::{self, Missing};
 use crate::protocol::{
-    Job, Left, Masked, Outcome, Reply, Request, Start, State, Status, receive, send,
+    Detached, Job, Left, Masked, Outcome, Reply, Request, Start, State, Status, receive, send,
 };
 use crate::record::{Record, stop_file};
 use crate::session::{LOCK, now_ms};
@@ -157,6 +159,8 @@ struct Shared {
     to: File,
     phase: Phase,
     jobs: Vec<Entry>,
+    /// The folder of the session.
+    folder: Option<FileId>,
 }
 
 impl Shared {
@@ -214,6 +218,7 @@ fn serve(start: &Start, mut from: File, to: File, signals: PipeReader) {
         to,
         phase: Phase::Attached,
         jobs,
+        folder: start.folder,
     });
     let next = AtomicUsize::new(0);
     let work = || {
@@ -396,6 +401,7 @@ fn execute(
         notes: Vec::new(),
         masked: Vec::new(),
         left: Vec::new(),
+        mark: lock(shared).folder.map(|id| process::mark_of(id, job.run)),
     };
     let last = run.steps(&writers);
     let duration = start.elapsed();
@@ -518,6 +524,8 @@ struct Run<'a> {
     notes: Vec<String>,
     masked: Vec<Masked>,
     left: Vec<Left>,
+    /// Finds its processes again if they leave their group.
+    mark: Option<String>,
 }
 
 impl Run<'_> {
@@ -629,10 +637,13 @@ impl Run<'_> {
             // As after `cd`: some programs ask it before they ask the system.
             env.push(("PWD".to_owned(), dir.into()));
         }
+        // Nothing can set it to something else by accident.
+        let mark = self.mark.iter();
         let of_place = self.variables.iter();
         env.extend(of_place.map(|(name, value)| (name.clone(), value.0.clone())));
         let given = command.env.iter();
         env.extend(given.map(|(name, value)| (name.clone(), value.0.clone())));
+        env.extend(mark.map(|mark| (process::MARK.to_owned(), mark.into())));
         let launch = |program: &Path, name: &OsStr, args: Args| -> io::Result<Launch> {
             Ok(Launch {
                 program: program.to_owned(),
@@ -882,6 +893,29 @@ impl Run<'_> {
         }
     }
 
+    /// Daemons and the like: they go on, but somebody has to know of them.
+    fn find_detached(&mut self) {
+        let Some(mark) = &self.mark else {
+            return;
+        };
+        let own = Identity::own();
+        let marked = process::marked(mark, Some(own));
+        let marked = marked.into_iter().filter(|process| process.mark == *mark);
+        let is_known = |group: u32| {
+            let mut groups = self.groups.iter().filter_map(Group::identity);
+            groups.any(|leader| leader.pid == group)
+        };
+        let mut left = detached(marked.collect(), own, is_known);
+        // Some are only about to end.
+        let until = Instant::now() + DRAIN;
+        while !left.is_empty() && Instant::now() < until {
+            thread::sleep(POLL);
+            left = left.iter().map(Left::now).collect();
+            left.retain(|left| !left.members.is_empty());
+        }
+        self.left.extend(left);
+    }
+
     /// Waits for the output, and for everything that has to end.
     fn clean_up(&mut self) {
         self.deadline = None;
@@ -904,10 +938,12 @@ impl Run<'_> {
                             group: leader.pid,
                             supervisor: Identity::own(),
                             members,
+                            detached: None,
                         });
                     }
                 }
             }
+            self.find_detached();
             return;
         }
 
@@ -932,7 +968,8 @@ impl Run<'_> {
             }
         }
         let is_leftover = matches!(&self.stop, Some(stop) if stop.reason == Reason::Leftover);
-        if self.is_output_open {
+        self.find_detached();
+        if self.is_output_open && self.left.is_empty() {
             let note = "a process that has left its process group may still run";
             self.notes.push(note.to_owned());
         } else if is_leftover {
@@ -940,6 +977,36 @@ impl Run<'_> {
             self.notes.push(note.to_owned());
         }
     }
+}
+
+/// Processes with a mark, by their group.
+pub fn detached(
+    marked: Vec<process::Marked>,
+    supervisor: Identity,
+    is_known: impl Fn(u32) -> bool,
+) -> Vec<Left> {
+    let mut left: Vec<Left> = Vec::new();
+    for process::Marked {
+        process,
+        group,
+        name,
+        mark,
+    } in marked
+    {
+        if is_known(group) {
+            continue;
+        }
+        match left.iter_mut().find(|left| left.group == group) {
+            Some(left) => left.members.push(process),
+            None => left.push(Left {
+                group,
+                supervisor,
+                members: vec![process],
+                detached: Some(Detached { mark, name }),
+            }),
+        }
+    }
+    left
 }
 
 /// The last processes of a group may be about to end.

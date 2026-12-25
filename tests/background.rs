@@ -675,7 +675,8 @@ fn what_a_command_has_left_can_be_stopped() {
 #[test]
 fn no_signal_goes_to_a_stranger() {
     let workspace = Workspace::new();
-    workspace.run(&["start", "x", "aid hold pids 60000"]);
+    // A stranger does not have the mark of the run.
+    workspace.run(&["start", "x", "env -u ASH_RUN aid hold pids 60000"]);
     let processes = workspace.noted("pids", 1);
     let record = workspace.session().join("runs").join("1.json");
     let text = std::fs::read(&record).unwrap();

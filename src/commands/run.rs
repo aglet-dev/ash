@@ -1,8 +1,7 @@
 //! `ash run`, and what it shares with commands like it
 
 use std::ffi::OsString;
-use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -97,10 +96,17 @@ pub fn show(
 ) -> Result<Response, Error> {
     let answer = answer(context, command, &call, config, is_raw)?;
     // The session may end while its logs are read.
-    match !is_raw && call.has_lost_logs(session) {
-        true => self::answer(context, command, &call, config, is_raw),
-        false => Ok(answer),
-    }
+    let answer = match !is_raw && call.has_lost_logs(session) {
+        true => self::answer(context, command, &call, config, is_raw)?,
+        false => answer,
+    };
+    // One that goes on is counted once it has ended.
+    let ended = call.targets.iter().filter(|target| !target.is_open());
+    let size = |target: &Target| target.log.metadata().map_or(0, |log| log.len());
+    Ok(Response {
+        printed: Some(ended.map(size).sum()),
+        ..answer
+    })
 }
 
 fn answer(
@@ -188,11 +194,13 @@ fn print_raw(targets: &[Target], exit: i32) -> io::Result<Response> {
     let is_single = targets.len() == 1;
     let mut error = String::new();
     let mut out = io::stdout().lock();
+    let mut gone_out = 0;
     for target in targets {
         let notes = target.notes();
         let notes = notes.iter().map(|note| format!("[ash] {note}\n"));
         let notes: String = notes.collect();
         let mut print = |text: &[u8]| {
+            gone_out += text.len() as u64;
             let _ = out.write_all(text);
         };
         if !is_single {
@@ -208,35 +216,39 @@ fn print_raw(targets: &[Target], exit: i32) -> io::Result<Response> {
                 error += &target.head();
             }
             error += &notes;
+            error += &target.raw_note();
             if target.is_open() {
                 error += &target.open_hints(None);
             }
         } else {
             let end = if last == b'\n' { "" } else { "\n" };
-            print(format!("{end}{notes}\n").as_bytes());
+            let note = target.raw_note();
+            print(format!("{end}{notes}{note}\n").as_bytes());
         }
     }
     if !is_single {
         let summary = output::summary(targets, usize::MAX);
+        gone_out += summary.len() as u64;
         let _ = out.write_all(summary.as_bytes());
     }
     Ok(Response {
-        out: String::new(),
         error,
         exit,
+        gone_out,
+        ..Response::said(String::new())
     })
 }
 
 pub fn copy_log(target: &Target, sink: impl FnMut(&[u8])) -> io::Result<()> {
     match fold::open(&target.log)? {
-        Some(file) => copy(file, sink),
+        Some(file) => copy(target.secrets.reader(file), sink),
         // The command has not started.
         None => Ok(()),
     }
 }
 
-pub fn copy(mut file: File, mut sink: impl FnMut(&[u8])) -> io::Result<()> {
-    fold::read_pieces(&mut file, |piece| {
+pub fn copy(mut from: impl Read, mut sink: impl FnMut(&[u8])) -> io::Result<()> {
+    fold::read_pieces(&mut from, |piece| {
         sink(piece);
         ControlFlow::Continue(())
     })

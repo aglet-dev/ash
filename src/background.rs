@@ -13,7 +13,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::capture::Mode;
-use crate::cleanup::end_left;
+use crate::cleanup::{end_groups, end_left};
 use crate::client::{Connection, Input, Takes};
 use crate::cmdline::Script;
 use crate::config::{Overrides, ROTATE_AT};
@@ -414,7 +414,12 @@ pub struct Restarted {
 /// shell sets by itself.
 fn inherited() -> Vec<String> {
     let names = env::vars_os().filter_map(|(name, _)| name.into_string().ok());
-    let is_own = |name: &String| matches!(&**name, "_" | "PWD" | "OLDPWD" | "SHLVL");
+    let is_own = |name: &String| {
+        matches!(
+            &**name,
+            "_" | "PWD" | "OLDPWD" | "SHLVL" | crate::process::MARK
+        )
+    };
     let mut names: Vec<String> = names.filter(|name| !is_own(name)).collect();
     names.sort_unstable();
     names
@@ -552,13 +557,21 @@ pub fn stop(
     grace: Duration,
     session: &Session,
 ) -> Result<Vec<Stopped>, Error> {
+    let strays = session.strays(&records);
     let stop = |record: Record| {
-        let left = record.left();
-        end_left(&record, grace);
+        let strays = strays.iter().filter(|(run, _)| *run == record.job.run);
+        let mut left = record.left();
+        left.extend(strays.map(|(_, left)| left.clone()));
+        end_groups(left.iter(), grace);
         let was_running = record.is_open();
         Ok(Stopped {
             record: match was_running {
-                true => stop_one(record, grace, session)?,
+                true => {
+                    let record = stop_one(record, grace, session)?;
+                    // Such as a daemon that stands in a group of its own
+                    end_left(&record, grace);
+                    record
+                }
                 false => record,
             },
             was_running,

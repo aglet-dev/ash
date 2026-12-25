@@ -6,7 +6,7 @@ use std::process::{Child, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{Workspace, all_gone, is_running};
+use common::{Workspace, all_gone, finish, is_running};
 
 /// Criterion 7, with programs that start others
 #[test]
@@ -326,7 +326,83 @@ fn what_was_put_in_the_background_goes_on() {
     assert!(all_gone(&processes, Duration::ZERO));
 }
 
-/// A process that has left its group cannot be ended, but nobody waits for it.
+/// Criterion 50: a daemon that begins a session of its own goes on, but it is
+/// known, and ends with the session.
+#[cfg(unix)]
+#[test]
+fn a_daemon_is_found_and_ended() {
+    let workspace = Workspace::new();
+    // One that is not from `ash`, although it looks the same
+    let start = |file: &str| {
+        let mut command = workspace.command(&["x"]);
+        let path = command.get_envs().find(|(name, _)| *name == "PATH");
+        let path = path.unwrap().1.unwrap().to_owned();
+        command = std::process::Command::new("sh");
+        command.env("PATH", path).current_dir(&workspace.root);
+        let line = format!("aid escape {file} 60000 > /dev/null 2>&1 &");
+        command.args(["-c", &line]).status().unwrap();
+        workspace.noted(file, 1)
+    };
+    let other = start("others");
+    let line =
+        |file: &str| format!("aid escape {file} 60000 > {file}.log 2>&1 & sleep 0.3; exit 3");
+    let output = workspace.run(&["run", "--shell", &line("first")]);
+    let first = workspace.noted("first", 1);
+    assert_eq!(output.exit, 3, "{output:?}");
+    assert!(output.took < Duration::from_secs(2), "{:?}", output.took);
+    let note = format!(
+        "in a session of its own: aid (pgid {}); ash end ends it",
+        first[0].pid
+    );
+    assert!(output.out.contains(&note), "{note}: {}", output.out);
+    assert!(output.out.contains("ash stop 1\n"), "{}", output.out);
+    let status = workspace.run(&["status"]).out;
+    let expected = format!("(aid, pgid {})", first[0].pid);
+    assert!(status.contains(&expected), "{status}");
+    let json = workspace.run(&["status", "--json"]).json();
+    assert_eq!(json["data"]["left"][0]["program"], "aid");
+
+    // Each run has its own, and `ash stop` ends those of one.
+    workspace.run(&["run", "--shell", &line("second")]);
+    let second = workspace.noted("second", 1);
+    let output = workspace.run(&["stop", "1"]);
+    assert!(
+        output.out.contains("ended 1 process that #1 "),
+        "{output:?}"
+    );
+    assert!(all_gone(&first, Duration::ZERO));
+    assert!(second.iter().chain(&other).all(is_running));
+
+    // What the daemon starts later belongs to its run, and what `ash` starts in
+    // a command does not belong to that command.
+    let inner = env!("CARGO_BIN_EXE_ash");
+    let text = format!(
+        "ASH_SESSION=inner {inner} start srv 'aid hold inner 60000' > /dev/null; \
+         (sleep 1; aid escape late 60000) > /dev/null 2>&1 &"
+    );
+    let output = workspace.run(&["start", "x", "--shell", &text]);
+    assert_eq!(output.exit, 0, "{output:?}");
+    let late = workspace.noted("late", 1);
+    let inner = workspace.noted("inner", 1);
+    let status = workspace.run(&["status"]).out;
+    assert!(
+        status.contains(&format!("(aid, pgid {})", late[0].pid)),
+        "{status}"
+    );
+    assert!(!status.contains("(ash, "), "{status}");
+    workspace.run(&["end"]);
+    assert!(all_gone(&second, Duration::ZERO) && all_gone(&late, Duration::ZERO));
+    assert!(inner.iter().chain(&other).all(is_running), "{status}");
+    let mut command = workspace.command(&["end"]);
+    command.env("ASH_SESSION", "inner");
+    finish(command, "");
+    assert!(all_gone(&inner, Duration::ZERO));
+    other
+        .iter()
+        .for_each(|process| ash::process::kill(*process));
+}
+
+/// Nobody waits for a process that has left its group and holds the output.
 #[cfg(unix)]
 #[test]
 fn an_escaped_process_does_not_hold_ash() {
@@ -339,7 +415,7 @@ fn an_escaped_process_does_not_hold_ash() {
     assert_eq!(output.exit, 0, "{output:?}");
     assert!(output.body().ends_with("end\n"), "{}", output.out);
     assert!(
-        output.out.contains("has left its process group"),
+        output.out.contains("in a session of its own: aid (pgid "),
         "{}",
         output.out
     );

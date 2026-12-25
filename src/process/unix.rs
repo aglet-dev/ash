@@ -8,7 +8,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
-use super::{Args, Exit, Force, Identity, Launch, spawn_lock};
+use super::{Args, Exit, Force, Identity, Launch, MARK, Marked, spawn_lock};
 
 /// A process group. Its first process gives it its number, and stays a zombie
 /// until `reap`, so that nothing else can get that number meanwhile.
@@ -242,6 +242,126 @@ fn group_pids(group: i32) -> Vec<u32> {
     pids.map(|pid| pid as u32).collect()
 }
 
+/// The processes whose mark starts with this, apart from this one. `since` is a
+/// process that is older than all of them.
+pub fn marked(start: &str, since: Option<Identity>) -> Vec<Marked> {
+    let own = std::process::id();
+    let mut pids = all_pids();
+    if let Some(since) = since.filter(|_| cfg!(target_os = "macos")) {
+        // There, this is much faster than to read the variables.
+        pids.retain(|pid| start_time(*pid).is_some_and(|time| time >= since.start_time));
+    }
+    let mut buffer = Vec::new();
+    let marked = |pid: u32| {
+        let mark = mark_in(environment(pid, &mut buffer)?)?;
+        if pid == own || !mark.starts_with(start) {
+            return None;
+        }
+        let start_time = start_time(pid)?;
+        // SAFETY: takes numbers only.
+        let group = unsafe { libc::getpgid(pid as i32) };
+        Some(Marked {
+            process: Identity { pid, start_time },
+            group: u32::try_from(group).ok()?,
+            name: name_of(pid),
+            mark,
+        })
+    };
+    pids.into_iter().filter_map(marked).collect()
+}
+
+/// Whether the process was started with this mark.
+pub fn has_mark(pid: u32, mark: &str) -> bool {
+    let mut buffer = Vec::new();
+    let environment = environment(pid, &mut buffer);
+    environment.and_then(mark_in).as_deref() == Some(mark)
+}
+
+/// Looks for the mark among texts that each end with a zero.
+fn mark_in(environment: &[u8]) -> Option<String> {
+    let mut texts = environment.split(|byte| *byte == 0);
+    let found = texts.find_map(|text| text.strip_prefix(MARK.as_bytes())?.strip_prefix(b"="))?;
+    String::from_utf8(found.to_vec()).ok()
+}
+
+/// Overwrites the mark in the environment that this process was started with,
+/// which others can read. The supervisor belongs to no command, not even to the
+/// one that has called `ash`.
+fn forget_mark() {
+    let name = std::ffi::CString::new(MARK).expect("it has no zero");
+    // SAFETY: the process has a single thread, and the text is its own.
+    unsafe {
+        let value = libc::getenv(name.as_ptr());
+        if !value.is_null() {
+            libc::memset(value.cast(), i32::from(b'-'), libc::strlen(value));
+            libc::unsetenv(name.as_ptr());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn all_pids() -> Vec<u32> {
+    let entries = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+    let pids = entries.filter_map(|entry| entry.file_name().to_str()?.parse().ok());
+    pids.collect()
+}
+
+/// The variables that a process was started with. Nobody may read those of
+/// another user.
+#[cfg(target_os = "linux")]
+fn environment(pid: u32, buffer: &mut Vec<u8>) -> Option<&[u8]> {
+    use std::io::Read;
+
+    buffer.clear();
+    let mut file = File::open(format!("/proc/{pid}/environ")).ok()?;
+    file.read_to_end(buffer).ok()?;
+    Some(buffer)
+}
+
+#[cfg(target_os = "linux")]
+fn name_of(pid: u32) -> String {
+    let name = std::fs::read_to_string(format!("/proc/{pid}/comm"));
+    name.unwrap_or_default().trim_end().to_owned()
+}
+
+#[cfg(target_os = "macos")]
+fn all_pids() -> Vec<u32> {
+    let mut pids = vec![0_i32; 16 * 1024];
+    let size = size_of_val(&pids[..]) as i32;
+    // SAFETY: the call writes at most `size` bytes to the array.
+    let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) };
+    pids.truncate(usize::try_from(count).unwrap_or(0));
+    let pids = pids.into_iter().filter(|pid| *pid > 0);
+    pids.map(|pid| pid as u32).collect()
+}
+
+/// The arguments and variables that a process was started with. Nobody may read
+/// those of another user, and those of the programs of the system lack the
+/// variables.
+#[cfg(target_os = "macos")]
+fn environment(pid: u32, buffer: &mut Vec<u8>) -> Option<&[u8]> {
+    // As much as a program can be given
+    buffer.resize(1 << 20, 0);
+    let mut size = buffer.len();
+    let mut name = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as i32];
+    // SAFETY: the call reads three numbers, and writes at most `size` bytes to
+    // the buffer.
+    let result = unsafe {
+        let to = buffer.as_mut_ptr().cast();
+        libc::sysctl(name.as_mut_ptr(), 3, to, &mut size, std::ptr::null_mut(), 0)
+    };
+    (result == 0).then(|| &buffer[..size])
+}
+
+#[cfg(target_os = "macos")]
+fn name_of(pid: u32) -> String {
+    let mut name = [0_u8; 256];
+    // SAFETY: the call writes at most as many bytes as the array has.
+    let length = unsafe { libc::proc_name(pid as i32, name.as_mut_ptr().cast(), 256) };
+    let length = usize::try_from(length).unwrap_or(0).min(name.len());
+    String::from_utf8_lossy(&name[..length]).into_owned()
+}
+
 /// Whether this very process still runs.
 pub fn is_running(identity: Identity) -> bool {
     start_time(identity.pid).is_some_and(|time| time == identity.start_time)
@@ -350,6 +470,7 @@ pub unsafe fn copy(streams: [OwnedFd; 3], main: fn() -> io::Result<()>) -> io::R
     match unsafe { libc::fork() } {
         -1 => Err(io::Error::last_os_error()),
         0 => {
+            forget_mark();
             let result = take_streams(streams).and_then(|()| main());
             // Nothing of the other process is cleaned up here.
             std::process::exit(i32::from(result.is_err()))

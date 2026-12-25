@@ -102,6 +102,9 @@ pub enum Subcommand {
         #[arg(long)]
         keep_logs: bool,
     },
+    /// Show how much of what commands have printed was shown
+    #[command(override_usage = "ash stats [OPTIONS]")]
+    Stats,
     /// Print the skill of a command, or that of the whole program
     #[command(alias = "help")]
     Skills {
@@ -126,6 +129,7 @@ impl Subcommand {
             Self::Bind(_) => "bind",
             Self::Unbind { .. } => "unbind",
             Self::End { .. } => "end",
+            Self::Stats => "stats",
             Self::Skills { .. } => "skills",
         }
     }

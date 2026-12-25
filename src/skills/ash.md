@@ -42,6 +42,7 @@ ash @web -- git status --short     # run there; `ash @all` for all names
 ash unbind web                     # take the name away
 ash status                         # where am I, what runs, what ran last
 ash end                            # the task is done: end and delete everything
+ash stats                          # how much of all output was shown
 ```
 
 `ash skills COMMAND` prints everything about one of them.

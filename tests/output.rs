@@ -106,7 +106,10 @@ fn the_only_error_is_found_in_the_middle() {
     let output = workspace.aid(&["print", &file, "1"]);
     assert_eq!(output.exit, 1);
     assert!(output.out.contains(ERROR), "{}", output.out);
-    assert!(output.out.contains("\nstep 0 is done") && output.out.contains("\nstep 2999 is done"));
+    assert!(output.out.contains("\nstep 2999 is done"));
+    // The rest says nothing about it, however much room there is.
+    assert!(!output.out.contains("\nstep 100 is done"));
+    assert!(length(&output.out) < 1500, "{}", output.out);
     assert!(
         output
             .out
@@ -120,9 +123,7 @@ fn errors_are_the_same_as_those_of_ard() {
     let workspace = Workspace::new();
     let mut text = with_error_in_the_middle();
     for n in 0..200 {
-        text += &format!(
-            "step {n}\ntest case_{n} ... FAILED\nthread 'case_{n}' panicked at src/x.rs:{n}:1:\nleft: {n}\n"
-        );
+        text += &format!("step {n}\nthread 'case_{n}' panicked at src/x.rs:{n}:1:\nleft: {n}\n");
     }
     text += "make: *** [all] Error 2\nrequest rejected\n";
     let file = workspace.put("log", &text);
@@ -170,10 +171,165 @@ fn errors_are_the_same_as_those_of_ard() {
             errors.len()
         );
         let count = result["error_lines_shown"].as_u64().unwrap() as usize;
-        assert!(
-            count + 2 >= errors.len() && count <= errors.len(),
-            "{count}"
+        // Without what `ard` shows around them, there is room for more.
+        assert!(count + 2 >= errors.len(), "{count}");
+    }
+}
+
+/// `count` failed tests, each with its details, as `cargo test` prints them.
+fn cargo_failures(count: usize) -> String {
+    let mut text = format!("running {} tests\n", 2 * count);
+    for n in 0..count {
+        text += &format!("test tests::good_{n} ... ok\ntest tests::bad_{n} ... FAILED\n");
+    }
+    text += "\nfailures:\n\n";
+    for n in 0..count {
+        text += &format!(
+            "---- tests::bad_{n} stdout ----\nthread 'tests::bad_{n}' panicked at src/lib.rs:{n}:9:\n\
+             assertion `left == right` failed: {}\n  left: {n}\n right: 0\n\n",
+            "a reason that takes some room, ".repeat(5)
         );
+    }
+    text += "\nfailures:\n";
+    (0..count).for_each(|n| text += &format!("    tests::bad_{n}\n"));
+    text + &format!("\ntest result: FAILED. {count} passed; {count} failed; 0 ignored\n")
+}
+
+/// `count` failures as Gradle prints them.
+fn gradle_failures(count: usize) -> String {
+    let mut text = "> Task :compileJava\n> Task :test FAILED\n\n".to_owned();
+    for n in 0..count {
+        text += &format!(
+            "CalcTest > adds{n}() FAILED\n    org.opentest4j.AssertionFailedError: expected: <{n}> \
+             but was: <0>{}\n        at app//CalcTest.adds{n}(CalcTest.java:{n})\n\n",
+            " because of something".repeat(8)
+        );
+    }
+    text + &format!(
+        "{0} tests completed, {count} failed\n\nFAILURE: Build failed with an exception.\n",
+        2 * count
+    )
+}
+
+/// Criterion 45
+#[test]
+fn every_failed_test_is_named() {
+    let workspace = Workspace::new();
+    for (count, log) in [
+        (11, cargo_failures(11)),
+        (60, cargo_failures(60)),
+        (12, gradle_failures(12)),
+        (60, gradle_failures(60)),
+    ] {
+        let is_cargo = log.starts_with("running");
+        let file = workspace.put("log", &log);
+        let output = workspace.aid(&["print", &file, "1"]);
+        assert!(length(&output.out) <= 8000);
+        let lines: Vec<&str> = log.lines().collect();
+        for n in 0..count {
+            let (name, detail) = match is_cargo {
+                true => (format!("tests::bad_{n}"), format!("---- tests::bad_{n} ")),
+                false => (format!("CalcTest > adds{n}()"), format!("adds{n}() FAILED")),
+            };
+            let is_named = |line: &str| {
+                let listed = line.split_once(": ").is_some_and(|(at, listed)| {
+                    let at = at.trim().parse::<usize>();
+                    listed == name && at.is_ok_and(|at| lines[at - 1].contains(&detail))
+                });
+                listed || line.contains(&detail)
+            };
+            assert!(output.out.lines().any(is_named), "{name}: {}", output.out);
+        }
+        // The first ones say why as well.
+        let reason = if is_cargo {
+            "right: 0"
+        } else {
+            "expected: <0>"
+        };
+        assert!(output.out.contains(reason), "{}", output.out);
+    }
+
+    // With too little room even for the names, it says how many are missing.
+    let file = workspace.put("log", cargo_failures(900));
+    let output = workspace.aid(&["print", &file, "1"]);
+    let (_, hint) = output.out.rsplit_once("Not listed: ").unwrap();
+    let (missing, rest) = hint.split_once(" more failed tests, see ash ").unwrap();
+    let missing: usize = missing.parse().unwrap();
+    let is_listed = |line: &&str| line.trim_start().starts_with(|c: char| c.is_ascii_digit());
+    let has_details = |line: &&str| line.starts_with("---- tests::bad_");
+    let count = |of: &dyn Fn(&&str) -> bool| output.out.lines().filter(of).count();
+    assert_eq!(count(&is_listed) + count(&has_details) + missing, 900);
+    // The command that it names shows all of them.
+    let next: Vec<&str> = rest.split(". ").next().unwrap().split(' ').collect();
+    let all = workspace.run(&next).out;
+    let is_named = |n| {
+        let forms = [format!("tests::bad_{n}\n"), format!("---- tests::bad_{n} ")];
+        forms.iter().any(|form| all.contains(form))
+    };
+    assert!((0..900).all(is_named), "{all}");
+    let json = workspace.run(&["run", "--json", "--", "aid", "print", &file, "1"]);
+    let result = &json.json()["data"]["results"][0];
+    assert_eq!(result["failed_tests"], 900);
+    assert!(result["failed_tests_unlisted"].as_u64().unwrap() > 0);
+}
+
+/// Criterion 47
+#[test]
+fn tests_that_have_passed_are_counted() {
+    let workspace = Workspace::new();
+    let log = cargo_failures(20)
+        .replace("a reason that takes some room, ", "")
+        .replace(
+            " ... ok\n",
+            " ... ok\ntest tests::also_good ... ok\ntest tests::fine ... ok\n",
+        );
+    let file = workspace.put("log", log);
+    let output = workspace.aid(&["print", &file, "1"]);
+    assert!(!output.out.contains(" ... ok"), "{}", output.out);
+    assert!(
+        output
+            .out
+            .contains("57 passed tests in lines 6-80 left out]"),
+        "{}",
+        output.out
+    );
+    // Every other line of a success stays.
+    let passed: String = (0..200)
+        .map(|n| format!("test case_{n} ... ok\n"))
+        .collect();
+    let file = workspace.put("log", passed + "\ntest result: ok. 200 passed\n");
+    let output = workspace.aid(&["print", &file, "0"]);
+    let expected = "[ash: lines 1-200 left out, 200 passed tests]\n\ntest result: ok. 200 passed\n";
+    assert!(output.out.contains(expected), "{}", output.out);
+}
+
+/// Criterion 49: what `ash` prints without its header is never longer than what
+/// the command has printed.
+#[test]
+fn nothing_gets_longer() {
+    let workspace = Workspace::new();
+    let texts = [
+        String::new(),
+        "x".to_owned(),
+        "error: no\n".to_owned(),
+        cargo_failures(3),
+        cargo_failures(9),
+        gradle_failures(4),
+        gradle_failures(14),
+        "a.py:1:1: E501 line too long\n".repeat(3),
+        (0..90)
+            .map(|n| format!("src/a{n}.c:{n}:1: warning: unused variable 'x{n}'\n"))
+            .collect(),
+        with_error_in_the_middle(),
+    ];
+    for text in &texts {
+        let file = workspace.put("log", text);
+        for code in ["0", "1"] {
+            let output = workspace.run(&["run", "--full", "--", "aid", "print", &file, code]);
+            assert_eq!(output.exit.to_string(), code);
+            let (_, body) = output.out.split_once('\n').unwrap();
+            assert!(length(body) <= length(text) + 1, "{}\n{text}", output.out);
+        }
     }
 }
 
@@ -463,7 +619,11 @@ fn the_next_command_continues() {
         .json();
     let mut read = String::new();
     let last = json["data"]["results"][0]["output"].as_str().unwrap();
-    let last = last.split_once("left out]\n").unwrap().1.to_owned();
+    let last = last
+        .split_once("left out, 1 error line]\n")
+        .unwrap()
+        .1
+        .to_owned();
     while let Some(next) = json["next"].as_array() {
         let next: Vec<&str> = next.iter().map(|arg| arg.as_str().unwrap()).collect();
         assert_eq!(next[0], "ash");

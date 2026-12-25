@@ -12,6 +12,7 @@ use ash::output::{self, RunResult, Target};
 use ash::protocol::Status;
 use ash::record::Record;
 use ash::rerun;
+use ash::secrets::Secrets;
 use ash::session::{Id, Session};
 use ash::supervisor::STOP_GRACE;
 use ash::targets;
@@ -243,7 +244,9 @@ fn which(command: &str, session: &Session) -> Error {
         let id = job.name.clone().unwrap_or_else(|| job.run.to_string());
         let time = output::duration(record.now().duration_ms);
         let command = ash(&format!("{command} {id}"));
-        format!("\n{command}    # {} (running {time})", job.script.source())
+        let source = job.script.source();
+        let source = Secrets::of(&job.place).hide(&source).into_owned();
+        format!("\n{command}    # {source} (running {time})")
     };
     let lines: String = running.iter().map(line).collect();
     let message = match running.is_empty() {
@@ -277,10 +280,14 @@ pub fn stop(context: &Context, args: StopArgs) -> Result<Response, Error> {
     let session = context.session()?;
     let records = match (args.all, args.jobs.is_empty()) {
         (true, _) => {
+            let records: Vec<Record> = session.records().collect();
+            let strays = session.strays(&records);
             let is_job = |record: &Record| {
-                record.job.name.is_some() && record.is_open() || !record.left().is_empty()
+                record.job.name.is_some() && record.is_open()
+                    || !record.left().is_empty()
+                    || strays.iter().any(|(run, _)| *run == record.job.run)
             };
-            session.records().filter(is_job).collect()
+            records.into_iter().filter(is_job).collect()
         }
         (false, true) => return Err(which("stop", &session)),
         (false, false) => background::find(&args.jobs, &session)?,
@@ -358,7 +365,10 @@ pub fn status(context: &Context, id: &Id) -> Result<Response, Error> {
     let data = JobData {
         run: target.run,
         dir: target.dir.clone(),
-        command: record.job.script.source(),
+        command: target
+            .secrets
+            .hide(&record.job.script.source())
+            .into_owned(),
         status: target.outcome.status,
         exit_code: target.outcome.exit_code,
         signal: target.outcome.signal.clone(),

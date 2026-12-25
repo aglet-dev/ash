@@ -36,6 +36,8 @@ struct EvalData {
     stopped: Vec<Command>,
     /// Commands that go on in the background.
     left: Vec<Command>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<String>,
 }
 
 pub fn eval(context: &Context, args: EvalArgs, called_at: Instant) -> Result<Response, Error> {
@@ -65,12 +67,14 @@ pub fn eval(context: &Context, args: EvalArgs, called_at: Instant) -> Result<Res
         memory,
     };
     let outcome = eval::run(&script, session.clone(), &config)?;
-    if context.is_json {
-        Ok(as_json(outcome, &session, config.max_chars))
+    let printed = Some(outcome.printed);
+    let answer = if context.is_json {
+        as_json(outcome, &session, config.max_chars)
     } else {
         let max = (!args.raw).then_some(config.max_chars);
-        Ok(as_text(outcome, &session, max))
-    }
+        as_text(outcome, &session, max)
+    };
+    Ok(Response { printed, ..answer })
 }
 
 /// The script, and how to call it in the place of an error.
@@ -149,6 +153,7 @@ fn notes(outcome: &eval::Outcome) -> Vec<String> {
             "still running in the background: {names}; to end one: {end}"
         ));
     }
+    notes.extend(outcome.notes.iter().cloned());
     if outcome.is_console_cut {
         notes.push("the console has more than 16 MB, and the rest is gone".to_owned());
     }
@@ -195,9 +200,9 @@ fn as_text(outcome: eval::Outcome, session: &Session, max: Option<usize>) -> Res
     let chars = |text: &str| text.chars().count();
     let Some(max) = max.filter(|max| chars(&text) + chars(&error) > *max) else {
         return Response {
-            out: text,
             error,
             exit,
+            ..Response::said(text)
         };
     };
     let path = keep(session, kind, &text);
@@ -209,9 +214,9 @@ fn as_text(outcome: eval::Outcome, session: &Session, max: Option<usize>) -> Res
     let error: String = cut_to(&show(&notes), max);
     let room = max.saturating_sub(chars(&error) + 1);
     Response {
-        out: cut_to(&text, room) + "\n",
         error,
         exit,
+        ..Response::said(cut_to(&text, room) + "\n")
     }
 }
 
@@ -252,6 +257,7 @@ fn as_json(outcome: eval::Outcome, session: &Session, max: usize) -> Response {
         log,
         stopped: outcome.stopped,
         left: outcome.left,
+        notes: outcome.notes,
     };
     let envelope = Envelope {
         truncated,

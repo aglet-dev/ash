@@ -20,7 +20,7 @@ use crate::client::Input;
 use crate::config::{DEFAULT_SESSION_TTL, session_ttl, variable};
 use crate::model::{Error, ErrorCode};
 use crate::process::{self, FileId};
-use crate::protocol::Job;
+use crate::protocol::{Job, Left};
 use crate::record::Record;
 use crate::targets::{Env, Origin, Place};
 use crate::text::{Text, ash};
@@ -329,6 +329,11 @@ impl Session {
     /// Another one stands for a session that has begun anew.
     pub fn folder_id(&self) -> Option<FileId> {
         process::folder_id(&self.folder)
+    }
+
+    /// See `cleanup::strays`.
+    pub fn strays(&self, records: &[Record]) -> Vec<(u64, Left)> {
+        crate::cleanup::strays(&self.folder, records)
     }
 
     pub fn log(&self, run: u64) -> PathBuf {

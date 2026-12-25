@@ -8,7 +8,7 @@ use ash::config::variable;
 use ash::fold::plural;
 use ash::model::{Error, ErrorCode};
 use ash::output::{self, Target};
-use ash::protocol::Status;
+use ash::protocol::{Left, Status};
 use ash::record::Record;
 use ash::session::{Expired, Position, Session, Slot, State};
 use ash::targets::{Env, directory};
@@ -289,6 +289,9 @@ struct LeftData {
     label: String,
     processes: usize,
     group: u32,
+    /// Of the first of those that have left the group of their command.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    program: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -311,15 +314,15 @@ pub fn status(context: &Context) -> Result<Response, Error> {
     let session = context.session()?;
     let state = session.state()?;
     let records: Vec<Record> = session.records().collect();
-    let text = status_text(&session, &state, &records, config.max_chars);
+    let left = left(&session, &records);
+    let text = status_text(&session, &state, &records, &left, config.max_chars);
     let place = state.place(&context.current).ok();
-    let left = records.iter().flat_map(|record| {
-        record.left().into_iter().map(|left| LeftData {
-            run: record.job.run,
-            label: record.job.place.label.clone(),
-            processes: left.members.len(),
-            group: left.group,
-        })
+    let left = left.into_iter().map(|(record, left)| LeftData {
+        run: record.job.run,
+        label: record.job.place.label.clone(),
+        processes: left.members.len(),
+        group: left.group,
+        program: left.detached.map(|detached| detached.name),
     });
     let data = StatusData {
         cwd: place.as_ref().map(|place| place.dir.shown().into_owned()),
@@ -362,21 +365,40 @@ fn slots(state: &State) -> Vec<SlotData> {
 fn run_data(record: &Record) -> RunData {
     let outcome = record.now();
     let job = &record.job;
+    let target = Target::new(job, outcome.clone());
     RunData {
         run: job.run,
         job: job.name.clone(),
         slot: job.place.slot.clone(),
         label: job.place.label.clone(),
         dir: job.place.dir.shown().into_owned(),
-        command: job.script.source(),
+        command: target.secrets.hide(&job.script.source()).into_owned(),
         status: outcome.status,
         exit_code: outcome.exit_code,
         duration_ms: outcome.duration_ms,
-        silent_ms: Target::new(job, outcome).silent_ms(),
+        silent_ms: target.silent_ms(),
     }
 }
 
-fn status_text(session: &Session, state: &State, records: &[Record], max: usize) -> String {
+/// What commands that have ended have left running.
+fn left<'a>(session: &Session, records: &'a [Record]) -> Vec<(&'a Record, Left)> {
+    let strays = session.strays(records);
+    let of = |record: &'a Record| {
+        let strays = strays.iter().filter(|(run, _)| *run == record.job.run);
+        let strays: Vec<Left> = strays.map(|(_, left)| left.clone()).collect();
+        let left = record.left().into_iter().chain(strays);
+        left.map(move |left| (record, left))
+    };
+    records.iter().flat_map(of).collect()
+}
+
+fn status_text(
+    session: &Session,
+    state: &State,
+    records: &[Record],
+    left: &[(&Record, Left)],
+    max: usize,
+) -> String {
     let mut text = format!("[ash] session={}", session.id);
     text += &match (&state.expired, &state.current) {
         (Some(expired), None) => match &expired.cwd {
@@ -398,12 +420,15 @@ fn status_text(session: &Session, state: &State, records: &[Record], max: usize)
     let named = named.map(|(name, slot)| slot_text(name, slot));
     let lost = state.expired.iter().flat_map(|expired| &expired.slots);
     let lost = lost.map(|(name, dir)| format!("{name} {}", dir.shown()));
-    let left = records.iter().flat_map(|record| {
-        record.left().into_iter().map(|left| {
-            let label = &record.job.place.label;
-            let count = plural(left.members.len(), "process");
-            format!("#{} {label} {count} (pgid {})", record.job.run, left.group)
-        })
+    let left = left.iter().map(|(record, left)| {
+        let label = &record.job.place.label;
+        let count = plural(left.members.len(), "process");
+        let program = match &left.detached {
+            Some(detached) => format!("{}, ", detached.name),
+            None => String::new(),
+        };
+        let run = record.job.run;
+        format!("#{run} {label} {count} ({program}pgid {})", left.group)
     });
     let jobs = jobs(records).map(|record| {
         let target = Target::new(&record.job, record.now());
@@ -419,7 +444,8 @@ fn status_text(session: &Session, state: &State, records: &[Record], max: usize)
     });
     let runs = runs(records).map(|record| {
         let target = Target::new(&record.job, record.now());
-        let command = record.job.script.source().replace('\n', " ");
+        let command = record.job.script.source();
+        let command = target.secrets.hide(&command).replace('\n', " ");
         // The end tells apart those that begin in the same way.
         let command = ard::budget::elide_middle(&command, COMMAND);
         format!(

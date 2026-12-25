@@ -169,6 +169,17 @@ pub struct Left {
     pub supervisor: Identity,
     /// Those that were there when the command ended.
     pub members: Vec<Identity>,
+    /// If they have left the group of the command: the mark of the command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detached: Option<Detached>,
+}
+
+/// Processes that have begun a group of their own, as a daemon does.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Detached {
+    pub mark: String,
+    /// The name of the program of the first one.
+    pub name: String,
 }
 
 impl Left {
@@ -176,7 +187,11 @@ impl Left {
     pub fn now(&self) -> Self {
         let members = process::members(self.group).into_iter();
         let is_own = |member: &Identity| {
-            self.members.contains(member) || process::is_from(*member, self.supervisor)
+            self.members.contains(member)
+                || match &self.detached {
+                    Some(detached) => process::has_mark(member.pid, &detached.mark),
+                    None => process::is_from(*member, self.supervisor),
+                }
         };
         Self {
             members: members.filter(is_own).collect(),

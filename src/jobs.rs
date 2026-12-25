@@ -14,6 +14,7 @@ use crate::output::{RUNNING_LINES, Target};
 use crate::process::{self, FileId};
 use crate::protocol::{Job, LogLimit, Outcome, Start, State, Status};
 use crate::record::Record;
+use crate::secrets::Secrets;
 use crate::session::{self, Id, Session};
 use crate::targets::Place;
 
@@ -92,6 +93,8 @@ pub struct Started {
     pub jobs: Vec<Job>,
     /// The folder of the session when they were started.
     folder: Option<FileId>,
+    /// What each of them got from files that may have changed since.
+    secrets: Vec<Secrets>,
 }
 
 /// Looks into every file with variables before anything runs.
@@ -105,6 +108,7 @@ pub fn check_variables<'a>(places: impl IntoIterator<Item = &'a Place>) -> Resul
 /// Gives each command a number and starts them.
 pub fn start(run: Run, session: &Session, config: &Config, takes: Takes) -> Result<Started, Error> {
     check_variables(&run.places)?;
+    let secrets = run.places.iter().map(Secrets::of).collect();
     let count = run.places.len() as u64;
     let take = |state: &mut session::State| Ok((state.take_numbers(count), session.folder_id()));
     let (first, folder) = session.update(take)?;
@@ -137,6 +141,7 @@ pub fn start(run: Run, session: &Session, config: &Config, takes: Takes) -> Resu
         connection,
         jobs,
         folder,
+        secrets,
     })
 }
 
@@ -147,6 +152,7 @@ impl Started {
             connection,
             jobs,
             folder,
+            secrets,
         } = self;
         let mut names = Vec::new();
         let mut name_jobs = || {
@@ -194,6 +200,9 @@ impl Started {
                 job: names.get(index).cloned(),
                 ..Target::new(job, outcome)
             });
+        }
+        for (target, secrets) in targets.iter_mut().zip(&secrets) {
+            target.secrets = std::mem::take(&mut target.secrets).and(secrets);
         }
         let mut call = Call {
             targets,

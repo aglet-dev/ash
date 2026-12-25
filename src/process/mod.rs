@@ -21,9 +21,9 @@ mod sys;
 
 pub use sys::{
     Group, STOP_ALL, STOP_SIGNALS, STOP_SOME, Waiter, adopt_orphans, detach_from_terminal,
-    end_group, end_groups, is_named_pipe, is_plain_script, is_running, is_same_file,
-    keep_streams_private, kill, members, null_device, own_streams, pipe, private_file, signal,
-    signal_name, stderr_as_stdin, stop_watching, was_broken_pipe, watch_signals,
+    end_group, end_groups, has_mark, is_named_pipe, is_plain_script, is_running, is_same_file,
+    keep_streams_private, kill, marked, members, null_device, own_streams, pipe, private_file,
+    signal, signal_name, stderr_as_stdin, stop_watching, was_broken_pipe, watch_signals,
 };
 
 /// A process that is not mistaken for a later one with the same number.
@@ -43,6 +43,26 @@ impl Identity {
     pub fn own() -> Self {
         Self::of(std::process::id())
     }
+}
+
+/// The variable by which `ash` finds the processes of a command that have left
+/// its process group, such as a daemon. Whatever a command starts has it too.
+pub const MARK: &str = "ASH_RUN";
+
+/// What of a folder does not change if it gets another name.
+pub fn mark_of(folder: FileId, run: u64) -> String {
+    let (device, number, created) = folder;
+    format!("{device:x}.{number:x}.{created:x}:{run}")
+}
+
+/// A process with a mark.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Marked {
+    pub process: Identity,
+    pub group: u32,
+    /// The name of its program.
+    pub name: String,
+    pub mark: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

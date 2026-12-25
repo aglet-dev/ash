@@ -9,7 +9,8 @@ use crate::capture::{Part, STREAMS, open_log, stream_log};
 use crate::config::Config;
 use crate::fold::{self, Body, Extent, Keep, Kind, plural};
 use crate::model::exit;
-use crate::protocol::{Job, Masked, Outcome, Status};
+use crate::protocol::{Job, Left, Masked, Outcome, Status};
+use crate::secrets::{self, Secrets};
 use crate::text::{ash, ash_words};
 
 /// A longer note is cut, such as one with a whole command line.
@@ -45,6 +46,8 @@ pub struct Target {
     /// What has changed since the last time, to show in place of the output if
     /// that is shorter.
     pub changes: Option<String>,
+    /// What not to show.
+    pub secrets: Secrets,
 }
 
 /// The exit code of the call: that of the first target in the order of the
@@ -98,6 +101,7 @@ impl Target {
             command: None,
             repeats: None,
             changes: None,
+            secrets: Secrets::of(&job.place),
         }
     }
 
@@ -174,8 +178,25 @@ impl Target {
             notes.push("ended because its log has reached the limit".to_owned());
         }
         notes.extend(self.outcome.notes.iter().cloned());
+        notes.extend(self.secrets.problems());
         notes.extend(self.silence());
-        for left in &self.outcome.left {
+        let (detached, left): (Vec<_>, Vec<_>) =
+            (self.outcome.left.iter()).partition(|left| left.detached.is_some());
+        if !detached.is_empty() {
+            let name = |left: &&Left| {
+                let name = left.detached.as_ref().map(|detached| &*detached.name);
+                format!("{} (pgid {})", name.unwrap_or_default(), left.group)
+            };
+            let names: Vec<String> = detached.iter().map(name).collect();
+            notes.push(format!(
+                "left running in the background, in a session of its own: {}; {} ends it, and to end \
+                 it now: {}",
+                names.join(", "),
+                ash("end"),
+                ash(&format!("stop {}", self.run)),
+            ));
+        }
+        for left in left {
             let count = plural(left.members.len(), "process");
             notes.push(format!(
                 "left running in the background: {count} (group {}); to end: {}; next time, \
@@ -185,8 +206,23 @@ impl Target {
                 ash("start NAME")
             ));
         }
-        let cut = |note: String| ard::budget::elide_middle(&note, MAX_NOTE).replace('\n', " ");
+        let cut = |note: String| {
+            let note = self.secrets.hide(&note).replace('\n', " ");
+            ard::budget::elide_middle(&note, MAX_NOTE).into_owned()
+        };
         notes.into_iter().map(cut).collect()
+    }
+
+    /// Those that say something no other field says.
+    fn notes_in_json(&self, body: &Body) -> Vec<String> {
+        let notes = self.outcome.notes.iter().cloned();
+        let mut notes: Vec<String> = notes.chain(self.secrets.problems()).collect();
+        notes.extend(body.problem.as_deref().map(plain));
+        if self.secrets.was_seen() && body.text.contains(secrets::HIDDEN) {
+            notes.push(secrets::NOTE.to_owned());
+        }
+        let hide = |note: String| self.secrets.hide(&note).into_owned();
+        notes.into_iter().map(hide).collect()
     }
 
     pub fn kind(&self) -> Kind {
@@ -200,7 +236,8 @@ impl Target {
     pub fn head(&self) -> String {
         let mut head = self.header() + "\n";
         if let Some(command) = &self.command {
-            let command = ard::budget::elide_middle(command, MAX_NOTE).replace('\n', " ");
+            let command = self.secrets.hide(command).replace('\n', " ");
+            let command = ard::budget::elide_middle(&command, MAX_NOTE);
             head += &match self.repeats {
                 Some(run) => format!("[ash] again #{run}: {command}\n"),
                 None => format!("[ash] Command: {command}\n"),
@@ -211,44 +248,91 @@ impl Target {
 
     /// Header, output and notes in at most `max` characters.
     pub fn render(&self, max: usize) -> io::Result<String> {
-        if self.is_open() {
-            return self.render_open(max, true);
+        self.explained(max, |max| match self.is_open() {
+            true => self.render_open(max, true),
+            false => Ok(self.render_ended(max)),
+        })
+    }
+
+    /// The same text, with a note if it has a sign in place of a value.
+    fn explained(
+        &self,
+        max: usize,
+        render: impl FnOnce(usize) -> io::Result<String>,
+    ) -> io::Result<String> {
+        let note = format!("[ash] {}\n", secrets::NOTE);
+        if self.secrets.is_empty() || max < 4 * note.len() {
+            return render(max);
         }
+        let text = render(max - note.len())?;
+        Ok(
+            match self.secrets.was_seen() && text.contains(secrets::HIDDEN) {
+                true => text + &note,
+                false => text,
+            },
+        )
+    }
+
+    /// The same note for an output that was printed as it is.
+    pub fn raw_note(&self) -> String {
+        match self.secrets.was_seen() {
+            true => format!("[ash] {}\n", secrets::NOTE),
+            false => String::new(),
+        }
+    }
+
+    fn render_ended(&self, max: usize) -> String {
         let notes = self.notes().into_iter();
         let notes: String = notes.map(|note| format!("[ash] {note}\n")).collect();
-        let text = self.render_log(max, &notes)?;
+        let text = self.render_log(max, &notes);
         if let Some(changes) = &self.changes {
             let log = ash(&format!("log {}", self.run));
             let report = self.head() + changes + &notes + &format!("[ash] full log: {log}\n");
-            if chars_of(&report) < chars_of(&text) {
-                return Ok(report);
+            let chars = chars_of(&report);
+            // What has changed is worth more than a few characters, but never
+            // more than the output itself.
+            let is_longer = |log: io::Result<Option<Body>>| matches!(log, Ok(None));
+            if chars < chars_of(&text)
+                || chars <= max.min(fold::SHORT)
+                    && is_longer(fold::whole(&self.log, &self.secrets, chars))
+            {
+                return report;
             }
         }
-        Ok(text)
+        text
     }
 
-    fn render_log(&self, max: usize, notes: &str) -> io::Result<String> {
+    fn render_log(&self, max: usize, notes: &str) -> String {
         let header = self.head();
         let used = header.chars().count() + notes.chars().count();
-        if used > max {
-            return Ok(self.smallest(max));
-        }
-        let left = max - used;
-        if let Some(body) = fold::whole(&self.log, left)? {
-            return Ok(header + &body.text + notes);
-        }
-        // The hint is short, but how short depends on what is left out.
-        let room = left.saturating_sub(self.hint(&WIDEST).chars().count() + 1);
-        let body = fold::fold(&self.log, self.kind(), room)?;
-        if !body.is_truncated {
-            return Ok(header + &body.text + notes);
-        }
-        let hint = self.hint(&Hint::of(&body)) + "\n";
-        let text = header + &body.text + notes + &hint;
+        let Some(left) = max.checked_sub(used) else {
+            return self.smallest(max);
+        };
+        let mut body = self.body(left, |body| match body.is_truncated {
+            true => chars_of(&self.hint(body)) + 1,
+            false => 0,
+        });
+        let problem = body.problem.take();
+        let problem = problem.map(|problem| format!("[ash] {}\n", plain(&problem)));
+        let hint = match body.is_truncated {
+            true => self.hint(&body) + "\n",
+            false => String::new(),
+        };
+        let text = header + &body.text + notes + &problem.unwrap_or_default() + &hint;
         if text.chars().count() > max {
-            return Ok(self.smallest(max));
+            return self.smallest(max);
         }
-        Ok(text)
+        text
+    }
+
+    /// What is shown of the output of a command that has ended. If there is
+    /// something wrong with the log, the result stays what it is.
+    pub fn body(&self, max: usize, hint: impl Fn(&Body) -> usize) -> Body {
+        let body = fold::fold(&self.log, &self.secrets, self.kind(), max, hint);
+        body.unwrap_or_else(|error| Body {
+            problem: Some(format!("cannot read the log: {error}")),
+            ..Body::default()
+        })
     }
 
     /// The same for a command that still runs: its last lines. Without
@@ -269,7 +353,7 @@ impl Target {
         if used > max {
             return Ok(self.smallest(max));
         }
-        let body = last_lines(&mut parts, max - used, &extent)?;
+        let body = self.last_lines(&mut parts, max - used, &extent)?;
         Ok(head + &body.text + &hints)
     }
 
@@ -283,12 +367,13 @@ impl Target {
     /// The log, and the lines that it has so far.
     pub fn extent(&self) -> io::Result<(Vec<Part>, Extent)> {
         let mut parts = open_log(&self.log)?;
-        let mut extent = Extent::of(&mut parts)?;
+        let mut extent = Extent::of(&mut parts, &self.secrets)?;
         if self.is_open() && extent.unfinished.is_none() {
             // The merged log only has a line once it has an end.
             for stream in STREAMS {
                 let stream = open_log(&stream_log(&self.log, stream))?;
-                let mut end = Extent::of(&mut stream.into_iter().collect::<Vec<_>>())?;
+                let mut stream: Vec<Part> = stream.into_iter().collect();
+                let mut end = Extent::of(&mut stream, &self.secrets)?;
                 extent.unfinished = extent.unfinished.or(end.unfinished.take());
             }
         }
@@ -352,15 +437,19 @@ impl Target {
     }
 
     /// `[ash] 2 error lines recognised, all shown. Full log: ash log 12:22-240`
-    fn hint(&self, hint: &Hint) -> String {
-        let errors = match (hint.errors, self.kind()) {
-            _ if hint.is_binary => String::new(),
+    fn hint(&self, body: &Body) -> String {
+        if body.is_binary {
+            return format!("[ash] Full log: {}", self.log.display());
+        }
+        let log = ash(&format!("log {}", self.run));
+        let mut text = "[ash] ".to_owned();
+        text += &match (body.error_lines, self.kind()) {
             (0, Kind::Failure) => {
                 "No error line recognised, which does not prove success. ".to_owned()
             }
             (0, Kind::Success) => String::new(),
             (errors, kind) => {
-                let shown = match hint.shown {
+                let shown = match body.error_lines_shown {
                     shown if shown == errors => "all".to_owned(),
                     shown => shown.to_string(),
                 };
@@ -372,55 +461,40 @@ impl Target {
                 format!("{errors} recognised{odd}, {shown} shown. ")
             }
         };
-        let log = ash(&format!("log {}", self.run));
-        match hint.gap {
-            _ if hint.is_binary => format!("[ash] Full log: {}", self.log.display()),
-            Some((start, end)) => format!("[ash] {errors}Full log: {log}:{start}-{end}"),
-            None => format!("[ash] {errors}Full log: {log} --raw"),
+        if body.unlisted > 0 {
+            let tests = plural(body.unlisted, "more failed test");
+            // With some room for what they say
+            let max = (chars_of(&body.text) + body.unlisted_chars) * 4 / 3 + 1000;
+            let max = max.next_multiple_of(1000);
+            text += &format!("Not listed: {tests}, see {log} --max-chars {max}. ");
         }
+        text += &match body.gap() {
+            Some((start, end)) => format!("Full log: {log}:{start}-{end}"),
+            None => format!("Full log: {log} --raw"),
+        };
+        text
     }
-}
 
-/// What the hint depends on.
-struct Hint {
-    errors: usize,
-    shown: usize,
-    gap: Option<(usize, usize)>,
-    is_binary: bool,
-}
-
-/// As long as a hint can get.
-const WIDEST: Hint = Hint {
-    errors: 99_999_999,
-    shown: 88_888_888,
-    gap: Some((99_999_999, 99_999_999)),
-    is_binary: false,
-};
-
-impl Hint {
-    fn of(body: &Body) -> Self {
-        Self {
-            errors: body.error_lines,
-            shown: body.error_lines_shown,
-            gap: body.gaps.first().copied(),
-            is_binary: body.is_binary,
+    /// The last lines of a log that still grows.
+    fn last_lines(&self, parts: &mut [Part], max: usize, extent: &Extent) -> io::Result<Body> {
+        let total = extent.last;
+        let start = (total.saturating_sub(RUNNING_LINES) + 1).max(extent.first);
+        let mut body = fold::part(parts, &self.secrets, (start, total), Keep::End, max)?;
+        body.total_lines = total;
+        match body.gaps.first_mut() {
+            Some(gap) => gap.0 = 1,
+            None if start > 1 => body.gaps.push((1, start - 1)),
+            None => {}
         }
+        body.is_truncated |= !body.gaps.is_empty();
+        Ok(body)
     }
 }
 
-/// The last lines of a log that still grows.
-fn last_lines(parts: &mut [Part], max: usize, extent: &Extent) -> io::Result<Body> {
-    let total = extent.last;
-    let start = (total.saturating_sub(RUNNING_LINES) + 1).max(extent.first);
-    let mut body = fold::part(parts, (start, total), Keep::End, max)?;
-    body.total_lines = total;
-    match body.gaps.first_mut() {
-        Some(gap) => gap.0 = 1,
-        None if start > 1 => body.gaps.push((1, start - 1)),
-        None => {}
-    }
-    body.is_truncated |= !body.gaps.is_empty();
-    Ok(body)
+/// Says that the lines were not chosen, but only taken as they came.
+fn plain(problem: &str) -> String {
+    let problem = ard::budget::elide_middle(problem, 200).replace('\n', " ");
+    format!("this is not folded as usual, because of an error in ash: {problem}")
 }
 
 /// The last line if it has no end, such as a question.
@@ -449,7 +523,7 @@ pub fn text(targets: &[Target], config: &Config) -> io::Result<String> {
         .saturating_sub(summary.chars().count());
     // The summary says how to go on with those that still run.
     let render = |target: &Target, max| match target.is_open() {
-        true => target.render_open(max, false),
+        true => target.explained(max, |max| target.render_open(max, false)),
         false => target.render(max),
     };
     let wanted: Vec<String> = targets
@@ -668,6 +742,11 @@ pub struct RunResult {
     pub omitted_lines: usize,
     pub error_lines: usize,
     pub error_lines_shown: usize,
+    /// Tests that the log names as failed, and those that `output` does not name.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub failed_tests: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub failed_tests_unlisted: usize,
     pub log: String,
     /// Where `ash log RUN:N-` goes on with a command that still runs, and how
     /// long that has printed nothing.
@@ -679,6 +758,10 @@ pub struct RunResult {
     pub masked_failures: Vec<Masked>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+}
+
+fn is_zero(number: &usize) -> bool {
+    *number == 0
 }
 
 /// The data, and the command that reads what was left out of the only result
@@ -693,8 +776,8 @@ pub fn json(
     let mut render = |index: usize, max| {
         let target: &Target = &targets[index];
         match &mut extents[index] {
-            Some((parts, extent)) => last_lines(parts, max, extent),
-            None => fold::fold(&target.log, target.kind(), max),
+            Some((parts, extent)) => target.last_lines(parts, max, extent),
+            None => Ok(target.body(max, |_| 0)),
         }
     };
     let mut bodies = Vec::new();
@@ -744,10 +827,12 @@ pub fn json(
         omitted_lines: body.omitted_lines(),
         error_lines: body.error_lines,
         error_lines_shown: body.error_lines_shown,
-        output: body.text,
+        failed_tests: body.failed_tests,
+        failed_tests_unlisted: body.unlisted,
         log: target.log.to_string_lossy().into_owned(),
         masked_failures: target.outcome.masked_failures.clone(),
-        notes: target.outcome.notes.clone(),
+        notes: target.notes_in_json(&body),
+        output: body.text,
     });
     let data = RunData {
         exit_code: exit_code(targets, signal),
@@ -757,7 +842,7 @@ pub fn json(
 }
 
 pub fn next(run: u64, body: &Body) -> Vec<String> {
-    let run = match body.gaps.first() {
+    let run = match body.gap() {
         Some((start, end)) => vec![format!("{run}:{start}-{end}")],
         // A line was cut, or it is no text.
         None => vec![run.to_string(), "--raw".to_owned()],

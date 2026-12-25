@@ -34,7 +34,7 @@ pub fn paths(files: Vec<impl AsRef<Path>>, current: &Path) -> Vec<Text> {
     files.iter().map(whole).collect()
 }
 
-fn read(path: &Path) -> Result<Variables, Error> {
+pub fn read(path: &Path) -> Result<Variables, Error> {
     let shown = path.display();
     let failed = |problem: String| Error::new(ErrorCode::EnvFile, problem);
     let cannot = |error| failed(format!("cannot read --env-file {shown}: {error}"));

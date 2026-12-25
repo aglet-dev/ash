@@ -27,6 +27,7 @@ use crate::client::receive_until;
 use crate::config::Config;
 use crate::model::{Error, ErrorCode, exit};
 use crate::process::{self, STOP_SIGNALS};
+use crate::secrets::{self, Secrets};
 use crate::session::Session;
 use crate::targets::Place;
 
@@ -90,6 +91,10 @@ pub struct Outcome {
     pub stopped: Vec<Command>,
     /// Commands that go on in the background.
     pub left: Vec<Command>,
+    /// What there is to say about values that are hidden in all of this.
+    pub notes: Vec<String>,
+    /// Bytes that its commands have printed.
+    pub printed: u64,
 }
 
 /// What the functions of the script and the loop around it share.
@@ -185,15 +190,43 @@ pub fn run(script: &Script, session: Session, config: &Config) -> Result<Outcome
     // This process ends soon, and to clean up a full heap takes time.
     std::mem::forget((context, runtime));
     let host = shared.borrow_mut().host.take();
-    let (stopped, left) = host.expect("nobody else takes it").end(&messages);
+    let host = host.expect("nobody else takes it");
+    let (secrets, printed) = (host.secrets.clone(), host.printed);
+    let (stopped, left) = host.end(&messages);
     let mut shared = shared.borrow_mut();
-    Ok(Outcome {
+    let outcome = Outcome {
         end,
         console: std::mem::take(&mut shared.console),
         is_console_cut: shared.is_console_cut,
         stopped,
         left,
+        notes: secrets.problems().collect(),
+        printed,
+    };
+    Ok(match secrets.is_empty() {
+        true => outcome,
+        false => without_secrets(outcome, &secrets),
     })
+}
+
+/// The script has got every value, but whoever reads its result does not.
+fn without_secrets(mut outcome: Outcome, secrets: &Secrets) -> Outcome {
+    outcome.end = match outcome.end {
+        End::Returned(value) => End::Returned(value.map(|json| secrets.hide_json(&json))),
+        End::Failed(error) => {
+            let message = secrets.hide(&error.message);
+            End::Failed(Error::new(error.code, message))
+        }
+        End::Signal(signal) => End::Signal(signal),
+    };
+    outcome.console = secrets.hide(&outcome.console).into_owned();
+    for command in outcome.stopped.iter_mut().chain(&mut outcome.left) {
+        command.command = secrets.hide(&command.command).into_owned();
+    }
+    if secrets.was_seen() {
+        outcome.notes.push(secrets::NOTE.to_owned());
+    }
+    outcome
 }
 
 /// What can end a script from outside.

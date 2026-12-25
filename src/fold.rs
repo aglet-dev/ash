@@ -1,13 +1,15 @@
 //! Makes a log fit into a number of characters.
 //!
-//! What fits is shown as a whole. Of a failure that does not, `ard` chooses the
-//! lines, by the errors it recognises.
+//! What is short is shown as a whole. Of the rest, `focus` shows what matters,
+//! by the errors that `ard` recognises. That holds the log in memory, so a very
+//! long one is read piece by piece instead.
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::ControlFlow;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 
 use ard::budget::clip_line;
@@ -16,15 +18,23 @@ use ard::digest::recognise::{self, Rank};
 use serde::Deserialize;
 
 use crate::capture::{Part, open_log};
+use crate::failures::Finder;
+use crate::focus::{self, Whole};
+use crate::secrets::Secrets;
 
 /// Of a longer line, the rest is only counted.
 const MAX_LINE_BYTES: usize = 1 << 20;
 /// Characters shown of a line in an output that is cut.
-const MAX_LINE_CHARS: usize = 300;
+pub const MAX_LINE_CHARS: usize = 300;
 /// Lines shown of a success that is too long.
-const SUCCESS_LINES: usize = 20;
+pub const SUCCESS_LINES: usize = 20;
 /// The mark for lines that are left out, at its longest.
-const MARK: usize = 80;
+pub const MARK: usize = 100;
+/// An output of so many characters is shown as it is. To leave out a part of it
+/// saves little, and may cost another call.
+pub const SHORT: usize = 2000;
+/// Longer logs are not held in memory.
+const MAX_WHOLE: u64 = 8 << 20;
 
 /// The part of a log that is shown.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -40,11 +50,52 @@ pub struct Body {
     pub error_lines_shown: usize,
     /// The log is no text, and only its size is shown.
     pub is_binary: bool,
+    /// Whether nothing is left out but tests that have passed and calls inside
+    /// of libraries.
+    pub is_nearly_whole: bool,
+    /// Tests that the log names as failed, and those that are neither shown nor
+    /// listed.
+    pub failed_tests: usize,
+    pub unlisted: usize,
+    /// Characters that it would take to list these too.
+    pub unlisted_chars: usize,
+    /// Why this is not what it should be, if choosing the lines has failed.
+    pub problem: Option<String>,
 }
 
 impl Body {
     pub fn omitted_lines(&self) -> usize {
         self.gaps.iter().map(|(start, end)| end - start + 1).sum()
+    }
+
+    /// The longest part that is left out.
+    pub fn gap(&self) -> Option<(usize, usize)> {
+        let gaps = self.gaps.iter().rev().copied();
+        gaps.max_by_key(|(start, end)| end - start)
+    }
+
+    /// Marks lines that are left out.
+    pub fn push_mark(&mut self, (start, end): (usize, usize), errors: usize, passed: usize) {
+        let lines = match start == end {
+            true => format!("line {start}"),
+            false => format!("lines {start}-{end}"),
+        };
+        let mut what = String::new();
+        if errors > 0 {
+            what += &format!(", {}", plural(errors, "error line"));
+        }
+        if passed > 0 {
+            what += &format!(", {}", plural(passed, "passed test"));
+        }
+        self.text += &format!("[ash: {lines} left out{what}]\n");
+        self.is_truncated = true;
+    }
+
+    /// The same for tests that have passed, with others between them.
+    pub fn push_passed(&mut self, (start, end): (usize, usize), count: usize) {
+        let tests = plural(count, "passed test");
+        self.text += &format!("[ash: {tests} in lines {start}-{end} left out]\n");
+        self.is_truncated = true;
     }
 }
 
@@ -56,14 +107,14 @@ pub enum Kind {
 }
 
 /// The whole log, if it is text of at most `max` characters.
-pub fn whole(log: &Path, max: usize) -> io::Result<Option<Body>> {
+pub fn whole(log: &Path, secrets: &Secrets, max: usize) -> io::Result<Option<Body>> {
     if is_binary(log)? || first_line(log)? > 1 {
         return Ok(None);
     }
     let mut body = Body::default();
     let mut left = max;
     let mut is_whole = true;
-    each_line(log, |number, line| {
+    each_line(log, secrets, |number, line| {
         let chars = line.text.chars().count() + 1;
         if chars > left || line.dropped_chars > 0 {
             is_whole = false;
@@ -80,10 +131,20 @@ pub fn whole(log: &Path, max: usize) -> io::Result<Option<Body>> {
     Ok(is_whole.then_some(body))
 }
 
-/// The log in at most `max` characters.
-pub fn fold(log: &Path, kind: Kind, max: usize) -> io::Result<Body> {
-    if let Some(body) = whole(log, max)? {
-        return Ok(body);
+/// The log in at most `max` characters, together with `hint`, which stands
+/// below anything that is not whole.
+pub fn fold(
+    log: &Path,
+    secrets: &Secrets,
+    kind: Kind,
+    max: usize,
+    hint: impl Fn(&Body) -> usize,
+) -> io::Result<Body> {
+    let whole = whole(log, secrets, max)?;
+    if let Some(body) = &whole
+        && body.text.chars().count() <= SHORT
+    {
+        return Ok(whole.unwrap_or_default());
     }
     if is_binary(log)? {
         let size = log.metadata()?.len();
@@ -99,23 +160,183 @@ pub fn fold(log: &Path, kind: Kind, max: usize) -> io::Result<Body> {
             ..Body::default()
         });
     }
+    let folded = guarded(|| focused(log, secrets, kind, max, &hint));
+    better(folded, whole, log, secrets, max, hint)
+}
+
+/// The folded log, or the whole one if that is hardly longer. Whatever has gone
+/// wrong with the first, the output has to be seen.
+fn better(
+    folded: Result<Body, String>,
+    whole: Option<Body>,
+    log: &Path,
+    secrets: &Secrets,
+    max: usize,
+    hint: impl Fn(&Body) -> usize,
+) -> io::Result<Body> {
+    match (folded, whole) {
+        (Ok(body), Some(whole)) => {
+            // What says less than the command must be shorter, and what may be
+            // missed must save a good part.
+            let all = whole.text.chars().count();
+            let most = match body.is_nearly_whole {
+                true => all * 9 / 10,
+                false => all * 3 / 4,
+            };
+            let chars = body.text.chars().count() + hint(&body);
+            Ok(if chars <= most { body } else { whole })
+        }
+        (Ok(body), None) => Ok(body),
+        (Err(problem), whole) => {
+            let body = match whole {
+                Some(whole) => whole,
+                None => {
+                    let room = max.saturating_sub(WIDEST_HINT);
+                    ends(
+                        log,
+                        secrets,
+                        room,
+                        room.saturating_sub(MARK) / 5,
+                        usize::MAX,
+                    )?
+                }
+            };
+            Ok(Body {
+                problem: Some(problem),
+                ..body
+            })
+        }
+    }
+}
+
+/// The characters that a hint takes at most.
+const WIDEST_HINT: usize = 200;
+
+/// Runs this, and turns a panic in it into its message.
+fn guarded(fold: impl FnOnce() -> io::Result<Body>) -> Result<Body, String> {
+    let hook = panic::take_hook();
+    panic::set_hook(Box::new(|_| {}));
+    let result = panic::catch_unwind(AssertUnwindSafe(fold));
+    panic::set_hook(hook);
+    match result {
+        Ok(Ok(body)) => Ok(body),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(panic) => {
+            let text = panic.downcast_ref::<&str>().map(|text| (*text).to_owned());
+            let text = text.or_else(|| panic.downcast_ref::<String>().cloned());
+            Err(text.unwrap_or_else(|| "a panic".to_owned()))
+        }
+    }
+}
+
+/// What matters of a log, with room for a hint in at most `max` characters.
+fn focused(
+    log: &Path,
+    secrets: &Secrets,
+    kind: Kind,
+    max: usize,
+    hint: &impl Fn(&Body) -> usize,
+) -> io::Result<Body> {
+    let fold = |room: usize| match read_whole(log, secrets)? {
+        Some(whole) if kind == Kind::Success => Ok(whole.of_success(room)),
+        Some(whole) => Ok(whole.of_failure(room)),
+        None => piecewise(log, secrets, kind, room),
+    };
+    // How long the hint is depends on what is left out.
+    let widest = Body {
+        error_lines: 99_999_999,
+        error_lines_shown: 88_888_888,
+        unlisted: usize::from(kind == Kind::Failure) * 99_999,
+        unlisted_chars: 9_999_999,
+        gaps: vec![(99_999_999, 199_999_999)],
+        is_truncated: true,
+        ..Body::default()
+    };
+    let is_right = |body: &Body| body.text.chars().count() + hint(body) <= max;
+    // Most often, no test is missing in the list.
+    let usual = Body {
+        unlisted: 0,
+        ..widest.clone()
+    };
+    let body = fold(max.saturating_sub(hint(&usual)))?;
+    match is_right(&body) {
+        true => Ok(body),
+        false => fold(max.saturating_sub(hint(&widest))),
+    }
+}
+
+/// `None` if the log is too long for that.
+fn read_whole(log: &Path, secrets: &Secrets) -> io::Result<Option<Whole>> {
+    let Some(file) = open(log)? else {
+        return Ok(None);
+    };
+    if file.metadata()?.len() > MAX_WHOLE {
+        return Ok(None);
+    }
+    let mut whole = Whole {
+        first: first_line(log)?,
+        lines: Vec::new(),
+        errors: Vec::new(),
+    };
+    each_line(log, secrets, |_, line| {
+        let mut text = line.text.into_owned();
+        if let Some(lost) = line.overwritten {
+            text = match text.trim().is_empty() {
+                true => lost,
+                false => format!("{lost} \u{240d} {text}"),
+            };
+        }
+        if line.dropped_chars > 0 {
+            text += &format!(" [ash: {} characters left out]", line.dropped_chars);
+        }
+        whole.errors.push(is_error(&text));
+        whole.lines.push(text);
+        ControlFlow::Continue(())
+    })?;
+    Ok(Some(whole))
+}
+
+/// The same without holding the log in memory.
+fn piecewise(log: &Path, secrets: &Secrets, kind: Kind, max: usize) -> io::Result<Body> {
     if kind == Kind::Success {
-        let mut body = ends(log, max, 0, SUCCESS_LINES)?;
+        let mut body = ends(log, secrets, max, 0, SUCCESS_LINES)?;
         // The other way round, a script may have swallowed a failure.
-        if let Ok(digest) = ard::digest::read_file(log, &limits(max)) {
-            body.error_lines = digest.data.error_lines.max(body.error_lines_shown);
+        if let Some(chosen) = choose(secrets.reader(File::open(log)?), max) {
+            body.error_lines = chosen.error_lines.max(body.error_lines_shown);
         }
         return Ok(body);
     }
-    match digest(log, max) {
-        Some(body) if body.error_lines > 0 => Ok(body),
-        _ => ends(log, max, max.saturating_sub(MARK) / 5, usize::MAX),
-    }
+    let mut finder = Finder::default();
+    each_line(log, secrets, |number, line| {
+        finder.take(number, &line.text);
+        ControlFlow::Continue(())
+    })?;
+    let failed = finder.finish();
+    // Their details may be shown as well, but nobody knows before.
+    let names = focus::list(&failed, &Default::default(), max * 3 / 4);
+    let room = max - names.text.chars().count();
+    let mut body = match digest(log, secrets, room) {
+        Some(body) if body.error_lines > 0 => body,
+        _ => ends(
+            log,
+            secrets,
+            room,
+            room.saturating_sub(MARK) / 5,
+            usize::MAX,
+        )?,
+    };
+    names.add_to(&mut body);
+    body.failed_tests = failed.len();
+    Ok(body)
 }
 
 /// Every line, with whether it is recognised as an error. `None` for a log that
 /// is no text or longer than `max` bytes.
-pub fn judged_lines(log: &Path, max: u64) -> io::Result<Option<Vec<(String, bool)>>> {
+pub fn judged_lines(
+    log: &Path,
+    secrets: &Secrets,
+    max: u64,
+) -> io::Result<Option<Vec<(String, bool)>>> {
     let size = match open(log)? {
         Some(file) => file.metadata()?.len(),
         None => 0,
@@ -124,7 +345,7 @@ pub fn judged_lines(log: &Path, max: u64) -> io::Result<Option<Vec<(String, bool
         return Ok(None);
     }
     let (mut lines, mut is_whole) = (Vec::new(), true);
-    each_line(log, |_, line| {
+    each_line(log, secrets, |_, line| {
         is_whole &= line.dropped_chars == 0;
         lines.push((line.text.to_string(), is_error(&line.text)));
         ControlFlow::Continue(())
@@ -140,7 +361,9 @@ pub fn each_text_line(
     if is_binary(log)? {
         return Ok(());
     }
-    each_line(log, |number, line| sink(number, &line.text))
+    each_line(log, &Secrets::default(), |number, line| {
+        sink(number, &line.text)
+    })
 }
 
 /// The last `max` bytes of a log as text, otherwise as it is, and whether more
@@ -205,23 +428,24 @@ fn limits(max: usize) -> ard_config::Config {
 
 /// `ard` hands out the lines it has chosen only as JSON.
 #[derive(Deserialize)]
-struct Chosen {
-    data: ChosenData,
+struct Envelope {
+    data: Chosen,
 }
 
 #[derive(Deserialize)]
-struct ChosenData {
+pub struct Chosen {
     total_lines: usize,
-    error_lines: usize,
+    pub error_lines: usize,
     error_lines_shown: usize,
-    lines: Vec<ChosenLine>,
+    pub lines: Vec<ChosenLine>,
     left_out: Vec<LeftOut>,
 }
 
+/// A line, or several equal ones.
 #[derive(Deserialize)]
-struct ChosenLine {
-    n: usize,
-    count: usize,
+pub struct ChosenLine {
+    pub n: usize,
+    pub count: usize,
     col: usize,
     text: String,
     truncated_chars: usize,
@@ -234,16 +458,45 @@ struct LeftOut {
     errors: usize,
 }
 
+impl ChosenLine {
+    pub fn is_cut(&self) -> bool {
+        self.col > 1 || self.truncated_chars > 0
+    }
+
+    /// With the line break.
+    pub fn shown(&self) -> String {
+        let mut shown = String::new();
+        if self.col > 1 {
+            shown += &format!("[ash: {} characters left out] ", self.col - 1);
+        }
+        shown += &self.text;
+        if self.truncated_chars > 0 {
+            shown += &format!(" [ash: {} characters left out]", self.truncated_chars);
+        }
+        shown.push('\n');
+        shown
+    }
+}
+
+/// The lines that `ard` chooses for so much room, or `None` if it cannot.
+pub fn choose(from: impl Read, room: usize) -> Option<Chosen> {
+    if room == 0 {
+        return None;
+    }
+    let digest = ard::digest::read_stream(from, &limits(room)).ok()?;
+    let json = digest.to_envelope(None, &ard_config::Overrides::default());
+    let json = serde_json::to_value(&json).ok()?;
+    let Envelope { data } = serde_json::from_value(json).ok()?;
+    Some(data)
+}
+
 /// `None` if `ard` cannot read the log, or not in so little space.
-fn digest(log: &Path, max: usize) -> Option<Body> {
+fn digest(log: &Path, secrets: &Secrets, max: usize) -> Option<Body> {
     let mut room = max;
     let before = first_line(log).ok()? - 1;
     for _ in 0..6 {
-        let digest = ard::digest::read_file(log, &limits(room)).ok()?;
-        let json = digest.to_envelope(None, &ard_config::Overrides::default());
-        let json = serde_json::to_value(&json).ok()?;
-        let chosen: Chosen = serde_json::from_value(json).ok()?;
-        let body = lay_out(chosen.data, before);
+        let chosen = choose(secrets.reader(open(log).ok()??), room)?;
+        let body = lay_out(chosen, before);
         let chars = body.text.chars().count();
         if chars <= max {
             return Some(body);
@@ -255,7 +508,7 @@ fn digest(log: &Path, max: usize) -> Option<Body> {
 }
 
 /// `before` is the number of lines before those that `ard` has seen.
-fn lay_out(data: ChosenData, before: usize) -> Body {
+fn lay_out(data: Chosen, before: usize) -> Body {
     let mut body = Body {
         total_lines: before + data.total_lines,
         error_lines: data.error_lines,
@@ -279,16 +532,8 @@ fn lay_out(data: ChosenData, before: usize) -> Body {
         while let Some(gap) = gaps.next_if(|gap| gap.start < line.n) {
             push_gap(&mut body, before + gap.start, before + gap.end, gap.errors);
         }
-        let mut shown = String::new();
-        if line.col > 1 {
-            shown += &format!("[ash: {} characters left out] ", line.col - 1);
-        }
-        shown += &line.text;
-        if line.truncated_chars > 0 {
-            shown += &format!(" [ash: {} characters left out]", line.truncated_chars);
-        }
-        body.is_truncated |= line.col > 1 || line.truncated_chars > 0;
-        shown.push('\n');
+        let shown = line.shown();
+        body.is_truncated |= line.is_cut();
         body.text += &shown;
         let more = line.count - 1;
         let number = before + line.n;
@@ -305,19 +550,9 @@ fn lay_out(data: ChosenData, before: usize) -> Body {
     body
 }
 
-/// Marks lines that are left out.
 fn push_gap(body: &mut Body, start: usize, end: usize, errors: usize) {
+    body.push_mark((start, end), errors, 0);
     body.gaps.push((start, end));
-    body.is_truncated = true;
-    let lines = match start == end {
-        true => format!("line {start}"),
-        false => format!("lines {start}-{end}"),
-    };
-    let errors = match errors {
-        0 => String::new(),
-        errors => format!(", {}", plural(errors, "error line")),
-    };
-    body.text += &format!("[ash: {lines} left out{errors}]\n");
 }
 
 pub fn plural(count: usize, noun: &str) -> String {
@@ -333,7 +568,13 @@ pub fn plural(count: usize, noun: &str) -> String {
 
 /// The lines at both ends of a log. The beginning takes at most `head`
 /// characters, and the end what is left, but no more than `max_tail` lines.
-fn ends(log: &Path, max: usize, head: usize, max_tail: usize) -> io::Result<Body> {
+fn ends(
+    log: &Path,
+    secrets: &Secrets,
+    max: usize,
+    head: usize,
+    max_tail: usize,
+) -> io::Result<Body> {
     let before = first_line(log)? - 1;
     let marks = if before > 0 { 2 * MARK } else { MARK };
     let room = max.saturating_sub(marks);
@@ -342,7 +583,7 @@ fn ends(log: &Path, max: usize, head: usize, max_tail: usize) -> io::Result<Body
     let mut end: VecDeque<Shown> = VecDeque::new();
     let (mut start_cost, mut end_cost) = (0, 0);
     let mut total = before;
-    each_line(log, |number, line| {
+    each_line(log, secrets, |number, line| {
         total = number;
         let line = Shown::new(&line, width);
         if before + start.len() + 1 == total && start_cost + line.cost <= head {
@@ -433,6 +674,7 @@ pub enum Keep {
 /// text: `gaps` tells what is missing.
 pub fn part(
     parts: &mut [Part],
+    secrets: &Secrets,
     (start, end): (usize, usize),
     keep: Keep,
     max: usize,
@@ -470,7 +712,7 @@ pub fn part(
         ControlFlow::Continue(())
     };
     for part in parts {
-        read_lines(part, &mut take)?;
+        read_lines(part, secrets, &mut take)?;
     }
     let mut body = Body {
         total_lines: total,
@@ -496,6 +738,8 @@ struct Line<'a> {
     text: Cow<'a, str>,
     /// Characters after `MAX_LINE_BYTES`.
     dropped_chars: usize,
+    /// The first error in it that a terminal would not show any more.
+    overwritten: Option<String>,
 }
 
 /// A command that has not started may have no log. That counts as empty.
@@ -519,7 +763,7 @@ pub struct Extent {
 }
 
 impl Extent {
-    pub fn of(parts: &mut [Part]) -> io::Result<Self> {
+    pub fn of(parts: &mut [Part], secrets: &Secrets) -> io::Result<Self> {
         let first = parts.first().map_or(1, |(_, first)| *first as usize);
         let Some((file, begin)) = parts.last_mut() else {
             return Ok(Self {
@@ -530,7 +774,7 @@ impl Extent {
         let mut last = *begin as usize - 1;
         let mut unfinished = None;
         let mut sink = |line: Line| {
-            unfinished = Some(line.text.into_owned());
+            unfinished = Some(secrets.hide(&line.text).into_owned());
             ControlFlow::Continue(())
         };
         let mut splitter = Splitter::default();
@@ -559,9 +803,13 @@ impl Extent {
 }
 
 /// Reads the part of a log that is written, with the numbers of the lines.
-fn each_line(log: &Path, sink: impl FnMut(usize, Line) -> ControlFlow<()>) -> io::Result<()> {
+fn each_line(
+    log: &Path,
+    secrets: &Secrets,
+    sink: impl FnMut(usize, Line) -> ControlFlow<()>,
+) -> io::Result<()> {
     match open_log(log)?.pop() {
-        Some(mut part) => read_lines(&mut part, sink),
+        Some(mut part) => read_lines(&mut part, secrets, sink),
         None => Ok(()),
     }
 }
@@ -574,11 +822,17 @@ fn first_line(log: &Path) -> io::Result<usize> {
 /// Reads piece by piece from the beginning, so the length does not matter.
 fn read_lines(
     (file, first): &mut Part,
+    secrets: &Secrets,
     mut sink: impl FnMut(usize, Line) -> ControlFlow<()>,
 ) -> io::Result<()> {
     let mut number = *first as usize - 1;
-    let mut sink = |line: Line| {
+    let mut sink = |mut line: Line| {
         number += 1;
+        if !secrets.is_empty() {
+            line.text = Cow::Owned(secrets.hide(&line.text).into_owned());
+            let lost = line.overwritten.take();
+            line.overwritten = lost.map(|text| secrets.hide(&text).into_owned());
+        }
         sink(number, line)
     };
     let mut splitter = Splitter::default();
@@ -590,7 +844,7 @@ fn read_lines(
 
 /// Hands on what a file has, until its end or until `sink` has enough.
 pub fn read_pieces(
-    from: &mut File,
+    from: &mut impl Read,
     mut sink: impl FnMut(&[u8]) -> ControlFlow<()>,
 ) -> io::Result<()> {
     let mut buffer = vec![0; 64 * 1024];
@@ -613,6 +867,7 @@ struct Splitter {
     /// follows.
     held_cr: bool,
     is_open: bool,
+    overwritten: Option<String>,
 }
 
 impl Splitter {
@@ -644,6 +899,10 @@ impl Splitter {
     fn extend(&mut self, bytes: &[u8]) {
         if std::mem::take(&mut self.held_cr) {
             // The cursor went back, and this takes the place of what was there.
+            if self.overwritten.is_none() {
+                let text = clean(String::from_utf8_lossy(&self.line));
+                self.overwritten = is_error(&text).then(|| text.into_owned());
+            }
             self.line.clear();
             self.dropped_chars = 0;
         }
@@ -668,6 +927,7 @@ impl Splitter {
         let result = sink(Line {
             text: clean(text),
             dropped_chars: std::mem::take(&mut self.dropped_chars),
+            overwritten: self.overwritten.take(),
         });
         self.line.clear();
         result
@@ -751,6 +1011,10 @@ mod tests {
 
     use super::*;
 
+    fn fold(log: &Path, kind: Kind, max: usize) -> io::Result<Body> {
+        super::fold(log, &Secrets::default(), kind, max, |_| 0)
+    }
+
     struct TestLog(PathBuf);
 
     impl TestLog {
@@ -807,7 +1071,8 @@ mod tests {
         let text = numbered(1..=600) + "error: swallowed\n" + &numbered(602..=1000);
         let log = TestLog::new("success", text);
         let body = fold(&log.0, Kind::Success, 8000).unwrap();
-        let expected = "[ash: lines 1-980 left out]\n".to_owned() + &numbered(981..=1000);
+        let expected =
+            "[ash: lines 1-980 left out, 1 error line]\n".to_owned() + &numbered(981..=1000);
         assert_eq!(body.text, expected);
         assert_eq!((body.error_lines, body.error_lines_shown), (1, 0));
         assert_eq!((body.total_lines, body.omitted_lines()), (1000, 980));
@@ -820,10 +1085,14 @@ mod tests {
         let log = TestLog::new("middle", text);
         let body = fold(&log.0, Kind::Failure, 4000).unwrap();
         assert!(body.text.contains(error), "{}", body.text);
-        assert!(body.text.starts_with("step 1 is done\n"));
+        // The steps before it say nothing about it.
+        assert!(
+            body.text
+                .starts_with("[ash: lines 1-1499 left out]\nstep 1500 is done\n")
+        );
         assert!(body.text.ends_with("step 3000 is done\n"));
+        assert!(body.text.chars().count() < 1000, "{}", body.text);
         assert_eq!((body.error_lines, body.error_lines_shown), (1, 1));
-        assert!(body.text.contains("] left out") || body.text.contains(" left out]"));
         assert!(!body.text.contains("[ard"));
     }
 
@@ -869,8 +1138,16 @@ mod tests {
     #[test]
     fn a_part_starts_and_ends_where_it_was_asked_to() {
         let log = TestLog::new("part", numbered(1..=100));
-        let part =
-            |lines, keep, max| part(&mut open_log(&log.0).unwrap(), lines, keep, max).unwrap();
+        let part = |lines, keep, max| {
+            part(
+                &mut open_log(&log.0).unwrap(),
+                &Secrets::default(),
+                lines,
+                keep,
+                max,
+            )
+            .unwrap()
+        };
         let body = part((5, 7), Keep::Start, 1000);
         assert_eq!((body.text, body.gaps), (numbered(5..=7), vec![]));
         // Three lines of 15 characters
@@ -881,9 +1158,34 @@ mod tests {
         let body = part((99, 200), Keep::Start, 1000);
         assert_eq!((body.text, body.gaps), (numbered(99..=100), vec![]));
         assert_eq!(
-            Extent::of(&mut open_log(&log.0).unwrap()).unwrap().total(),
+            Extent::of(&mut open_log(&log.0).unwrap(), &Secrets::default())
+                .unwrap()
+                .total(),
             100
         );
+    }
+
+    #[test]
+    fn an_error_while_folding_hides_nothing() {
+        let panics = || guarded(|| panic!("at line {}", 7));
+        assert_eq!(panics(), Err("at line 7".to_owned()));
+        assert!(guarded(|| Err(io::Error::other("x"))).is_err());
+        let text = numbered(1..=200);
+        let log = TestLog::new("panic", &text);
+        let better = |max| {
+            let secrets = Secrets::default();
+            let whole = whole(&log.0, &secrets, max).unwrap();
+            super::better(panics(), whole, &log.0, &secrets, max, |_| 0).unwrap()
+        };
+        let body = better(8000);
+        assert_eq!(body.text, text);
+        assert_eq!(body.problem.as_deref(), Some("at line 7"));
+        // Too long to be shown whole
+        let body = better(1000);
+        assert!(
+            body.text.starts_with("step 1 is done\n") && body.text.ends_with("step 200 is done\n")
+        );
+        assert!(body.text.chars().count() <= 1000 && body.problem.is_some());
     }
 
     #[test]

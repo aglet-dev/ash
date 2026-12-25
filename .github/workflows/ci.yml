@@ -58,6 +58,11 @@ jobs:
         run: cargo clippy --all-targets --locked --target "$TARGET" -- -D warnings
       - run: cargo build --release --locked --target "$TARGET" --bin ash
       - run: cargo test --release --locked --target "$TARGET" --test performance -- --ignored --nocapture --test-threads=1
+      # The runner has both. This one takes JUnit from Maven Central.
+      - name: Try Gradle and its daemon
+        run: |
+          gradle --version
+          cargo test --release --locked --target "$TARGET" --test gradle -- --ignored --nocapture
       - name: Pack
         run: |
           version=$(cargo metadata --no-deps --locked --format-version 1 | jq -r '.packages[0].version')

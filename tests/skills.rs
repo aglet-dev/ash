@@ -7,9 +7,9 @@ use std::collections::BTreeSet;
 
 use common::Workspace;
 
-const COMMANDS: [&str; 13] = [
+const COMMANDS: [&str; 14] = [
     "run", "again", "eval", "log", "start", "restart", "wait", "stop", "use", "status", "bind",
-    "unbind", "end",
+    "unbind", "end", "stats",
 ];
 
 fn printed(args: &[&str]) -> String {

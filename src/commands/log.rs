@@ -11,6 +11,7 @@ use ash::jobs;
 use ash::model::{Envelope, Error};
 use ash::output::{self, Target};
 use ash::protocol::Status;
+use ash::secrets::Secrets;
 use ash::text::ash;
 use serde::Serialize;
 
@@ -51,6 +52,13 @@ struct LogData {
 }
 
 pub fn log(context: &Context, args: LogArgs) -> Result<Response, Error> {
+    // The command was counted when it has ended, so this only costs.
+    let printed = Some(0);
+    let answer = answer(context, args)?;
+    Ok(Response { printed, ..answer })
+}
+
+fn answer(context: &Context, args: LogArgs) -> Result<Response, Error> {
     let config = Config::resolve(&context.limits, variable)?;
     let session = context.session()?;
     let which = args.which.unwrap_or_default();
@@ -73,15 +81,16 @@ pub fn log(context: &Context, args: LogArgs) -> Result<Response, Error> {
     if args.raw {
         let lines = log.part.filter(|_| !is_whole);
         let lines = lines.map_or((1, usize::MAX), |part| part.lines);
-        print_raw(log.files, lines).map_err(failed)?;
+        let gone_out = print_raw(log.files, &target.secrets, lines).map_err(failed)?;
         return Ok(Response {
-            error: gone(lines),
+            error: gone(lines) + &target.raw_note(),
+            gone_out,
             ..Response::said(String::new())
         });
     }
     let Some(part) = log.part else {
         if context.is_json {
-            let body = fold::fold(&target.log, target.kind(), config.max_chars).map_err(failed)?;
+            let body = target.body(config.max_chars, |_| 0);
             return Ok(log_json(target, &body, None, &log.extent));
         }
         let text = target.render(config.max_chars).map_err(failed)?;
@@ -89,7 +98,13 @@ pub fn log(context: &Context, args: LogArgs) -> Result<Response, Error> {
     };
     let lines = (part.lines.0.max(first), part.lines.1);
     if context.is_json {
-        let body = fold::part(&mut log.files, lines, part.keep, config.max_chars);
+        let body = fold::part(
+            &mut log.files,
+            &target.secrets,
+            lines,
+            part.keep,
+            config.max_chars,
+        );
         let mut body = body.map_err(failed)?;
         body.total_lines = part.total;
         return Ok(log_json(target, &body, Some(lines), &log.extent));
@@ -107,7 +122,8 @@ pub fn log(context: &Context, args: LogArgs) -> Result<Response, Error> {
     let used = "[ash] Lines 99999999-99999999 of 99999999\n".len() + more.len();
     let used = used + (head.clone() + &gone + &later).chars().count();
     let room = config.max_chars.saturating_sub(used);
-    let body = fold::part(&mut log.files, lines, part.keep, room).map_err(failed)?;
+    let body =
+        fold::part(&mut log.files, &target.secrets, lines, part.keep, room).map_err(failed)?;
     head += &gone;
     if lines.0 > lines.1 {
         if gone.is_empty() {
@@ -141,6 +157,10 @@ pub fn log(context: &Context, args: LogArgs) -> Result<Response, Error> {
     if gap.is_none() || part.keep == Keep::End {
         text += &later;
     }
+    let note = target.raw_note();
+    if (text.clone() + &note).chars().count() <= config.max_chars {
+        text += &note;
+    }
     if text.chars().count() > config.max_chars {
         let smallest = plural(used + 100, "character");
         return Err(Error::usage(format!(
@@ -150,21 +170,24 @@ pub fn log(context: &Context, args: LogArgs) -> Result<Response, Error> {
     Ok(Response::said(text))
 }
 
-fn print_raw(files: Vec<Part>, (start, end): (usize, usize)) -> io::Result<()> {
+/// Returns how many bytes that were.
+fn print_raw(files: Vec<Part>, secrets: &Secrets, (start, end): (usize, usize)) -> io::Result<u64> {
     let mut out = io::stdout().lock();
+    let mut printed = 0;
     for (mut file, first) in files {
         let mut line = first as usize;
         file.rewind()?;
-        copy(file, |bytes| {
+        copy(secrets.reader(file), |bytes| {
             for piece in bytes.split_inclusive(|byte| *byte == b'\n') {
                 if (start..=end).contains(&line) {
+                    printed += piece.len() as u64;
                     let _ = out.write_all(piece);
                 }
                 line += usize::from(piece.ends_with(b"\n"));
             }
         })?;
     }
-    Ok(())
+    Ok(printed)
 }
 
 /// First and last line that is in the text.
@@ -193,7 +216,10 @@ fn log_json(
         job: target.job.clone(),
         slot: target.slot.clone(),
         dir: target.dir.clone(),
-        command: target.command.clone().unwrap_or_default(),
+        command: target
+            .secrets
+            .hide(target.command.as_deref().unwrap_or_default())
+            .into_owned(),
         status: target.outcome.status,
         exit_code: target.outcome.exit_code,
         signal: target.outcome.signal.clone(),
