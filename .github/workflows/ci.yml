@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-  # Tests a release before it is published.
+  # Tests a release before it is published, and builds its package.
   workflow_call:
 
 permissions:
@@ -26,6 +26,9 @@ jobs:
     timeout-minutes: 30
     env:
       TARGET: aarch64-apple-darwin
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v7
         with:
@@ -39,3 +42,40 @@ jobs:
         run: cargo clippy --all-targets --locked --target "$TARGET" -- -D warnings
       - run: cargo build --release --locked --target "$TARGET" --bin ash
       - run: cargo test --release --locked --target "$TARGET" --test performance -- --ignored --nocapture --test-threads=1
+      - name: Pack
+        run: |
+          version=$(cargo metadata --no-deps --locked --format-version 1 | jq -r '.packages[0].version')
+          name=ash-$version-$TARGET
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "NAME=$name" >> "$GITHUB_ENV"
+          mkdir -p "dist/$name"
+          cp README.md "target/$TARGET/release/ash" "dist/$name/"
+          cd dist
+          # Keeps macOS from adding files of its own.
+          COPYFILE_DISABLE=1 tar -czf "$name.tar.gz" "$name"
+          rm -r "$name"
+      - name: Unpack and try
+        run: |
+          mkdir try
+          cd try
+          tar -xzf "../dist/$NAME.tar.gz"
+          test "$(tar -tzf "../dist/$NAME.tar.gz" | LC_ALL=C sort | xargs)" = "$NAME/ $NAME/README.md $NAME/ash"
+          ash=$PWD/$NAME/ash
+          test "$("$ash" --version)" = "ash $VERSION"
+          test "$(lipo -archs "$ash")" = arm64
+          # Nothing that a Mac does not have by itself.
+          if otool -L "$ash" | tail -n +2 | grep -vE '^\s+(/usr/lib/|/System/)'; then exit 1; fi
+          otool -l "$ash" | grep -A3 LC_BUILD_VERSION
+          export ASH_SESSION=package
+          "$ash" use "$NAME"
+          "$ash" run 'head -n 1 README.md && ls | sort' | tee output
+          grep -qx '# ash' output
+          test "$("$ash" eval 'return (await ash.run("echo a")).stdout')" = '"a\n"'
+          "$ash" run --detach-after 100ms -- sleep 1 || test $? = 75
+          "$ash" wait 3
+          "$ash" end
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package
+          path: dist/*
+          if-no-files-found: error
