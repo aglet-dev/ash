@@ -51,6 +51,8 @@ Exit codes: that of the command; with several directories, the first that is not
 order of the command line; 124 the time limit; 125 `ash` itself, and then nothing was run, or
 the log was too long; 126 not executable; 127 not found; 128 + N ended by signal N.
 
+The only supported platform is macOS on Apple silicon.
+
 ## Options of every command
 
 {{options}}

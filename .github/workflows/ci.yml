@@ -19,40 +19,23 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  format:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: true
-      - run: cargo fmt --check
-
+  # The only supported platform. The others come later.
   test:
-    name: ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
+    name: aarch64-apple-darwin
+    runs-on: macos-latest
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        # Every target runs on its own architecture, so tests run natively.
-        include:
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl }
-          - { os: macos-latest, target: aarch64-apple-darwin }
-          - { os: macos-15-intel, target: x86_64-apple-darwin }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+    env:
+      TARGET: aarch64-apple-darwin
     steps:
       - uses: actions/checkout@v7
         with:
           # ard is in vendor/ard.
           submodules: true
-      - run: rustup target add ${{ matrix.target }}
-      # tree-sitter, which ard needs, is C code.
-      - if: endsWith(matrix.target, '-musl')
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - run: cargo test --locked --no-fail-fast --target ${{ matrix.target }}
+      - run: cargo fmt --check
+      - if: success() || failure()
+        run: cargo test --locked --no-fail-fast --target "$TARGET"
       # Also if a test has failed, to see all there is to see at once.
       - if: success() || failure()
-        run: cargo clippy --all-targets --locked --target ${{ matrix.target }} -- -D warnings
-      - run: cargo build --release --locked --target ${{ matrix.target }} --bin ash
-      - run: cargo test --release --locked --target ${{ matrix.target }} --test performance -- --ignored --nocapture --test-threads=1
+        run: cargo clippy --all-targets --locked --target "$TARGET" -- -D warnings
+      - run: cargo build --release --locked --target "$TARGET" --bin ash
+      - run: cargo test --release --locked --target "$TARGET" --test performance -- --ignored --nocapture --test-threads=1

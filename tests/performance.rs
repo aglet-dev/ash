@@ -40,8 +40,7 @@ fn ash_adds_less_than_ten_milliseconds() {
     let with_ash = measure(|| workspace.command(&["run", "--", "aid", "out", "x"]));
     let added = (with_ash.0 - direct.0, with_ash.1.saturating_sub(direct.1));
     println!("direct {direct:?}, with ash {with_ash:?}, added {added:?} (median, 95th of 100)");
-    // The target is 10 ms. Starting a process takes longer on some systems, and
-    // machines of a CI are shared.
-    let limit = if cfg!(target_os = "linux") { 10 } else { 100 };
+    // Windows takes longer to start a process, and is not supported yet.
+    let limit = if cfg!(unix) { 10 } else { 100 };
     assert!(added.0 < Duration::from_millis(limit), "{added:?}");
 }

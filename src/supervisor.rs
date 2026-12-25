@@ -697,7 +697,7 @@ impl Run<'_> {
                 {
                     let pid = identity.pid;
                     self.notes.push(format!(
-                        "processes that it has started still run (process group {pid})"
+                        "processes that it has started still run; to end them: kill -- -{pid}"
                     ));
                 }
             }

@@ -68,6 +68,17 @@ fn main() {
             out.flush().unwrap();
             sleep(millis);
         }
+        // The same, in a session of its own
+        #[cfg(unix)]
+        ["escape", file, millis] => {
+            // SAFETY: takes nothing. Without a shell with job control, this
+            // process leads no group.
+            assert!(unsafe { libc::setsid() } > 0);
+            note(file);
+            writeln!(out, "holding").unwrap();
+            out.flush().unwrap();
+            sleep(millis);
+        }
         // Starts another one of itself, which has the same output
         ["nest", file, millis] => {
             note(file);

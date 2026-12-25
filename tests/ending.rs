@@ -300,8 +300,8 @@ fn what_still_holds_the_output_is_ended() {
 fn what_was_put_in_the_background_goes_on() {
     let workspace = Workspace::new();
     let text = match cfg!(windows) {
-        true => "start /b aid hold pids 3000 > hold.log 2>&1",
-        false => "aid hold pids 3000 > hold.log 2>&1 &",
+        true => "start /b aid hold pids 60000 > hold.log 2>&1",
+        false => "aid hold pids 60000 > hold.log 2>&1 &",
     };
     let output = workspace.run(&["run", "--shell", text]);
     assert_eq!(output.exit, 0, "{output:?}");
@@ -312,25 +312,29 @@ fn what_was_put_in_the_background_goes_on() {
         return;
     }
     assert!(
-        output.out.contains("still run (process group "),
+        output.out.contains("still run; to end them: kill -- -"),
         "{}",
         output.out
     );
     assert!(output.took < Duration::from_secs(1), "{:?}", output.took);
     assert!(processes.iter().all(is_running));
-    assert!(all_gone(&processes, Duration::from_secs(10)));
     assert_eq!(workspace.text("hold.log"), "holding\n");
+    // What it says works.
+    let end = output.out.split("to end them: ").nth(1).unwrap().trim();
+    let ended = std::process::Command::new("sh").args(["-c", end]).status();
+    assert!(ended.unwrap().success(), "{end}");
+    assert!(all_gone(&processes, Duration::from_millis(500)));
 }
 
 /// A process that has left its group cannot be ended, but nobody waits for it.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn an_escaped_process_does_not_hold_ash() {
     let workspace = Workspace::new();
     let output = workspace.run(&[
         "run",
         "--shell",
-        "setsid aid hold pids 4000 & sleep 0.3; echo end",
+        "aid escape pids 4000 & sleep 0.3; echo end",
     ]);
     assert_eq!(output.exit, 0, "{output:?}");
     assert!(output.body().ends_with("end\n"), "{}", output.out);
