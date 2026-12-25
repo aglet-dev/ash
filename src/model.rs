@@ -1,0 +1,112 @@
+//! Error codes, exit codes and the JSON envelope shared by every command.
+
+use std::fmt;
+
+use serde::Serialize;
+
+/// Version of the JSON envelope. Within 1.x, fields are only ever added.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// Exit codes that `ash` gives by itself. Any other is that of a command.
+pub mod exit {
+    pub const TIMEOUT: i32 = 124;
+    /// `ash` itself failed, or refused to run.
+    pub const FAILURE: i32 = 125;
+    pub const NOT_EXECUTABLE: i32 = 126;
+    pub const NOT_FOUND: i32 = 127;
+    /// Added to the number of the signal that ended a command.
+    pub const SIGNAL_BASE: i32 = 128;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    Usage,
+    /// A command line that only a shell can run.
+    UnsupportedSyntax,
+    /// A directory that is missing or is none.
+    Directory,
+    /// The directory of the session cannot be used.
+    Session,
+    /// There is no such run.
+    NotFound,
+    Io,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Error {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl Error {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn usage(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Usage, message)
+    }
+
+    pub fn io(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Io, message)
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// The JSON object every command prints under `--json`. All keys are always
+/// present; those that do not apply are `null`.
+#[derive(Debug, Serialize)]
+pub struct Envelope<T> {
+    pub schema: u32,
+    /// Whether the exit code is 0.
+    pub ok: bool,
+    /// `None` when the arguments did not name a known command.
+    pub command: Option<&'static str>,
+    pub data: Option<T>,
+    pub truncated: bool,
+    pub next: Option<Vec<String>>,
+    pub error: Option<Error>,
+}
+
+impl<T: Serialize> Envelope<T> {
+    pub fn new(command: &'static str, ok: bool, data: T) -> Self {
+        Self {
+            schema: SCHEMA_VERSION,
+            ok,
+            command: Some(command),
+            data: Some(data),
+            truncated: false,
+            next: None,
+            error: None,
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("result data serializes to JSON")
+    }
+}
+
+impl Envelope<()> {
+    pub fn failure(command: Option<&'static str>, error: Error) -> Self {
+        Self {
+            schema: SCHEMA_VERSION,
+            ok: false,
+            command,
+            data: None,
+            truncated: false,
+            next: None,
+            error: Some(error),
+        }
+    }
+}

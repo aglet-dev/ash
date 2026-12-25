@@ -1,0 +1,82 @@
+//! Starts processes so that they can be ended together with all they start.
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use serde::{Deserialize, Serialize};
+
+#[cfg(unix)]
+#[path = "unix.rs"]
+mod sys;
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod sys;
+
+pub use sys::{
+    Group, Waiter, detach_from_terminal, end_group, is_named_pipe, is_plain_script, is_running,
+    keep_streams_private, null_device, on_stop_signal, own_streams, pipe, private_file,
+    reset_stop_signals, signal_name, stderr_as_stdin, was_broken_pipe,
+};
+
+/// A process that is not mistaken for a later one with the same number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Identity {
+    pub pid: u32,
+    /// In a unit of the system. 0 if it is not known.
+    pub start_time: u64,
+}
+
+impl Identity {
+    pub fn of(pid: u32) -> Self {
+        let start_time = sys::start_time(pid).unwrap_or(0);
+        Self { pid, start_time }
+    }
+
+    pub fn own() -> Self {
+        Self::of(std::process::id())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exit {
+    Code(i32),
+    Signal(i32),
+}
+
+/// How hard to end a group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Force {
+    /// The processes may clean up.
+    Ask,
+    Kill,
+}
+
+pub struct Launch {
+    /// An absolute path.
+    pub program: PathBuf,
+    /// The name that the program is told, as it was given.
+    pub name: OsString,
+    pub args: Args,
+    /// On top of the environment of `ash`.
+    pub env: Vec<(String, OsString)>,
+    pub dir: PathBuf,
+    pub stdin: Stdio,
+    pub stdout: Stdio,
+    pub stderr: Stdio,
+}
+
+pub enum Args {
+    List(Vec<OsString>),
+    /// `cmd` takes its command line as it is, and has quotes of its own.
+    Raw(OsString),
+}
+
+/// Held while pipes are made and processes start. Not every system can create a
+/// pipe that no child inherits in one step, and a child that holds a pipe of
+/// another job would keep it open.
+fn spawn_lock() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}

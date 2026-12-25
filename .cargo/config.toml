@@ -1,0 +1,4 @@
+# The C runtime of Microsoft becomes part of the program, which then needs no
+# separate installation.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

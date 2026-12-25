@@ -1,0 +1,810 @@
+//! The process that runs the commands of one call.
+//!
+//! It is apart from `ash`, so that a command can outlive the call that has
+//! started it, and so that nothing is left if `ash` is killed. It ends with the
+//! last command.
+
+use std::ffi::{OsStr, OsString};
+use std::fs::{File, OpenOptions};
+use std::io::{self, PipeReader, PipeWriter};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+use std::{env, thread};
+
+use crate::capture::{self, Capture, Writers};
+use crate::cmdline::{Link, Redirect, Simple, Step, Stream};
+use crate::model::exit;
+use crate::process::{self, Args, Exit, Force, Group, Launch};
+use crate::program::{self, Missing};
+use crate::protocol::{Job, Masked, Outcome, Reply, Request, Start, State, Status, receive, send};
+use crate::session::Record;
+use crate::text::Text;
+
+/// The hidden command that runs `main`.
+pub const COMMAND: &str = "__supervise";
+
+/// Time to clean up between being asked to end and being killed.
+pub const GRACE: Duration = Duration::from_secs(2);
+/// How long a process may hold the output after the command has ended.
+const LINGER: Duration = Duration::from_millis(500);
+/// What the system may take to end a killed process.
+const LAST_WAIT: Duration = Duration::from_secs(1);
+/// What is left in a pipe is read by then, although a process still holds it.
+const DRAIN: Duration = Duration::from_millis(100);
+const POLL: Duration = Duration::from_millis(5);
+
+pub fn main() -> io::Result<()> {
+    process::detach_from_terminal();
+    process::keep_streams_private();
+    let (mut from, to) = process::own_streams()?;
+    if let Some(Request::Start(start)) = receive(&mut from)? {
+        serve(&start, from, to);
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// If the connection ends now, `ash` was killed.
+    Attached,
+    /// The commands go on alone.
+    Detached,
+    /// The result is sent.
+    Finished,
+}
+
+enum Standing {
+    Queued,
+    Running(Sender<Event>),
+    Ended(Outcome),
+}
+
+struct Shared {
+    to: File,
+    phase: Phase,
+    is_cancelled: bool,
+    jobs: Vec<Standing>,
+}
+
+impl Shared {
+    /// `ash` may be gone, which the end of the connection tells.
+    fn reply(&mut self, reply: &Reply) {
+        let _ = send(&mut self.to, reply);
+    }
+
+    fn cancel(&mut self) {
+        self.is_cancelled = true;
+        for job in &self.jobs {
+            if let Standing::Running(events) = job {
+                let _ = events.send(Event::Cancel);
+            }
+        }
+    }
+}
+
+fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Runs all jobs and returns when they have ended.
+fn serve(start: &Start, mut from: File, to: File) {
+    let shared = Mutex::new(Shared {
+        to,
+        phase: Phase::Attached,
+        is_cancelled: false,
+        jobs: start.jobs.iter().map(|_| Standing::Queued).collect(),
+    });
+    let next = AtomicUsize::new(0);
+    let work = || {
+        loop {
+            let index = next.fetch_add(1, Ordering::SeqCst);
+            match start.jobs.get(index) {
+                Some(job) => run(index, job, &shared),
+                None => return,
+            }
+        }
+    };
+    let workers = start.concurrency.clamp(1, start.jobs.len().max(1));
+    thread::scope(|scope| {
+        scope.spawn(|| listen(&mut from, &shared));
+        thread::scope(|scope| {
+            for _ in 1..workers {
+                scope.spawn(work);
+            }
+            work();
+        });
+        let mut shared = lock(&shared);
+        if shared.phase == Phase::Attached {
+            shared.phase = Phase::Finished;
+            let outcomes = shared.jobs.iter().map(|job| match job {
+                Standing::Ended(outcome) => outcome.clone(),
+                _ => Outcome::new(Status::Lost, None),
+            });
+            let outcomes = outcomes.collect();
+            shared.reply(&Reply::Done { outcomes });
+        }
+        // The other thread waits for a message that may never come.
+        std::process::exit(0);
+    });
+}
+
+/// Takes the requests of `ash` until it closes the connection.
+fn listen(from: &mut File, shared: &Mutex<Shared>) {
+    loop {
+        let request = receive(from);
+        let mut shared = lock(shared);
+        match request {
+            Ok(Some(Request::Cancel)) => shared.cancel(),
+            Ok(Some(Request::Detach)) => {
+                // If everything has just ended, the result is on its way, and
+                // that is the answer.
+                if shared.phase == Phase::Attached {
+                    shared.phase = Phase::Detached;
+                    let states = shared.jobs.iter().map(|job| match job {
+                        Standing::Queued => State::Queued,
+                        Standing::Running(_) => State::Running,
+                        Standing::Ended(outcome) => State::Ended(outcome.clone()),
+                    });
+                    let jobs = states.collect();
+                    shared.reply(&Reply::Detached { jobs });
+                }
+            }
+            Ok(Some(Request::Start(_))) => {}
+            Ok(None) | Err(_) => {
+                if shared.phase == Phase::Attached {
+                    shared.cancel();
+                }
+                return;
+            }
+        }
+    }
+}
+
+enum Event {
+    Exited {
+        group: usize,
+        member: usize,
+        exit: Exit,
+    },
+    Capture(capture::Event),
+    Cancel,
+}
+
+/// Runs one job, writes its record and keeps the result.
+fn run(index: usize, job: &Job, shared: &Mutex<Shared>) {
+    let (sender, events) = mpsc::channel();
+    let may_start = {
+        let mut shared = lock(shared);
+        let may_start = !shared.is_cancelled;
+        if may_start {
+            shared.jobs[index] = Standing::Running(sender.clone());
+        }
+        may_start
+    };
+    let mut record = Record::new(job);
+    let outcome = if may_start {
+        let _ = record.save();
+        execute(index, job, shared, sender, events)
+    } else {
+        Outcome::new(Status::Interrupted, None)
+    };
+    record.finish(&outcome);
+    // Without a record, `ash log` does not find the run, but the result stands.
+    let _ = record.save();
+    lock(shared).jobs[index] = Standing::Ended(outcome);
+}
+
+fn execute(
+    index: usize,
+    job: &Job,
+    shared: &Mutex<Shared>,
+    sender: Sender<Event>,
+    events: Receiver<Event>,
+) -> Outcome {
+    let start = Instant::now();
+    let log = job.log.as_path();
+    let capture = Capture::start(job.capture, log, job.log_limit, &sender, Event::Capture);
+    let (writers, capture) = match capture {
+        Ok(started) => started,
+        Err(error) => {
+            let mut outcome = Outcome::new(Status::SpawnError, Some(exit::FAILURE));
+            let log = log.display();
+            outcome
+                .notes
+                .push(format!("cannot write the log {log}: {error}"));
+            return outcome;
+        }
+    };
+    let mut run = Run {
+        index,
+        job,
+        shared,
+        sender,
+        events,
+        groups: Vec::new(),
+        exits: Vec::new(),
+        running: 0,
+        deadline: job
+            .timeout_ms
+            .map(|timeout| start + Duration::from_millis(timeout)),
+        stop: None,
+        is_output_open: true,
+        notes: Vec::new(),
+        masked: Vec::new(),
+    };
+    let last = run.steps(&writers);
+    let duration = start.elapsed();
+    drop(writers);
+    let is_complete = run.stop.is_none();
+    run.clean_up();
+    capture.close();
+
+    let mut outcome = match run.stop.map(|stop| stop.reason) {
+        Some(Reason::Timeout) if !is_complete => Outcome::new(Status::Timeout, Some(exit::TIMEOUT)),
+        Some(Reason::Full) => Outcome::new(Status::OutputLimit, Some(exit::FAILURE)),
+        Some(Reason::Cancel) if !is_complete => Outcome::new(Status::Interrupted, None),
+        _ => last.outcome(),
+    };
+    outcome.duration_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+    outcome.masked_failures = run.masked;
+    outcome.notes = run.notes;
+    outcome
+}
+
+/// How a command has ended, or why it has not started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    Exit(Exit),
+    /// With the exit code that a shell gives.
+    NotStarted(i32),
+}
+
+impl End {
+    fn code(self) -> i32 {
+        match self {
+            Self::Exit(Exit::Code(code)) | Self::NotStarted(code) => code,
+            Self::Exit(Exit::Signal(signal)) => exit::SIGNAL_BASE + signal,
+        }
+    }
+
+    fn outcome(self) -> Outcome {
+        let (status, signal) = match self {
+            Self::Exit(Exit::Code(_)) => (Status::Exited, None),
+            Self::Exit(Exit::Signal(signal)) => {
+                (Status::Signaled, Some(process::signal_name(signal)))
+            }
+            Self::NotStarted(_) => (Status::SpawnError, None),
+        };
+        Outcome {
+            signal,
+            ..Outcome::new(status, Some(self.code()))
+        }
+    }
+}
+
+const SUCCESS: End = End::Exit(Exit::Code(0));
+
+/// The rightmost failure counts, as with `pipefail`. A command that was still
+/// writing when its reader had enough has not failed.
+fn end_of_pipeline(ends: &[End]) -> End {
+    let last = ends.len() - 1;
+    let failed = ends.iter().enumerate().rev().find(|(index, end)| {
+        let was_cut_short =
+            *index < last && matches!(end, End::Exit(exit) if process::was_broken_pipe(*exit));
+        end.code() != 0 && !was_cut_short
+    });
+    failed.map_or(SUCCESS, |(_, end)| *end)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reason {
+    Timeout,
+    Cancel,
+    /// The log has reached its limit.
+    Full,
+    /// The command has ended, but something it has started has not.
+    Leftover,
+}
+
+struct Stopping {
+    reason: Reason,
+    kill_at: Instant,
+    is_killed: bool,
+}
+
+/// A job while it runs.
+struct Run<'a> {
+    index: usize,
+    job: &'a Job,
+    shared: &'a Mutex<Shared>,
+    sender: Sender<Event>,
+    events: Receiver<Event>,
+    /// One for each pipeline that has started.
+    groups: Vec<Group>,
+    exits: Vec<Vec<Option<Exit>>>,
+    /// Processes that `ash` itself has started and that have not ended.
+    running: usize,
+    deadline: Option<Instant>,
+    stop: Option<Stopping>,
+    is_output_open: bool,
+    notes: Vec<String>,
+    masked: Vec<Masked>,
+}
+
+impl Run<'_> {
+    fn steps(&mut self, writers: &Writers) -> End {
+        let mut last = SUCCESS;
+        let mut failed = None;
+        for step in &self.job.script.steps {
+            let runs = match step.link {
+                Link::Always => {
+                    self.masked.extend(failed.take());
+                    true
+                }
+                Link::IfOk => last.code() == 0,
+                Link::IfFailed => last.code() != 0,
+            };
+            if !runs {
+                continue;
+            }
+            last = self.pipeline(step, writers);
+            if self.stop.is_some() {
+                break;
+            }
+            failed = (last.code() != 0).then(|| Masked {
+                command: step.source.clone(),
+                exit_code: last.code(),
+            });
+        }
+        last
+    }
+
+    fn pipeline(&mut self, step: &Step, writers: &Writers) -> End {
+        let group = match Group::new() {
+            Ok(group) => group,
+            Err(error) => {
+                self.notes.push(format!("cannot start a group: {error}"));
+                return End::NotStarted(exit::NOT_EXECUTABLE);
+            }
+        };
+        let index = self.groups.len();
+        self.groups.push(group);
+        self.exits.push(Vec::new());
+        // The member of the group that a command became, or its end.
+        let mut members: Vec<Result<usize, End>> = Vec::new();
+        let mut input = None;
+        for (position, command) in step.commands.iter().enumerate() {
+            let is_last = position + 1 == step.commands.len();
+            let from = match input.take() {
+                Some(reader) => Input::Pipe(reader),
+                None if position == 0 && self.job.takes_stdin => Input::Given,
+                None => Input::Null,
+            };
+            let streams = || -> io::Result<_> {
+                let (reader, out) = match is_last {
+                    true => (None, writers.out.try_clone()?),
+                    false => {
+                        let (reader, writer) = process::pipe()?;
+                        (Some(reader), writer)
+                    }
+                };
+                let streams = Streams {
+                    input: from,
+                    out: Sink::Pipe(out),
+                    err: Sink::Pipe(writers.err.try_clone()?),
+                };
+                Ok((streams, reader))
+            };
+            members.push(match streams() {
+                Ok((streams, reader)) => {
+                    input = reader;
+                    self.start(index, command, streams)
+                }
+                Err(error) => {
+                    self.notes
+                        .push(format!("cannot connect a command: {error}"));
+                    Err(End::NotStarted(exit::NOT_EXECUTABLE))
+                }
+            });
+        }
+        while self.exits[index].iter().any(Option::is_none) {
+            if !self.wait(None) {
+                break;
+            }
+        }
+        let ends = members.into_iter().map(|member| match member {
+            Ok(member) => End::Exit(self.exits[index][member].unwrap_or(Exit::Code(1))),
+            Err(end) => end,
+        });
+        end_of_pipeline(&ends.collect::<Vec<_>>())
+    }
+
+    /// Starts a command as a member of a group.
+    fn start(
+        &mut self,
+        group: usize,
+        command: &Simple,
+        mut streams: Streams,
+    ) -> Result<usize, End> {
+        self.redirect(&mut streams, &command.redirects)?;
+        let dir = self.job.dir.as_path();
+        let mut env: Vec<(String, OsString)> = Vec::new();
+        if cfg!(unix) {
+            // As after `cd`: some programs ask it before they ask the system.
+            env.push(("PWD".to_owned(), dir.into()));
+        }
+        let given = command.env.iter();
+        env.extend(given.map(|(name, value)| (name.clone(), value.0.clone())));
+        let launch = |program: &Path, name: &OsStr, args: Args| -> io::Result<Launch> {
+            Ok(Launch {
+                program: program.to_owned(),
+                name: name.to_owned(),
+                args,
+                env: env.clone(),
+                dir: dir.to_owned(),
+                stdin: streams.input.stdio()?,
+                stdout: streams.out.stdio()?,
+                stderr: streams.err.stdio()?,
+            })
+        };
+
+        let to_shell = command.shell.as_ref().map(|text| shell(&text.0));
+        let (program, name, args) = match to_shell {
+            Some(shell) => shell,
+            None => self.program(command)?,
+        };
+        let mut start = |launched: io::Result<Launch>| self.groups[group].spawn(launched?);
+        let arguments = command.argv.iter().skip(1).map(|arg| arg.0.clone());
+        let started = match start(launch(&program, &name, args)) {
+            Err(error) if process::is_plain_script(&error) => {
+                let args = [program.clone().into_os_string()];
+                let args = Args::List(args.into_iter().chain(arguments).collect());
+                start(launch(Path::new("/bin/sh"), OsStr::new("sh"), args))
+            }
+            started => started,
+        };
+        let waiter = match started {
+            Ok(waiter) => waiter,
+            Err(error) => {
+                let name = name.to_string_lossy();
+                self.notes.push(match dir.is_dir() {
+                    true => format!("cannot run {name}: {error}"),
+                    false => format!("cannot run {name}: the directory is gone"),
+                });
+                return Err(End::NotStarted(exit::NOT_EXECUTABLE));
+            }
+        };
+
+        let member = self.exits[group].len();
+        self.exits[group].push(None);
+        self.running += 1;
+        if member == 0
+            && let Some(identity) = self.groups[group].identity()
+        {
+            lock(self.shared).reply(&Reply::Started {
+                job: self.index,
+                group: identity,
+            });
+        }
+        let events = self.sender.clone();
+        thread::spawn(move || {
+            let exit = waiter.wait();
+            let _ = events.send(Event::Exited {
+                group,
+                member,
+                exit,
+            });
+        });
+        Ok(member)
+    }
+
+    fn program(&mut self, command: &Simple) -> Result<(PathBuf, OsString, Args), End> {
+        let name = &command.argv[0].0;
+        let variable = |wanted: &str| {
+            // Names of variables have no case on Windows.
+            let is_it = |name: &str| match cfg!(windows) {
+                true => name.eq_ignore_ascii_case(wanted),
+                false => name == wanted,
+            };
+            let given = command.env.iter().rev().find(|(name, _)| is_it(name));
+            given.map_or_else(|| env::var_os(wanted), |(_, value)| Some(value.0.clone()))
+        };
+        let (path, extensions) = (variable("PATH"), variable("PATHEXT"));
+        let dir = self.job.dir.as_path();
+        let found = program::find(name, path.as_deref(), extensions.as_deref(), dir);
+        let shown = name.to_string_lossy();
+        let (note, code) = match found {
+            Ok(program) => {
+                let args = command.argv[1..].iter().map(|arg| arg.0.clone());
+                return Ok((program, name.clone(), Args::List(args.collect())));
+            }
+            Err(Missing::NotFound) if program::has_folder(name) => {
+                (format!("no such program: {shown}"), exit::NOT_FOUND)
+            }
+            Err(Missing::NotFound) => (format!("command not found: {shown}"), exit::NOT_FOUND),
+            Err(Missing::NotExecutable(path)) => {
+                let what = match path.is_dir() {
+                    true => "a directory",
+                    false => "not executable",
+                };
+                let note = format!("cannot run {shown}: {} is {what}", path.display());
+                (note, exit::NOT_EXECUTABLE)
+            }
+        };
+        self.notes.push(note);
+        Err(End::NotStarted(code))
+    }
+
+    /// From left to right, as in a shell: `> f 2>&1` sends both streams to the
+    /// file, and `2>&1 > f` only one.
+    fn redirect(&mut self, streams: &mut Streams, redirects: &[Redirect]) -> Result<(), End> {
+        for redirect in redirects {
+            let result = match redirect {
+                Redirect::Read(path) if is_stream(path, "stdin", "0") => Ok(()),
+                Redirect::Read(path) => self
+                    .open(path, OpenOptions::new().read(true))
+                    .map(|file| streams.input = Input::File(file)),
+                Redirect::Write {
+                    streams: targets,
+                    path,
+                    append,
+                } => {
+                    let sink = if is_stream(path, "stdout", "1") {
+                        streams.out.try_clone()
+                    } else if is_stream(path, "stderr", "2") {
+                        streams.err.try_clone()
+                    } else {
+                        let mut options = OpenOptions::new();
+                        options.create(true);
+                        match append {
+                            true => options.append(true),
+                            false => options.write(true).truncate(true),
+                        };
+                        self.open(path, &options).map(Sink::File)
+                    };
+                    sink.and_then(|sink| {
+                        for target in targets {
+                            *streams.get(*target) = sink.try_clone()?;
+                        }
+                        Ok(())
+                    })
+                }
+                Redirect::Copy { stream, to } => {
+                    let copy = streams.get(*to).try_clone();
+                    copy.map(|copy| *streams.get(*stream) = copy)
+                }
+            };
+            if let Err(error) = result {
+                let path = match redirect {
+                    Redirect::Read(path) | Redirect::Write { path, .. } => path.shown(),
+                    Redirect::Copy { .. } => "a stream".into(),
+                };
+                self.notes.push(format!("cannot open {path}: {error}"));
+                return Err(End::NotStarted(1));
+            }
+        }
+        Ok(())
+    }
+
+    fn open(&mut self, path: &Text, options: &OpenOptions) -> io::Result<File> {
+        let path = match path.as_path() == Path::new("/dev/null") {
+            true => process::null_device().to_owned(),
+            false => self.job.dir.as_path().join(path.as_path()),
+        };
+        if !process::is_named_pipe(&path) {
+            return options.open(path);
+        }
+        // This waits for the other side, which may never come.
+        let (sender, opened) = mpsc::channel();
+        let options = options.clone();
+        thread::spawn(move || sender.send(options.open(path)));
+        loop {
+            if let Ok(file) = opened.try_recv() {
+                return file;
+            }
+            if self.stop.is_some() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            self.wait(Some(Instant::now() + POLL));
+        }
+    }
+
+    // ----- Waiting and ending -----
+
+    fn stop(&mut self, reason: Reason) {
+        if self.stop.is_some() {
+            return;
+        }
+        for group in &self.groups {
+            group.stop(Force::Ask);
+        }
+        self.stop = Some(Stopping {
+            reason,
+            kill_at: Instant::now() + GRACE,
+            is_killed: false,
+        });
+    }
+
+    /// Takes one event, or lets the time pass until `limit`. Returns false once
+    /// even killing has not helped.
+    fn wait(&mut self, limit: Option<Instant>) -> bool {
+        let due = match &self.stop {
+            None => self.deadline,
+            Some(stop) if stop.is_killed => Some(stop.kill_at + LAST_WAIT),
+            Some(stop) => Some(stop.kill_at),
+        };
+        let until = due.into_iter().chain(limit).min();
+        let event = match until {
+            None => self
+                .events
+                .recv()
+                .map_err(|_| RecvTimeoutError::Disconnected),
+            Some(until) => {
+                let left = until.saturating_duration_since(Instant::now());
+                self.events.recv_timeout(left)
+            }
+        };
+        match event {
+            Ok(Event::Exited {
+                group,
+                member,
+                exit,
+            }) => {
+                self.exits[group][member] = Some(exit);
+                self.running -= 1;
+            }
+            Ok(Event::Capture(capture::Event::Ended)) => self.is_output_open = false,
+            Ok(Event::Capture(capture::Event::Full)) => self.stop(Reason::Full),
+            Ok(Event::Cancel) => self.stop(Reason::Cancel),
+            Err(_) if due.is_none_or(|due| Instant::now() < due) => {}
+            Err(_) => match &mut self.stop {
+                None => self.stop(Reason::Timeout),
+                Some(stop) if stop.is_killed => return false,
+                Some(stop) => {
+                    stop.is_killed = true;
+                    for group in &self.groups {
+                        group.stop(Force::Kill);
+                    }
+                }
+            },
+        }
+        true
+    }
+
+    /// Waits for the output, and for everything that has to end.
+    fn clean_up(&mut self) {
+        self.deadline = None;
+        let until = Instant::now() + LINGER;
+        while self.is_output_open && self.stop.is_none() && Instant::now() < until {
+            self.wait(Some(until));
+        }
+        if self.is_output_open && self.stop.is_none() {
+            self.stop(Reason::Leftover);
+        }
+        if self.stop.is_none() {
+            self.groups.iter_mut().for_each(Group::reap);
+            for group in &self.groups {
+                if group.is_alive()
+                    && let Some(identity) = group.identity()
+                {
+                    let pid = identity.pid;
+                    self.notes.push(format!(
+                        "processes that it has started still run (process group {pid})"
+                    ));
+                }
+            }
+            return;
+        }
+
+        let mut is_reaped = false;
+        let mut all_gone_at = None;
+        loop {
+            if self.running == 0 {
+                if !is_reaped {
+                    self.groups.iter_mut().for_each(Group::reap);
+                    is_reaped = true;
+                }
+                if !self.groups.iter().any(Group::is_alive) {
+                    let gone_at = *all_gone_at.get_or_insert_with(Instant::now);
+                    if !self.is_output_open || gone_at.elapsed() > DRAIN {
+                        break;
+                    }
+                }
+            }
+            let tick = is_reaped.then(|| Instant::now() + POLL);
+            if !self.wait(tick) {
+                break;
+            }
+        }
+        let is_leftover = matches!(&self.stop, Some(stop) if stop.reason == Reason::Leftover);
+        if self.is_output_open {
+            let note = "a process that has left its process group may still run";
+            self.notes.push(note.to_owned());
+        } else if is_leftover {
+            let note = "ended processes that it had left behind and that still held its output";
+            self.notes.push(note.to_owned());
+        }
+    }
+}
+
+struct Streams {
+    input: Input,
+    out: Sink,
+    err: Sink,
+}
+
+impl Streams {
+    fn get(&mut self, stream: Stream) -> &mut Sink {
+        match stream {
+            Stream::Out => &mut self.out,
+            Stream::Err => &mut self.err,
+        }
+    }
+}
+
+enum Input {
+    Null,
+    /// What `ash` itself reads.
+    Given,
+    Pipe(PipeReader),
+    File(File),
+}
+
+impl Input {
+    fn stdio(&self) -> io::Result<Stdio> {
+        Ok(match self {
+            Self::Null => Stdio::null(),
+            Self::Given => process::stderr_as_stdin()?,
+            Self::Pipe(pipe) => pipe.try_clone()?.into(),
+            Self::File(file) => file.try_clone()?.into(),
+        })
+    }
+}
+
+enum Sink {
+    Pipe(PipeWriter),
+    File(File),
+}
+
+impl Sink {
+    fn try_clone(&self) -> io::Result<Self> {
+        Ok(match self {
+            Self::Pipe(pipe) => Self::Pipe(pipe.try_clone()?),
+            Self::File(file) => Self::File(file.try_clone()?),
+        })
+    }
+
+    fn stdio(&self) -> io::Result<Stdio> {
+        Ok(match self {
+            Self::Pipe(pipe) => pipe.try_clone()?.into(),
+            Self::File(file) => file.try_clone()?.into(),
+        })
+    }
+}
+
+/// `/dev/stderr` and the like mean the stream of the command. The supervisor
+/// would open its own.
+fn is_stream(path: &Text, name: &str, number: &str) -> bool {
+    let path = path.shown();
+    path.strip_prefix("/dev/") == Some(name) || path.strip_prefix("/dev/fd/") == Some(number)
+}
+
+#[cfg(unix)]
+fn shell(text: &OsStr) -> (PathBuf, OsString, Args) {
+    let args = vec!["-c".into(), text.to_owned()];
+    ("/bin/sh".into(), "sh".into(), Args::List(args))
+}
+
+/// With /S, `cmd` removes the outer quotes and leaves the rest as it is.
+#[cfg(windows)]
+fn shell(text: &OsStr) -> (PathBuf, OsString, Args) {
+    let program = env::var_os("ComSpec").unwrap_or_else(|| r"C:\Windows\System32\cmd.exe".into());
+    let mut line = OsString::from("/D /S /C \"");
+    line.push(text);
+    line.push("\"");
+    (program.into(), "cmd".into(), Args::Raw(line))
+}

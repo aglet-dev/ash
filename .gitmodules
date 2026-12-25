@@ -1,0 +1,4 @@
+[submodule "vendor/ard"]
+	path = vendor/ard
+	url = https://github.com/aglet-dev/ard
+	branch = main

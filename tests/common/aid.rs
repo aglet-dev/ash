@@ -1,0 +1,133 @@
+//! Small programs for the tests, the same on every system.
+
+use std::fs::OpenOptions;
+use std::io::{self, Read, Write};
+use std::process::{Command, Stdio, exit};
+use std::time::Duration;
+use std::{env, thread};
+
+fn main() {
+    // As most programs, but not those in Rust, it ends when nobody reads on.
+    #[cfg(unix)]
+    // SAFETY: nothing else runs yet.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+    let args: Vec<String> = env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut out = io::stdout().lock();
+    match args[..] {
+        // Each argument in brackets on a line of its own
+        ["args", ref rest @ ..] => {
+            for arg in rest {
+                writeln!(out, "[{arg}]").unwrap();
+            }
+        }
+        ["out", text] => writeln!(out, "{text}").unwrap(),
+        ["err", text] => eprintln!("{text}"),
+        ["both"] => {
+            for n in 0..50 {
+                writeln!(out, "out {n}").unwrap();
+                out.flush().unwrap();
+                eprintln!("err {n}");
+            }
+        }
+        ["fail", code] => exit(code.parse().unwrap()),
+        // Fails after it has said so
+        ["fail", code, text] => {
+            writeln!(out, "{text}").unwrap();
+            exit(code.parse().unwrap());
+        }
+        ["cat"] => drop(io::copy(&mut io::stdin(), &mut out)),
+        ["upper"] => {
+            let mut text = String::new();
+            io::stdin().read_to_string(&mut text).unwrap();
+            write!(out, "{}", text.to_uppercase()).unwrap();
+        }
+        // Reads one line and no more
+        ["head"] => {
+            let mut line = String::new();
+            io::stdin().read_line(&mut line).unwrap();
+            write!(out, "{line}").unwrap();
+        }
+        ["flood"] => loop {
+            if writeln!(out, "y").is_err() {
+                exit(1);
+            }
+        },
+        ["env", name] => {
+            let value = env::var(name).unwrap_or("(none)".to_owned());
+            writeln!(out, "{name}={value}").unwrap();
+        }
+        ["pwd"] => writeln!(out, "{}", env::current_dir().unwrap().display()).unwrap(),
+        ["sleep", millis] => sleep(millis),
+        // Leaves its process number, so that a test can look for it
+        ["hold", file, millis] => {
+            note(file);
+            writeln!(out, "holding").unwrap();
+            out.flush().unwrap();
+            sleep(millis);
+        }
+        // Starts another one of itself, which has the same output
+        ["nest", file, millis] => {
+            note(file);
+            let mut inner = Command::new(env::current_exe().unwrap());
+            let mut inner = inner.args(["hold", file, millis]).spawn().unwrap();
+            inner.wait().unwrap();
+        }
+        // The same, but goes away before it. With "quiet", nothing holds the
+        // output.
+        ["leave", file, millis, ref quiet @ ..] => {
+            let mut inner = Command::new(env::current_exe().unwrap());
+            inner.args(["hold", file, millis]);
+            if !quiet.is_empty() {
+                inner.stdin(Stdio::null());
+                inner.stdout(Stdio::null()).stderr(Stdio::null());
+            }
+            #[allow(clippy::zombie_processes, reason = "it goes away right after")]
+            inner.spawn().unwrap();
+            while !std::path::Path::new(file).exists() {
+                sleep("5");
+            }
+            writeln!(out, "left").unwrap();
+        }
+        ["touch", file] => drop(
+            OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(file)
+                .unwrap(),
+        ),
+        // Bytes of a file, slowly enough to be written in pieces
+        ["print", file] => {
+            for piece in std::fs::read(file).unwrap().chunks(10_000) {
+                out.write_all(piece).unwrap();
+                out.flush().unwrap();
+            }
+        }
+        ["print", file, code] => {
+            out.write_all(&std::fs::read(file).unwrap()).unwrap();
+            out.flush().unwrap();
+            exit(code.parse().unwrap());
+        }
+        _ => {
+            eprintln!("aid does not know {args:?}");
+            exit(99);
+        }
+    }
+}
+
+fn sleep(millis: &str) {
+    thread::sleep(Duration::from_millis(millis.parse().unwrap()));
+}
+
+fn note(file: &str) {
+    let mut file = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(file)
+        .unwrap();
+    // One write, so that two processes do not mix.
+    file.write_all(format!("{}\n", std::process::id()).as_bytes())
+        .unwrap();
+}

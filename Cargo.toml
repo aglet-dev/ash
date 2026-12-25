@@ -1,0 +1,43 @@
+[package]
+name = "ash"
+version = "0.1.0"
+edition = "2024"
+description = "Run commands in several directories with output of a bounded size, for AI agents"
+repository = "https://github.com/aglet-dev/ash"
+publish = false
+default-run = "ash"
+
+[workspace]
+# The submodule is a package of its own.
+exclude = ["vendor"]
+
+[dependencies]
+# Only the folding of logs is used, which needs no grammar and no PDF.
+ard = { path = "vendor/ard", default-features = false }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[[bin]]
+name = "ash"
+path = "src/main.rs"
+
+# Small programs for the tests. No package contains it.
+[[bin]]
+name = "aid"
+path = "tests/common/aid.rs"
+test = false
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Wdk_System_Threading",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
