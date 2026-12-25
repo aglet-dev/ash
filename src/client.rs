@@ -1,7 +1,7 @@
 //! Starts a supervisor and speaks with it.
 
-use std::io::{self, PipeReader, Read};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::io::{self, PipeReader, PipeWriter, Read};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::model::Error;
 use crate::process::{self, Identity, STOP_SIGNALS};
-use crate::protocol::{Outcome, Reply, Request, Start, State, Status, receive, send};
+use crate::protocol::{Job, Outcome, Reply, Request, Start, State, Status, receive, send};
 use crate::record::Record;
 use crate::supervisor::{self, GRACE};
 use crate::text::Text;
@@ -43,7 +43,7 @@ enum Message {
 /// The way to a supervisor, also from another thread.
 #[derive(Clone)]
 pub struct Remote {
-    to: Arc<Mutex<ChildStdin>>,
+    to: Arc<Mutex<PipeWriter>>,
     messages: Sender<Message>,
 }
 
@@ -68,10 +68,13 @@ pub struct Takes {
     pub input: bool,
     /// The signals that tell it to stop. They end the commands first.
     pub signals: bool,
+    /// The supervisor can be a copy of this process, which is faster than to
+    /// start the program again. Only for a process with a single thread.
+    pub copy: bool,
 }
 
 pub struct Connection {
-    supervisor: Child,
+    supervisor: Supervisor,
     remote: Remote,
     messages: Receiver<Message>,
     records: Vec<Text>,
@@ -89,9 +92,11 @@ impl Connection {
         let records: Vec<_> = start.jobs.iter().map(|job| job.record.clone()).collect();
         process::keep_streams_private();
         process::adopt_orphans();
-        let mut supervisor = spawn(takes.input).map_err(failed)?;
-        let mut to = supervisor.stdin.take().expect("it is a pipe");
-        let mut from = supervisor.stdout.take().expect("it is a pipe");
+        let Spawned {
+            supervisor,
+            mut to,
+            mut from,
+        } = spawn(takes).map_err(failed)?;
         // The commands may run before this goes on.
         let signals = takes.signals.then(|| process::watch_signals(&STOP_SIGNALS));
         let signals = signals.transpose().map_err(failed)?;
@@ -136,6 +141,15 @@ impl Connection {
                 Ok(Message::Gone) | Err(_) => return,
             }
         }
+    }
+
+    /// Leaves a job that has a name to the background at once.
+    pub fn leave(self, job: &Job) {
+        let mut names = || job.name.iter().cloned().collect();
+        self.finish(Some(Leave {
+            at: Instant::now(),
+            names: &mut names,
+        }));
     }
 
     fn take(&mut self, reply: Reply) {
@@ -193,14 +207,14 @@ impl Connection {
         let is_over = |state: &State| matches!(state, State::Ended(_));
         if states.iter().all(is_over) {
             // Its parent has to take note of its end, and it ends at once.
-            let _ = self.supervisor.wait();
+            self.supervisor.wait();
         }
         Finished { states, signal }
     }
 
     /// The supervisor is gone or does not answer.
     fn lost(&mut self) -> Vec<State> {
-        let _ = self.supervisor.kill();
+        self.supervisor.kill();
         process::end_groups(&self.groups, GRACE);
         let state = |record: &Text| {
             // It may have ended before the supervisor did.
@@ -231,17 +245,65 @@ fn cancel_on_signal(mut signals: PipeReader, remote: &Remote) {
     }
 }
 
-fn spawn(takes_stdin: bool) -> io::Result<Child> {
+struct Spawned {
+    supervisor: Supervisor,
+    to: PipeWriter,
+    from: PipeReader,
+}
+
+enum Supervisor {
+    Program(Child),
+    #[cfg(unix)]
+    Copy(process::Copy),
+}
+
+impl Supervisor {
+    fn wait(&mut self) {
+        match self {
+            Self::Program(child) => drop(child.wait()),
+            #[cfg(unix)]
+            Self::Copy(copy) => copy.wait(),
+        }
+    }
+
+    fn kill(&mut self) {
+        match self {
+            Self::Program(child) => drop(child.kill()),
+            #[cfg(unix)]
+            Self::Copy(copy) => copy.kill(),
+        }
+    }
+}
+
+fn spawn(takes: Takes) -> io::Result<Spawned> {
+    let (its_input, to) = process::pipe()?;
+    let (from, its_output) = process::pipe()?;
+    #[cfg(unix)]
+    if takes.copy {
+        let error = match takes.input {
+            true => own_input()?,
+            false => std::fs::File::create(process::null_device())?.into(),
+        };
+        let streams = [its_input.into(), its_output.into(), error];
+        // SAFETY: the caller has said that there is no other thread.
+        let copy = unsafe { process::copy(streams, supervisor::main) }?;
+        return Ok(Spawned {
+            supervisor: Supervisor::Copy(copy),
+            to,
+            from,
+        });
+    }
+    let error = match takes.input {
+        // Its place is taken by what the commands read.
+        true => own_input()?.into(),
+        false => Stdio::null(),
+    };
     let mut command = Command::new(std::env::current_exe()?);
     command
         .arg(supervisor::COMMAND)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(match takes_stdin {
-            // Its place is taken by what the commands read.
-            true => own_input()?,
-            false => Stdio::null(),
-        });
+        .stdin(its_input)
+        .stdout(its_output)
+        .stderr(error);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -250,17 +312,21 @@ fn spawn(takes_stdin: bool) -> io::Result<Child> {
         // one, each of them would open a window.
         command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
     }
-    command.spawn()
+    Ok(Spawned {
+        supervisor: Supervisor::Program(command.spawn()?),
+        to,
+        from,
+    })
 }
 
 #[cfg(unix)]
-fn own_input() -> io::Result<Stdio> {
+fn own_input() -> io::Result<std::os::fd::OwnedFd> {
     use std::os::fd::AsFd;
-    Ok(io::stdin().as_fd().try_clone_to_owned()?.into())
+    io::stdin().as_fd().try_clone_to_owned()
 }
 
 #[cfg(windows)]
-fn own_input() -> io::Result<Stdio> {
+fn own_input() -> io::Result<std::os::windows::io::OwnedHandle> {
     use std::os::windows::io::AsHandle;
-    Ok(io::stdin().as_handle().try_clone_to_owned()?.into())
+    io::stdin().as_handle().try_clone_to_owned()
 }

@@ -7,8 +7,9 @@ use std::collections::BTreeSet;
 
 use common::Workspace;
 
-const COMMANDS: [&str; 11] = [
-    "run", "again", "log", "start", "wait", "stop", "use", "status", "bind", "unbind", "end",
+const COMMANDS: [&str; 12] = [
+    "run", "again", "eval", "log", "start", "wait", "stop", "use", "status", "bind", "unbind",
+    "end",
 ];
 
 fn printed(args: &[&str]) -> String {
@@ -63,12 +64,6 @@ fn the_skill_of_the_program_leads_to_the_others() {
     }
     for command in COMMANDS {
         assert!(skill.contains(&format!("\nash {command} ")), "{command}");
-    }
-    // It only has what this version can do.
-    for later in ["ash eval"] {
-        for (name, skill) in skills() {
-            assert!(!skill.contains(later), "{name}: {later}");
-        }
     }
 }
 
@@ -212,6 +207,7 @@ fn project() -> Workspace {
     std::fs::create_dir(workspace.path("src")).unwrap();
     workspace.put("src/lib.rs", "");
     workspace.put("x.rs", "fn x() {}\n");
+    workspace.put("script.js", "return 1");
     let mut git = std::process::Command::new("git");
     git.args(["init", "-q"]).current_dir(&workspace.root);
     assert!(git.status().unwrap().success());
@@ -269,6 +265,27 @@ fn every_example_works() {
     assert!(done.len() >= 10, "{done:?}");
 }
 
+/// The scripts in the texts run too.
+#[test]
+fn every_script_works() {
+    let skill = printed(&["skills", "eval"]);
+    let heredoc = skill.split("ash eval - <<'EOF'\n").nth(1).unwrap();
+    let heredoc = heredoc.split("EOF\n").next().unwrap();
+    let readme = concat!(env!("CARGO_MANIFEST_DIR"), "/README.md");
+    let readme = std::fs::read_to_string(readme).unwrap();
+    let blocks = [&skill, &readme].map(|text| text.split("```js\n").skip(1).collect::<Vec<_>>());
+    let blocks = blocks.concat().into_iter();
+    let blocks = blocks.map(|block| block.split("```").next().unwrap());
+    let scripts: Vec<&str> = [heredoc].into_iter().chain(blocks).collect();
+    assert!(scripts.len() >= 3);
+    for script in scripts {
+        let workspace = project();
+        let output = common::finish(workspace.command(&["eval", "-"]), script);
+        assert_eq!(output.exit, 0, "{script}: {output:?}");
+        assert!(output.out.len() > 2, "{script}: {output:?}");
+    }
+}
+
 /// Criterion 14: guesses are answered and never carried out.
 #[test]
 fn a_command_that_does_not_exist_says_what_to_use() {
@@ -307,7 +324,10 @@ fn a_command_that_does_not_exist_says_what_to_use() {
         ),
         (&["rnu", "--", "aid"], "did you mean 'ash run'?"),
         (&["skills", "rnu"], "did you mean 'ash skills run'?"),
-        (&["skills", "xyz"], "there are skills for run, again, log, "),
+        (
+            &["skills", "xyz"],
+            "there are skills for run, again, eval, log, ",
+        ),
         (
             &["-c", "aid touch ran"],
             "it is not the Almquist shell\nuse: ash run --shell ",

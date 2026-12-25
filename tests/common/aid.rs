@@ -69,6 +69,15 @@ fn main() {
         }
         ["pwd"] => writeln!(out, "{}", env::current_dir().unwrap().display()).unwrap(),
         ["sleep", millis] => sleep(millis),
+        // Adds a line to a file
+        ["note", file, text] => {
+            let mut to = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(file)
+                .unwrap();
+            to.write_all(format!("{text}\n").as_bytes()).unwrap();
+        }
         // Leaves its process number, so that a test can look for it
         ["hold", file, millis] => {
             note(file);

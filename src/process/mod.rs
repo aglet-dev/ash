@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 #[path = "unix.rs"]
 mod sys;
+#[cfg(unix)]
+pub use sys::{Copy, copy};
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod sys;

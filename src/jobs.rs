@@ -21,6 +21,7 @@ pub struct Run {
     pub places: Vec<Place>,
     pub script: Script,
     pub takes_stdin: bool,
+    pub capture: Mode,
     /// The limits that were given on the command line.
     pub options: Overrides,
     /// When `ash` was called, from which the time counts until it leaves.
@@ -34,6 +35,7 @@ pub struct Call {
     pub signal: Option<i32>,
 }
 
+/// Runs commands until they have ended, or until it is time to leave them.
 pub fn run(
     run: Run,
     session: &Session,
@@ -45,6 +47,29 @@ pub fn run(
         .iter()
         .map(|place| twin(place, &run.script, state, session))
         .collect();
+    let leave_at = config.detach_after.map(|time| run.called_at + time);
+    let takes = Takes {
+        input: run.takes_stdin,
+        signals: true,
+        copy: true,
+    };
+    let started = start(run, session, config, takes)?;
+    let mut call = started.finish(session, leave_at)?;
+    process::stop_watching(&process::STOP_SIGNALS);
+    for (target, twin) in call.targets.iter_mut().zip(twins) {
+        target.outcome.notes.extend(twin);
+    }
+    Ok(call)
+}
+
+/// Commands that have been started, and that end with this process.
+pub struct Started {
+    pub connection: Connection,
+    pub jobs: Vec<Job>,
+}
+
+/// Gives each command a number and starts them.
+pub fn start(run: Run, session: &Session, config: &Config, takes: Takes) -> Result<Started, Error> {
     let count = run.places.len() as u64;
     let first = session.update(|state| Ok(state.take_numbers(count)))?;
     let job = |(number, place): (u64, Place)| Job {
@@ -55,7 +80,7 @@ pub fn run(
         script: run.script.clone(),
         options: run.options.clone(),
         timeout_ms: config.timeout.map(|timeout| timeout.as_millis() as u64),
-        capture: Mode::Merged,
+        capture: run.capture,
         takes_stdin: run.takes_stdin,
         log: session.log(number).into(),
         record: session.record(number).into(),
@@ -67,64 +92,63 @@ pub fn run(
         jobs: jobs.clone(),
         concurrency: config.concurrency,
     };
-    let takes = Takes {
-        input: run.takes_stdin,
-        signals: true,
-    };
     let connection = Connection::open(start, takes)?;
-    let mut names = Vec::new();
-    let mut name_jobs = || {
-        let name = |state: &mut session::State| {
-            let names = jobs.iter().map(|job| state.name_job(job));
-            Ok(names.collect::<Vec<_>>())
+    Ok(Started { connection, jobs })
+}
+
+impl Started {
+    /// Waits for the end of all, or leaves them to the background at that time.
+    pub fn finish(self, session: &Session, leave_at: Option<Instant>) -> Result<Call, Error> {
+        let Self { connection, jobs } = self;
+        let mut names = Vec::new();
+        let mut name_jobs = || {
+            let name = |state: &mut session::State| {
+                let names = jobs.iter().map(|job| state.name_job(job));
+                Ok(names.collect::<Vec<_>>())
+            };
+            // Without a name, a job still has its number.
+            names = session.update(name).unwrap_or_default();
+            names.clone()
         };
-        // Without a name, a job still has its number.
-        names = session.update(name).unwrap_or_default();
-        names.clone()
-    };
-    let leave = config.detach_after.map(|time| Leave {
-        at: run.called_at + time,
-        names: &mut name_jobs,
-    });
-    let finished = connection.finish(leave);
-    process::stop_watching(&process::STOP_SIGNALS);
-    let is_over = |state: &State| matches!(state, State::Ended(_));
-    let unused = names.iter().zip(&finished.states);
-    let unused = unused.filter(|(_, state)| is_over(state));
-    let unused: Vec<&String> = unused.map(|(name, _)| name).collect();
-    if !unused.is_empty() {
-        session.update(|state| {
-            state.jobs.retain(|name, _| !unused.contains(&name));
-            Ok(())
-        })?;
+        let finished = connection.finish(leave_at.map(|at| Leave {
+            at,
+            names: &mut name_jobs,
+        }));
+        let is_over = |state: &State| matches!(state, State::Ended(_));
+        let unused = names.iter().zip(&finished.states);
+        let unused = unused.filter(|(_, state)| is_over(state));
+        let unused: Vec<&String> = unused.map(|(name, _)| name).collect();
+        if !unused.is_empty() {
+            session.update(|state| {
+                state.jobs.retain(|name, _| !unused.contains(&name));
+                Ok(())
+            })?;
+        }
+        let mut targets = Vec::new();
+        for (index, (job, state)) in jobs.iter().zip(finished.states).enumerate() {
+            let status = match state {
+                State::Ended(outcome) => {
+                    targets.push(Target::new(job, outcome));
+                    continue;
+                }
+                State::Running => Status::Detached,
+                State::Queued => Status::Queued,
+            };
+            let record = Record::load(job.record.as_path());
+            let outcome = record.map(|record| record.now());
+            let mut outcome = outcome.unwrap_or_else(|| Outcome::new(status, None));
+            // It may have ended meanwhile, but what counts is what this call saw.
+            (outcome.status, outcome.exit_code) = (status, None);
+            targets.push(Target {
+                job: names.get(index).cloned(),
+                ..Target::new(job, outcome)
+            });
+        }
+        Ok(Call {
+            targets,
+            signal: finished.signal,
+        })
     }
-    let mut targets = Vec::new();
-    for (index, (job, state)) in jobs.iter().zip(finished.states).enumerate() {
-        let status = match state {
-            State::Ended(outcome) => {
-                targets.push(Target::new(job, outcome));
-                continue;
-            }
-            State::Running => Status::Detached,
-            State::Queued => Status::Queued,
-        };
-        let record = Record::load(job.record.as_path());
-        let outcome = record.map(|record| record.now());
-        let mut outcome = outcome.unwrap_or_else(|| Outcome::new(status, None));
-        // It may have ended meanwhile, but what counts is what this call saw.
-        (outcome.status, outcome.exit_code) = (status, None);
-        targets.push(Target {
-            job: names.get(index).cloned(),
-            ..Target::new(job, outcome)
-        });
-    }
-    for (target, twin) in targets.iter_mut().zip(twins) {
-        target.outcome.notes.extend(twin);
-    }
-    Ok(Call {
-        targets,
-        signal: finished.signal,
-    })
 }
 
 /// Says so if the same command already runs there in the background.

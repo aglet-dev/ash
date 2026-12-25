@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::ControlFlow;
 use std::path::Path;
 
@@ -128,6 +128,40 @@ pub fn judged_lines(log: &Path, max: u64) -> io::Result<Option<Vec<(String, bool
         ControlFlow::Continue(())
     })?;
     Ok(is_whole.then_some(lines))
+}
+
+/// The last `max` bytes of a log as text, otherwise as it is, and whether more
+/// stands before that.
+pub fn plain_end(log: &Path, max: u64) -> io::Result<(String, bool)> {
+    let Some(mut file) = open(log)? else {
+        return Ok(Default::default());
+    };
+    let size = file.metadata()?.len();
+    file.seek(SeekFrom::Start(size.saturating_sub(max)))?;
+    let mut bytes = Vec::new();
+    file.take(max).read_to_end(&mut bytes)?;
+    if size > max {
+        // Half a line would only mislead, unless there is no other.
+        let start = bytes.iter().position(|byte| *byte == b'\n');
+        let start = start.filter(|start| start + 1 < bytes.len());
+        bytes.drain(..start.map_or(0, |start| start + 1));
+    }
+    let ends_line = bytes.last() == Some(&b'\n');
+    let mut text = String::with_capacity(bytes.len());
+    let mut splitter = Splitter::default();
+    let mut push = |line: Line| {
+        text += &line.text;
+        text.push('\n');
+        ControlFlow::Continue(())
+    };
+    let _ = splitter.push(&bytes, &mut push);
+    if splitter.is_open {
+        let _ = splitter.end_line(&mut push);
+    }
+    if !ends_line {
+        text.pop();
+    }
+    Ok((text, size > max))
 }
 
 /// The line, without its end if it has more characters than `max`.

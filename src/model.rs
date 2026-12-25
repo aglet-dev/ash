@@ -43,7 +43,16 @@ pub enum ErrorCode {
     Running,
     /// Another program has the port that a job is to listen on.
     Port,
+    /// A job that a script has started has ended or was not ready in time.
+    NotReady,
     Io,
+    /// These say how a script has failed.
+    ScriptSyntax,
+    ScriptException,
+    /// It returns something that has no form in JSON.
+    ScriptResult,
+    ScriptMemory,
+    ScriptTimeout,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

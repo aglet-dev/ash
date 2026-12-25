@@ -20,7 +20,7 @@ pub struct Record {
     #[serde(flatten)]
     pub outcome: Outcome,
     /// The first process of each group that it has started. Only kept up to
-    /// date once the command runs on without `ash`.
+    /// date for a job that has a name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<Identity>,
 }

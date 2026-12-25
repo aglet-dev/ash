@@ -30,6 +30,8 @@ test result: ok. 12 passed; 0 failed
   run twice.
 - **What repeats is not repeated.** If the same command fails again, only the failures that are
   new or different are shown, and one line for each of the others.
+- **Several steps are one call.** A script in JavaScript runs commands, looks at their results
+  and returns only what matters.
 - **Nothing hangs, and nothing is lost.** Commands have no input. One that takes longer than 15
   seconds goes on in the background, and `ash wait` gets its result as if nothing had happened.
 - **Nothing is left.** When a command reaches its time limit, or when `ash` is interrupted or
@@ -37,9 +39,9 @@ test result: ok. 12 passed; 0 failed
 - **Command lines have one meaning.** `ash` reads `&&`, `|` and `>` by itself. What it does
   not know, it refuses instead of guessing.
 
-**Status: in development.** Four of six parts are done: running commands, sessions, jobs in the
-background, and commands that run again. Scripts follow. There is no release yet, and options may
-still change. [REQ.md](REQ.md) (in Chinese) has the whole plan.
+**Status: in development.** Five of six parts are done: running commands, sessions, jobs in the
+background, commands that run again, and scripts. There is no release yet, and options may still
+change. [REQ.md](REQ.md) (in Chinese) has the whole plan.
 
 **The only supported platform is macOS on Apple silicon (arm64).** The others come later.
 It is developed on Linux, where it works too, but nobody promises that. The code for Windows is
@@ -52,7 +54,7 @@ It is no shell at all, and no sandbox.
 
 ## Building
 
-It takes [Rust](https://rustup.rs) and a C compiler.
+It takes [Rust](https://rustup.rs) and a C compiler for the JavaScript engine.
 
 ```sh
 git clone --recurse-submodules https://github.com/aglet-dev/ash
@@ -195,6 +197,41 @@ processes are gone.
 
 Some hosts end all processes below them after each call, also those that have moved away. Then
 a job is `lost`.
+
+## Scripts
+
+An agent often runs a command, reads its output, and runs the next one. With `ash eval`, it writes
+that down once, and only reads the end:
+
+```sh
+ash eval 'return (await ash.run("git status --short", { cwd: "api" })).stdout'
+ash eval -f script.js
+```
+
+```js
+const results = await Promise.all(ash.slots().map(async ({ name }) => {
+  const r = await ash.run(['git', 'status', '--porcelain'], { slot: name });
+  return { name, code: r.code, changed: r.stdout.split('\n').filter(Boolean) };
+}));
+return results.filter(r => r.code !== 0 || r.changed.length > 0);
+```
+
+`ash.run`, `start`, `wait`, `stop`, `status`, `log` and `slots` do the same as the commands with
+these names. `ash skills eval` describes them. The script is run by
+[QuickJS-NG](https://github.com/quickjs-ng/quickjs), which is part of `ash`: there is no Node.js,
+no `require`, no network and no timer. That keeps scripts simple. It protects nothing, since
+`ash.run` can run any command.
+
+When a script ends, for whatever reason, everything that it has started ends too, apart from what
+it was told to leave running. It has 110 seconds (`--timeout` or `ASH_TIMEOUT`) and 64 MB for its
+values (`ASH_JS_MEM_MB`).
+
+| Exit code | Meaning |
+| :-- | :-- |
+| 0 | The script has ended. Whether commands have failed is up to the script |
+| 1 | An error in the script |
+| 124 | The time limit |
+| 125 | `ash` itself |
 
 ## Sessions
 

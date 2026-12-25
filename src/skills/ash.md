@@ -28,6 +28,7 @@ The first line has the number of the run, the whole path and the result. The exi
 ```sh
 ash run -C api -- cargo test       # run a command, here or in other directories
 ash again                          # the last command once more, as after a fix
+ash eval 'return ash.slots()'      # a script that runs commands and returns what matters
 ash log 12:22-240                  # lines 22 to 240 of what run 12 has printed
 ash log 12 --tail 50               # its last 50 lines
 ash wait 12                        # the result of a command that went to the background
@@ -61,6 +62,8 @@ ash end                            # the task is done: end and delete everything
   exit code 75 and prints the `ash wait` command that gets the result. Nothing is lost, so never
   start it again. Do something else meanwhile, or wait.
 - To run a server, use `ash start` instead of `&`. It can wait until a port is open.
+- When you would need several calls and only a part of what they print, write a script for
+  `ash eval`. `ash skills eval` has its functions.
 - Commands have no input, so one that asks a question does not hang.
 
 Exit codes: that of the command; with several directories, the first that is not 0, in the

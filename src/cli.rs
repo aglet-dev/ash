@@ -52,6 +52,11 @@ pub enum Subcommand {
     /// Run a command again, in the same directory and with the same options
     #[command(override_usage = "ash again [OPTIONS] [RUN]")]
     Again(AgainArgs),
+    /// Run a script that runs commands and returns what matters
+    #[command(
+        override_usage = "ash eval [OPTIONS] 'CODE'\nash eval [OPTIONS] -f FILE\nash eval [OPTIONS] -"
+    )]
+    Eval(EvalArgs),
     /// Print the log of a run
     #[command(override_usage = "ash log [OPTIONS] [RUN][:START-END]")]
     Log(LogArgs),
@@ -105,6 +110,7 @@ impl Subcommand {
         match self {
             Self::Run(_) => "run",
             Self::Again(_) => "again",
+            Self::Eval(_) => "eval",
             Self::Log(_) => "log",
             Self::Use(_) => "use",
             Self::Start(_) => "start",
@@ -245,6 +251,39 @@ impl HowArgs {
             ..shared.clone()
         })
     }
+}
+
+#[derive(clap::Args)]
+pub struct EvalArgs {
+    /// The script in JavaScript, or `-` to read it from the standard input
+    #[arg(value_name = "CODE", allow_hyphen_values = true)]
+    pub code: Option<OsString>,
+
+    /// Read the script from this file
+    #[arg(short = 'f', value_name = "FILE", conflicts_with = "code")]
+    pub file: Option<PathBuf>,
+
+    /// Run commands in this directory if they name no other [default: the one
+    /// that `ash use` has chosen, or else the current one]
+    #[arg(short = 'C', value_name = "DIR")]
+    pub dir: Option<PathBuf>,
+
+    /// The same for the directory with this name
+    #[arg(short = 's', value_name = "NAME", value_parser = parse_slot, conflicts_with = "dir")]
+    pub slot: Option<String>,
+
+    /// End the script after this time, with all of its commands, and never with
+    /// 0 [env: ASH_TIMEOUT] [default: 110s]
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+    pub timeout: Option<Duration>,
+
+    /// Commands that run at the same time [env: ASH_CONCURRENCY] [default: 4]
+    #[arg(short = 'j', value_name = "N", value_parser = parse_limit)]
+    pub concurrency: Option<NonZeroUsize>,
+
+    /// Print the result without a limit
+    #[arg(long, conflicts_with = "json")]
+    pub raw: bool,
 }
 
 #[derive(clap::Args)]

@@ -22,6 +22,7 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(110);
 pub const DEFAULT_WAIT: Duration = Duration::from_secs(110);
 /// How long `ash start` waits until a job is ready.
 pub const DEFAULT_READY_WAIT: Duration = Duration::from_secs(30);
+pub const DEFAULT_SCRIPT_MEMORY_MB: usize = 64;
 /// The log of a job without an end begins anew after so many bytes.
 pub const ROTATE_AT: u64 = 50 << 20;
 /// Without any call for so long, a session ends.
@@ -137,6 +138,14 @@ fn from_env<T>(
 pub fn session_ttl(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Duration>, Error> {
     let parse = |text: &str| parse_switch(text).map(Some);
     from_env(env, "ASH_SESSION_TTL", None, parse)
+}
+
+/// Bytes that the values of a script may take.
+pub fn script_memory(env: impl Fn(&str) -> Option<OsString>) -> Result<usize, Error> {
+    let megabytes = from_env(env, "ASH_JS_MEM_MB", DEFAULT_SCRIPT_MEMORY_MB, |text| {
+        parse_limit(text).map(NonZeroUsize::get)
+    })?;
+    Ok(megabytes.saturating_mul(1 << 20))
 }
 
 /// Whether a command that fails again only shows what has changed, as

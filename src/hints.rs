@@ -79,10 +79,7 @@ pub fn for_unknown(name: &str, rest: &[OsString], cli: &Command) -> Option<Strin
         "exec" => (unknown(), ash(&["run"], rest)),
         "bg" => (unknown(), ash(&["start", "NAME", "--"], rest)),
         "rerun" | "repeat" | "retry" => (unknown(), ash(&["again"], rest)),
-        "eval" => (
-            later("'ash eval'"),
-            "ash run -C DIR -C DIR -- PROGRAM".to_owned(),
-        ),
+        "script" | "js" => (unknown(), "ash eval 'CODE'".to_owned()),
         // After `daemon`
         name if known().any(|known| known == name) => {
             let reason = "the commands for jobs stand by themselves";
@@ -110,15 +107,6 @@ pub fn for_unknown(name: &str, rest: &[OsString], cli: &Command) -> Option<Strin
 
 const NOT_ALMQUIST: &str = "this ash runs commands for agents (aglet.dev), it is not the \
                             Almquist shell";
-
-fn later(what: &str) -> String {
-    let verb = if what.starts_with('\'') {
-        "comes"
-    } else {
-        "come"
-    };
-    format!("{what} {verb} with a later version of ash")
-}
 
 // ----- Command lines that ash cannot run -----
 

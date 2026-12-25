@@ -4,7 +4,7 @@
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::capture::Mode;
 use crate::cleanup::end_left;
-use crate::client::{Connection, Leave, Takes};
+use crate::client::{Connection, Takes};
 use crate::cmdline::Script;
 use crate::config::{Overrides, ROTATE_AT};
 use crate::fold::clean;
@@ -74,9 +74,25 @@ pub struct Started {
     pub waited: Duration,
 }
 
-/// Starts a job that goes on until it ends by itself or is stopped.
+/// Starts a job that goes on until it ends by itself or is stopped, and waits
+/// until it is ready.
 pub fn start(new: NewJob, session: &Session) -> Result<Started, Error> {
-    let mut watch = Watch::new(new.ready.clone())?;
+    let launched = launch(new, session, true)?;
+    launched.connection.leave(&launched.job);
+    launched.watch.begin(&launched.job)
+}
+
+/// A job that has just been started. As long as the connection is there, it
+/// ends with this process.
+pub struct Launched {
+    pub connection: Connection,
+    pub job: Job,
+    pub watch: Watch,
+}
+
+/// `copy` as in `Takes`
+pub fn launch(new: NewJob, session: &Session, copy: bool) -> Result<Launched, Error> {
+    let watch = Watch::new(new.ready.clone())?;
     if let Some(port) = new.ready.port
         && accepts(port)
     {
@@ -89,7 +105,7 @@ pub fn start(new: NewJob, session: &Session) -> Result<Started, Error> {
     }
 
     // Until the record is there, no other call can take the name.
-    let lock = session.lock()?;
+    let _lock = session.lock()?;
     let job = session.update_locked(|state| {
         let old = state.jobs.get(&new.name).and_then(|run| session.load(*run));
         if let Some(old) = old.filter(Record::is_open) {
@@ -118,29 +134,22 @@ pub fn start(new: NewJob, session: &Session) -> Result<Started, Error> {
             ready: Some(new.ready),
         })
     })?;
-    let (path, log) = (job.record.clone(), PathBuf::from(job.log.clone()));
     let start = Start {
-        jobs: vec![job],
+        jobs: vec![job.clone()],
         concurrency: 1,
     };
-    let mut connection = Connection::open(start, Takes::default())?;
+    let mut connection = Connection::open(
+        start,
+        Takes {
+            copy,
+            ..Takes::default()
+        },
+    )?;
     connection.wait_for_start();
-    drop(lock);
-    connection.finish(Some(Leave {
-        at: Instant::now(),
-        names: &mut || vec![new.name.clone()],
-    }));
-
-    let load = || {
-        let record = Record::load(path.as_path());
-        record.ok_or_else(|| Error::io("the record of the job is gone, as after 'ash end'"))
-    };
-    let started_at = Instant::now();
-    let beginning = watch.wait(&log, || Ok(load()?.is_open()))?;
-    Ok(Started {
-        record: load()?,
-        beginning,
-        waited: started_at.elapsed(),
+    Ok(Launched {
+        connection,
+        job,
+        watch,
     })
 }
 
@@ -161,7 +170,7 @@ fn user_of(port: u16, session: &Session) -> String {
 }
 
 /// Looks whether a job is ready.
-struct Watch {
+pub struct Watch {
     ready: Ready,
     pattern: Option<Regex>,
     /// Whether a line has matched.
@@ -183,6 +192,21 @@ impl Watch {
             pattern,
             read: 0,
             line: Vec::new(),
+        })
+    }
+
+    /// Waits until the job is ready, or has ended, or for as long as it was told.
+    pub fn begin(mut self, job: &Job) -> Result<Started, Error> {
+        let load = || {
+            let record = Record::load(job.record.as_path());
+            record.ok_or_else(|| Error::io("the record of the job is gone, as after 'ash end'"))
+        };
+        let started_at = Instant::now();
+        let beginning = self.wait(job.log.as_path(), || Ok(load()?.is_open()))?;
+        Ok(Started {
+            record: load()?,
+            beginning,
+            waited: started_at.elapsed(),
         })
     }
 

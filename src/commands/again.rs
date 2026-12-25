@@ -3,6 +3,7 @@
 use std::time::Instant;
 
 use ash::background::NewJob;
+use ash::capture::Mode;
 use ash::config::Config;
 use ash::jobs::{self, variable};
 use ash::model::Error;
@@ -60,6 +61,7 @@ pub fn again(context: &Context, args: AgainArgs, called_at: Instant) -> Result<R
         places,
         script: first.script.clone(),
         takes_stdin: args.how.stdin,
+        capture: Mode::Merged,
         options: given.or(first.options.clone()),
         called_at,
     };

@@ -1,6 +1,6 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, PipeReader, PipeWriter};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -304,6 +304,80 @@ pub fn null_device() -> &'static Path {
 pub fn pipe() -> io::Result<(PipeReader, PipeWriter)> {
     let _lock = spawn_lock();
     io::pipe()
+}
+
+/// Another process that is a copy of this one.
+pub struct Copy {
+    pid: i32,
+}
+
+/// Goes on in a new process with `main`, which has these streams and nothing
+/// else that belongs to this process. It is a child of this one.
+///
+/// # Safety
+///
+/// No other thread may exist: it could hold a lock that nobody in the copy would
+/// ever release.
+pub unsafe fn copy(streams: [OwnedFd; 3], main: fn() -> io::Result<()>) -> io::Result<Copy> {
+    // SAFETY: the caller has seen to it.
+    match unsafe { libc::fork() } {
+        -1 => Err(io::Error::last_os_error()),
+        0 => {
+            let result = take_streams(streams).and_then(|()| main());
+            // Nothing of the other process is cleaned up here.
+            std::process::exit(i32::from(result.is_err()))
+        }
+        pid => Ok(Copy { pid }),
+    }
+}
+
+/// Makes these the standard streams and closes what a program that is started
+/// would not get.
+fn take_streams(streams: [OwnedFd; 3]) -> io::Result<()> {
+    let check = |result: i32| match result {
+        -1 => Err(io::Error::last_os_error()),
+        number => Ok(number),
+    };
+    // One may have the number of another already.
+    let mut above = [0; 3];
+    for (above, stream) in above.iter_mut().zip(&streams) {
+        // SAFETY: takes numbers only.
+        *above = check(unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) })?;
+    }
+    std::mem::forget(streams);
+    for (number, above) in (0..).zip(above) {
+        // SAFETY: takes numbers only. Whatever had the number was a stream of the
+        // other process, which has its own.
+        check(unsafe { libc::dup2(above, number) })?;
+    }
+    let open = std::fs::read_dir("/dev/fd")?.flatten();
+    let open: Vec<i32> = open
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .collect();
+    for number in open.into_iter().filter(|number| *number > 2) {
+        // SAFETY: takes numbers only. Nobody uses them any more in this process.
+        unsafe {
+            let flags = libc::fcntl(number, libc::F_GETFD);
+            if flags != -1 && flags & libc::FD_CLOEXEC != 0 {
+                libc::close(number);
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Copy {
+    pub fn wait(&self) {
+        // SAFETY: a null pointer stands for nothing to write to.
+        while unsafe { libc::waitpid(self.pid, std::ptr::null_mut(), 0) } == -1
+            && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+        {}
+    }
+
+    pub fn kill(&self) {
+        // SAFETY: takes numbers only. It is a child that nobody has waited for.
+        unsafe { libc::kill(self.pid, libc::SIGKILL) };
+    }
 }
 
 /// The two ends of the connection, for the supervisor.

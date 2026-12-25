@@ -573,13 +573,15 @@ impl Run<'_> {
             let is_attached = shared.phase == Phase::Attached;
             let entry = &mut shared.jobs[self.index];
             entry.record.groups.push(identity);
+            // Only others would read it, and those have to know the job.
+            if !is_attached || entry.record.job.name.is_some() {
+                entry.save();
+            }
             if is_attached {
                 shared.reply(&Reply::Started {
                     job: self.index,
                     group: identity,
                 });
-            } else {
-                entry.save();
             }
         }
         let events = self.sender.clone();

@@ -3,6 +3,7 @@
 
 pub mod again;
 pub mod background;
+pub mod eval;
 pub mod log;
 pub mod run;
 pub mod session;
@@ -71,7 +72,9 @@ impl Response {
             return Self::json(&Envelope::failure(command, error), exit::FAILURE);
         }
         let nothing = match command {
-            Some("run" | "start" | "again") if error.code != ErrorCode::Io => "nothing was run: ",
+            Some("run" | "start" | "again" | "eval") if error.code != ErrorCode::Io => {
+                "nothing was run: "
+            }
             _ => "",
         };
         Self {

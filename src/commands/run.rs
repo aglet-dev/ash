@@ -6,6 +6,7 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
+use ash::capture::Mode;
 use ash::cmdline::Script;
 use ash::config::{self, Config};
 use ash::jobs::{self, variable};
@@ -38,6 +39,7 @@ pub fn run(
         places,
         script,
         takes_stdin: args.how.stdin,
+        capture: Mode::Merged,
         options,
         called_at,
     };

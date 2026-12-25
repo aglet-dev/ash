@@ -326,6 +326,21 @@ impl Session {
         self.folder.join("runs").join(format!("{run}.json"))
     }
 
+    /// Keeps a text beside the logs, in a file of its own.
+    pub fn keep(&self, kind: &str, text: &str) -> Result<PathBuf, Error> {
+        // Creates the folder, if nothing else has.
+        let _lock = self.lock()?;
+        let (time, id) = (now_ms(), std::process::id());
+        let path = self
+            .folder
+            .join("logs")
+            .join(format!("eval-{time}-{id}.{kind}"));
+        let file = process::private_file(&path);
+        let written = file.and_then(|mut file| io::Write::write_all(&mut file, text.as_bytes()));
+        written.map_err(|error| self.failed(&error))?;
+        Ok(path)
+    }
+
     fn failed(&self, error: &io::Error) -> Error {
         let path = self.folder.display();
         let message = format!("cannot use the folder of the session, {path}: {error}");

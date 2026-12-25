@@ -6,6 +6,7 @@ pub mod cleanup;
 pub mod client;
 pub mod cmdline;
 pub mod config;
+pub mod eval;
 pub mod fold;
 pub mod jobs;
 pub mod model;
