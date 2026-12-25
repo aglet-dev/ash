@@ -11,9 +11,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ash::capture::{Mode, stream_log};
-use ash::cmdline::Script;
 use ash::protocol::{Job, Outcome, Reply, Request, Start, State, Status, receive, send};
-use common::{Workspace, aid, all_gone, is_running};
+use common::{Workspace, all_gone, is_running, job};
 
 struct Supervisor {
     process: Child,
@@ -66,22 +65,9 @@ impl Supervisor {
     }
 }
 
-/// `aid` stands for the whole path of the program, since the supervisor has the
-/// `PATH` of this test.
-fn job(workspace: &Workspace, run: u64, line: &str, capture: Mode) -> Job {
-    let line = line.replace("aid ", &format!("'{}' ", aid().display()));
-    let path = |name: String| workspace.path(&name).into_os_string();
-    Job {
-        run,
-        label: "a".to_owned(),
-        dir: path("a".to_owned()).into(),
-        script: Script::parse(&line).unwrap(),
-        timeout_ms: Some(20_000),
-        capture,
-        takes_stdin: false,
-        log: path(format!("{run}.log")).into(),
-        record: path(format!("{run}.json")).into(),
-        log_limit: 1 << 30,
+fn detach() -> Request {
+    Request::Detach {
+        names: vec!["job".to_owned(); 3],
     }
 }
 
@@ -109,7 +95,7 @@ fn a_command_goes_on_after_ash_has_left() {
     jobs.insert(0, done);
     let mut supervisor = Supervisor::start(jobs, 1);
     let processes = workspace.noted("a/pids", 1);
-    supervisor.send(&Request::Detach);
+    supervisor.send(&detach());
     let Reply::Detached { jobs } = supervisor.answer() else {
         panic!("it was still running");
     };
@@ -145,7 +131,7 @@ fn leaving_just_when_the_command_ends() {
         let mut supervisor = Supervisor::start(vec![job(&workspace, run, line, Mode::Merged)], 1);
         // Around the time that it takes
         thread::sleep(Duration::from_micros(10_000 + run * 80));
-        supervisor.send(&Request::Detach);
+        supervisor.send(&detach());
         match supervisor.answer() {
             Reply::Done { outcomes } => {
                 ended += 1;

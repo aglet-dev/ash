@@ -1,7 +1,10 @@
-//! What calls of `ash` share: numbers of runs, their logs and their records.
+//! What calls of `ash` share: the directory that was chosen, names for others,
+//! numbers of runs, their logs and their records.
 //!
 //! Each session has a folder of its own below one that only the user can read.
+//! How it ends is in `cleanup`.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -9,39 +12,279 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
 
-use crate::capture::Mode;
-use crate::cmdline::Script;
+use crate::cleanup;
+use crate::config::{DEFAULT_SESSION_TTL, session_ttl};
 use crate::model::{Error, ErrorCode};
-use crate::process::{self, Identity};
-use crate::protocol::{Job, Outcome, Status};
-use crate::text::Text;
+use crate::process;
+use crate::record::Record;
+use crate::targets::{Env, Origin, Place};
+use crate::text::{Text, ash};
 
 const MAX_ID: usize = 100;
-/// Logs are kept for a week.
-const KEPT: Duration = Duration::from_secs(7 * 24 * 3600);
-const SWEEP_EVERY: Duration = Duration::from_secs(600);
-const SWEPT: &str = ".swept";
+const STATE: &str = "session.json";
+const LOCK: &str = "lock";
+
+/// What `session.json` holds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct State {
+    schema: u32,
+    pub session_id: String,
+    /// What `ash use` has chosen.
+    #[serde(default)]
+    pub current: Option<Position>,
+    /// Where `ash use -` goes back to.
+    #[serde(default)]
+    pub previous: Option<Position>,
+    #[serde(default)]
+    pub slots: BTreeMap<String, Slot>,
+    pub next_run: u64,
+    /// The run that each name of a job stands for.
+    #[serde(default)]
+    pub jobs: BTreeMap<String, u64>,
+    /// Set in place of everything else once the session has expired.
+    #[serde(default)]
+    pub expired: Option<Expired>,
+    /// Time without any call after which the session expires. 0 for never. The
+    /// other sessions of the user go by it too when they clean up.
+    #[serde(default = "default_ttl_ms")]
+    pub ttl_ms: u64,
+}
+
+fn default_ttl_ms() -> u64 {
+    DEFAULT_SESSION_TTL.as_millis() as u64
+}
+
+/// A directory with the variables that commands in it get.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Position {
+    pub cwd: Text,
+    /// The name by which it was chosen.
+    pub cwd_slot: Option<String>,
+    pub env: Env,
+}
+
+/// A directory with a name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Slot {
+    pub dir: Text,
+    pub env: Env,
+}
+
+/// What an expired session was about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Expired {
+    pub cwd: Option<Text>,
+    /// Names of variables, whose values are gone.
+    pub env: Vec<String>,
+    pub slots: BTreeMap<String, Text>,
+    /// Jobs that ran until then.
+    pub stopped: Vec<String>,
+    pub ttl_ms: u64,
+}
+
+impl State {
+    fn new(session_id: &str) -> Self {
+        Self {
+            schema: 1,
+            session_id: session_id.to_owned(),
+            current: None,
+            previous: None,
+            slots: BTreeMap::new(),
+            next_run: 1,
+            jobs: BTreeMap::new(),
+            expired: None,
+            ttl_ms: default_ttl_ms(),
+        }
+    }
+
+    /// Where a command runs that names no directory. `called_in` is where `ash`
+    /// was called.
+    pub fn place(&self, called_in: &Path) -> Result<Place, Error> {
+        if let Some(expired) = &self.expired
+            && let Some(cwd) = &expired.cwd
+        {
+            return Err(Error::new(ErrorCode::Expired, self.explain(expired, cwd)));
+        }
+        let Some(position) = &self.current else {
+            let dir = crate::targets::whole_path(called_in).map_err(|error| {
+                let message = format!("cannot use the current directory: {error}");
+                Error::new(ErrorCode::Directory, message)
+            })?;
+            return Ok(Place::new(dir));
+        };
+        if !position.cwd.as_path().is_dir() {
+            let message = format!(
+                "the directory of the session is gone: {}\nuse: {}",
+                position.cwd.shown(),
+                ash("use DIR")
+            );
+            return Err(Error::new(ErrorCode::Session, message));
+        }
+        let mut place = Place::new(position.cwd.clone().into());
+        if let Some(slot) = &position.cwd_slot
+            && self
+                .slots
+                .get(slot)
+                .is_some_and(|slot| slot.dir == position.cwd)
+        {
+            place.label.clone_from(slot);
+            place.slot = Some(slot.clone());
+        }
+        place.origin = Origin::Session;
+        place.env = position.env.clone();
+        Ok(place)
+    }
+
+    /// What has happened to the directory, and how to go on in it.
+    pub fn explain(&self, expired: &Expired, cwd: &Text) -> String {
+        let id = &self.session_id;
+        let time = crate::output::duration(expired.ttl_ms);
+        let mut message = format!("session {id} was not used for {time} and has expired");
+        if !expired.stopped.is_empty() {
+            message += &format!(", and {} was stopped", expired.stopped.join(", "));
+        }
+        let mut args = vec!["use".to_owned(), cwd.shown().into_owned()];
+        for name in &expired.env {
+            args.extend(["--env".to_owned(), format!("{name}=VALUE")]);
+        }
+        message + "\nto go on there: " + &ash(&crate::text::command_line(&args))
+    }
+
+    /// The directory that has this name.
+    pub fn slot(&self, name: &str) -> Result<Place, Error> {
+        if let Some(slot) = self.slots.get(name) {
+            if !slot.dir.as_path().is_dir() {
+                let dir = slot.dir.shown();
+                let message = format!("the directory of '{name}' is gone: {dir}");
+                return Err(Error::new(ErrorCode::Directory, message));
+            }
+            return Ok(Place {
+                label: name.to_owned(),
+                slot: Some(name.to_owned()),
+                origin: Origin::Slot,
+                dir: slot.dir.clone(),
+                env: slot.env.clone(),
+            });
+        }
+        let lost = self
+            .expired
+            .as_ref()
+            .and_then(|expired| expired.slots.get(name));
+        Err(match lost {
+            Some(dir) => {
+                let args = ["bind", name, &dir.shown()].map(str::to_owned);
+                let message = format!(
+                    "session {} has expired, and with it the name '{name}'\nto bind it again: {}",
+                    self.session_id,
+                    ash(&crate::text::command_line(&args))
+                );
+                Error::new(ErrorCode::Expired, message)
+            }
+            None => self.unbound(&format!("no directory has the name '{name}'")),
+        })
+    }
+
+    pub fn unbound(&self, problem: &str) -> Error {
+        let names: Vec<&str> = self.slots.keys().map(String::as_str).collect();
+        let names = match names.is_empty() {
+            true => String::new(),
+            false => format!("; there is {}", names.join(", ")),
+        };
+        let example = ash("bind NAME DIR");
+        let message = format!("{problem}{names}\nto give one a name: {example}");
+        Error::new(ErrorCode::Slot, message)
+    }
+
+    /// A relative path may have been meant from the directory of the session.
+    pub fn nearby(&self, given: &Path) -> String {
+        let place = self.current.as_ref().filter(|_| given.is_relative());
+        let place = place.map(|position| position.cwd.as_path().join(given));
+        match place.filter(|dir| dir.is_dir()) {
+            Some(dir) => format!(
+                " (paths count from where ash is called; the session has {})",
+                dir.display()
+            ),
+            None => String::new(),
+        }
+    }
+
+    /// Takes the next `count` numbers and returns the first of them.
+    pub fn take_numbers(&mut self, count: u64) -> u64 {
+        let first = self.next_run;
+        self.next_run += count;
+        first
+    }
+}
+
+/// How a call names a run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Id {
+    Number(u64),
+    /// The name of a job in the background.
+    Name(String),
+}
+
+impl Id {
+    /// `12`, `#12` or a name.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        if let Ok(number) = text.strip_prefix('#').unwrap_or(text).parse() {
+            return Ok(Self::Number(number));
+        }
+        match is_name(text) {
+            true => Ok(Self::Name(text.to_owned())),
+            false => Err(format!(
+                "'{text}' is neither the number of a run, such as 12 in `[api] #12`, nor the \
+                 name of a job"
+            )),
+        }
+    }
+}
+
+/// Whether this can be the name of a directory or of a job. A number would be
+/// taken for that of a run.
+pub fn is_name(text: &str) -> bool {
+    let is_first = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+    let is_allowed = |c: char| is_first(c) || c == '_' || c == '-';
+    text.starts_with(is_first)
+        && text.chars().all(is_allowed)
+        && text.contains(|c: char| c.is_ascii_lowercase())
+}
 
 #[derive(Debug, Clone)]
 pub struct Session {
     pub id: String,
-    folder: PathBuf,
+    pub(crate) root: PathBuf,
+    pub(crate) folder: PathBuf,
 }
 
 impl Session {
-    /// Opens the session of this call, and creates it on first use. `env` looks
-    /// up a variable, and `dir` is where `ash` was called.
-    pub fn open(env: impl Fn(&str) -> Option<OsString>, dir: &Path) -> Result<Self, Error> {
-        let id = id(env, dir)?;
+    /// Finds the session of this call. It only comes into being with something
+    /// to keep. `given` is the ID from the command line, `env` looks up a
+    /// variable, and `dir` is where `ash` was called.
+    pub fn open(
+        given: Option<&str>,
+        env: impl Fn(&str) -> Option<OsString>,
+        dir: &Path,
+    ) -> Result<Self, Error> {
+        let id = id(given, &env, dir)?;
         let root = root()?;
+        private_folder(&root)?;
         let folder = root.join(&id);
-        for path in [&root, &folder, &folder.join("logs"), &folder.join("runs")] {
-            private_folder(path)?;
+        let session = Self { id, root, folder };
+        if session.exists() {
+            private_folder(&session.folder)?;
+            if session.is_expired(session_ttl(&env)?) {
+                cleanup::expire(&session)?;
+            }
+            session.touch();
         }
-        sweep(&root);
-        Ok(Self { id, folder })
+        cleanup::sweep_if_due(&session.root);
+        Ok(session)
+    }
+
+    pub fn exists(&self) -> bool {
+        self.folder.symlink_metadata().is_ok()
     }
 
     pub fn log(&self, run: u64) -> PathBuf {
@@ -52,62 +295,186 @@ impl Session {
         self.folder.join("runs").join(format!("{run}.json"))
     }
 
-    /// Takes the next `count` numbers and returns the first of them. No other
-    /// call gets the same ones.
-    pub fn take_numbers(&self, count: u64) -> Result<u64, Error> {
-        let failed = |error: io::Error| {
-            let path = self.folder.display();
-            Error::new(
-                ErrorCode::Session,
-                format!("cannot use the folder of the session, {path}: {error}"),
-            )
-        };
-        let lock = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(self.folder.join("lock"))
-            .map_err(failed)?;
-        lock.lock().map_err(failed)?;
+    fn failed(&self, error: &io::Error) -> Error {
+        let path = self.folder.display();
+        let message = format!("cannot use the folder of the session, {path}: {error}");
+        Error::new(ErrorCode::Session, message)
+    }
 
-        let path = self.folder.join("session.json");
-        let state = fs::read(&path).ok();
-        let state = state.and_then(|state| serde_json::from_slice(&state).ok());
-        let mut state: Map<String, Value> = state.unwrap_or_default();
-        let next = state.get("next_run").and_then(Value::as_u64);
-        // The file is new or damaged. No number is given out twice.
-        let next = next.unwrap_or_else(|| self.latest().map_or(1, |run| run + 1));
-        // Fields of a later version stay.
-        let mut set = |name: &str, value: Value| state.insert(name.to_owned(), value);
-        set("schema", 1.into());
-        set("session_id", self.id.clone().into());
-        set("next_run", (next + count).into());
-        set("updated_at", (now_ms() / 1000).into());
-        let state = serde_json::to_vec_pretty(&state).map_err(io::Error::from);
-        state
-            .and_then(|state| replace(&path, &state))
-            .map_err(failed)?;
-        Ok(next)
+    /// As it is now. A session that does not exist yet is empty.
+    pub fn state(&self) -> Result<State, Error> {
+        let path = self.folder.join(STATE);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let mut state = State::new(&self.id);
+                // No number is given out twice.
+                state.next_run = self.latest().map_or(1, |run| run + 1);
+                return Ok(state);
+            }
+            Err(error) => return Err(self.failed(&error)),
+        };
+        // Going on without it could run a command in another directory.
+        serde_json::from_slice(&bytes).map_err(|error| {
+            let message = format!(
+                "the state of session {} is damaged: {error}\nto start it anew: {}",
+                self.id,
+                ash("end")
+            );
+            Error::new(ErrorCode::Session, message)
+        })
+    }
+
+    /// Changes the state while no other call can, and creates the session if
+    /// there is none. An error leaves everything as it was.
+    pub fn update<T>(
+        &self,
+        change: impl FnOnce(&mut State) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let _lock = self.lock()?;
+        self.update_locked(change)
+    }
+
+    /// The same, for a caller that has the lock.
+    pub fn update_locked<T>(
+        &self,
+        change: impl FnOnce(&mut State) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let mut state = self.state()?;
+        let result = change(&mut state)?;
+        // The last one that was asked for stays.
+        if let Some(ttl) = session_ttl(crate::jobs::variable)? {
+            state.ttl_ms = ttl.as_millis() as u64;
+        }
+        self.write(&state)?;
+        Ok(result)
+    }
+
+    /// Keeps other calls from changing the session until it is dropped. Creates
+    /// the session.
+    pub fn lock(&self) -> Result<File, Error> {
+        loop {
+            for name in ["", "logs", "runs"] {
+                private_folder(&self.folder.join(name))?;
+            }
+            let mut options = OpenOptions::new();
+            options.write(true).create(true).truncate(false);
+            let path = self.folder.join(LOCK);
+            let lock = match options.open(&path) {
+                Ok(lock) => lock,
+                // Another call has just ended the session.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(self.failed(&error)),
+            };
+            lock.lock().map_err(|error| self.failed(&error))?;
+            // It may have done so while this one waited.
+            if process::is_same_file(&lock, &path) {
+                return Ok(lock);
+            }
+        }
     }
 
     /// The highest number that has a record.
     pub fn latest(&self) -> Option<u64> {
-        let entries = fs::read_dir(self.folder.join("runs")).ok()?;
-        let number = |entry: io::Result<fs::DirEntry>| -> Option<u64> {
-            let name = entry.ok()?.file_name();
+        self.runs().into_iter().next()
+    }
+
+    /// The numbers of all runs that have a record, the latest first.
+    pub fn runs(&self) -> Vec<u64> {
+        let entries = fs::read_dir(self.folder.join("runs"));
+        let number = |entry: fs::DirEntry| -> Option<u64> {
+            let name = entry.file_name();
             name.to_str()?.strip_suffix(".json")?.parse().ok()
         };
-        entries.filter_map(number).max()
+        let entries = entries.into_iter().flatten().flatten();
+        let mut runs: Vec<u64> = entries.filter_map(number).collect();
+        runs.sort_unstable_by(|a, b| b.cmp(a));
+        runs
     }
 
     pub fn load(&self, run: u64) -> Option<Record> {
         Record::load(&self.record(run))
     }
+
+    /// The run that somebody has asked for, or the latest.
+    pub fn find(&self, id: Option<&Id>) -> Result<Record, Error> {
+        let name = &self.id;
+        let missing = |message| Err(Error::new(ErrorCode::NotFound, message));
+        let number = match id {
+            Some(Id::Number(number)) => *number,
+            Some(Id::Name(job)) => match self.state()?.jobs.get(job) {
+                Some(number) => *number,
+                None => return missing(format!("session {name} has no job '{job}'")),
+            },
+            None => match self.latest() {
+                Some(latest) => latest,
+                None => return missing(format!("session {name} has no runs yet")),
+            },
+        };
+        match (self.load(number), self.latest()) {
+            (Some(record), _) => Ok(record),
+            (None, None) => missing(format!("session {name} has no runs yet")),
+            (None, Some(latest)) => missing(format!(
+                "session {name} has no run {number}; the latest is {latest}"
+            )),
+        }
+    }
+
+    /// Any call counts as a use, also one that changes nothing.
+    fn touch(&self) {
+        let lock = OpenOptions::new().write(true).open(self.folder.join(LOCK));
+        let _ = lock.and_then(|lock| lock.set_modified(SystemTime::now()));
+    }
+
+    /// Stands in the place of this session until it is used again. The caller
+    /// has the lock of the one that was there.
+    pub(crate) fn leave_note(&self, note: Expired) -> Result<(), Error> {
+        private_folder(&self.folder)?;
+        let mut state = State::new(&self.id);
+        state.ttl_ms = note.ttl_ms;
+        state.expired = Some(note);
+        self.write(&state)
+    }
+
+    pub(crate) fn is_note_older_than(&self, limit: Duration) -> bool {
+        let age = cleanup::age(&self.folder.join(STATE));
+        age.is_some_and(|age| age > limit)
+            && self.state().is_ok_and(|state| state.expired.is_some())
+    }
+
+    fn write(&self, state: &State) -> Result<(), Error> {
+        let bytes = serde_json::to_vec_pretty(state).map_err(io::Error::from);
+        bytes
+            .and_then(|bytes| replace(&self.folder.join(STATE), &bytes))
+            .map_err(|error| self.failed(&error))
+    }
+
+    /// Whether nobody has used it for longer than `ttl`, or than its own limit.
+    pub(crate) fn is_expired(&self, ttl: Option<Duration>) -> bool {
+        // The second one changes with every run.
+        let ages = [LOCK, "runs"].map(|name| cleanup::age(&self.folder.join(name)));
+        let Some(age) = ages.into_iter().flatten().min() else {
+            return false;
+        };
+        let ttl = |state: Option<&State>| {
+            let own = state.map(|state| Duration::from_millis(state.ttl_ms));
+            ttl.or(own).unwrap_or(DEFAULT_SESSION_TTL)
+        };
+        let state = self.state().ok();
+        let ttl = ttl(state.as_ref());
+        if ttl.is_zero() || age <= ttl || state.is_some_and(|state| state.expired.is_some()) {
+            return false;
+        }
+        // A call that still waits for its command uses it.
+        let is_waited_for = |record: Record| record.job.name.is_none() && record.is_open();
+        let mut records = self.runs().into_iter().filter_map(|run| self.load(run));
+        !records.any(is_waited_for)
+    }
 }
 
 /// The folder of all sessions of this user.
 #[cfg(unix)]
-fn root() -> Result<PathBuf, Error> {
+pub(crate) fn root() -> Result<PathBuf, Error> {
     // SAFETY: takes nothing and cannot fail.
     let user = unsafe { libc::geteuid() };
     Ok(temporary_folder()?.join(format!("ash-{user}")))
@@ -115,13 +482,13 @@ fn root() -> Result<PathBuf, Error> {
 
 /// Windows has a folder for the temporary files of each user.
 #[cfg(windows)]
-fn root() -> Result<PathBuf, Error> {
+pub(crate) fn root() -> Result<PathBuf, Error> {
     Ok(temporary_folder()?.join("ash"))
 }
 
 fn temporary_folder() -> Result<PathBuf, Error> {
     let folder = std::env::temp_dir();
-    crate::jobs::whole_path(&folder).map_err(|error| {
+    crate::targets::whole_path(&folder).map_err(|error| {
         let message = format!(
             "cannot use the folder for temporary files, {}: {error}",
             folder.display()
@@ -130,15 +497,20 @@ fn temporary_folder() -> Result<PathBuf, Error> {
     })
 }
 
-fn id(env: impl Fn(&str) -> Option<OsString>, dir: &Path) -> Result<String, Error> {
-    let given = env("ASH_SESSION").filter(|id| !id.is_empty());
-    if let Some(given) = given {
-        let given = given.to_string_lossy();
+fn id(
+    given: Option<&str>,
+    env: impl Fn(&str) -> Option<OsString>,
+    dir: &Path,
+) -> Result<String, Error> {
+    let variable = env("ASH_SESSION").filter(|id| !id.is_empty());
+    let variable = variable.map(|id| (id.to_string_lossy().into_owned(), "ASH_SESSION"));
+    let given = given.map(|id| (id.to_owned(), "--session"));
+    if let Some((given, source)) = given.or(variable) {
         return match is_valid(&given) {
-            true => Ok(given.into_owned()),
+            true => Ok(given),
             false => Err(Error::usage(format!(
-                "invalid value '{given}' for ASH_SESSION: only letters, digits, '.', '_' and '-' \
-                 can be used, and at most {MAX_ID} of them"
+                "invalid value '{given}' for {source}: only letters, digits, '.', '_' and '-' can \
+                 be used, and at most {MAX_ID} of them"
             ))),
         };
     }
@@ -149,6 +521,10 @@ fn id(env: impl Fn(&str) -> Option<OsString>, dir: &Path) -> Result<String, Erro
             true => id,
             false => format!("claude-{:016x}", hash(host.as_bytes())),
         });
+    }
+    if dir.as_os_str().is_empty() {
+        let message = "the current directory is gone";
+        return Err(Error::new(ErrorCode::Directory, message));
     }
     let is_top = |dir: &&Path| dir.join(".git").exists();
     let top = dir.ancestors().find(is_top).unwrap_or(dir);
@@ -163,7 +539,7 @@ fn id(env: impl Fn(&str) -> Option<OsString>, dir: &Path) -> Result<String, Erro
 /// The ID is the name of a folder and must not lead to another one.
 fn is_valid(id: &str) -> bool {
     let is_allowed = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
-    id.chars().all(is_allowed) && id.len() <= MAX_ID && id != "." && id != ".."
+    !id.is_empty() && id.chars().all(is_allowed) && id.len() <= MAX_ID && id != "." && id != ".."
 }
 
 /// FNV-1a. It has to be the same in every version of `ash`.
@@ -176,7 +552,7 @@ fn hash(bytes: &[u8]) -> u64 {
 /// Others may be able to write to the folder that this one is in, and might have
 /// put something else there.
 #[cfg(unix)]
-fn private_folder(path: &Path) -> Result<(), Error> {
+pub(crate) fn private_folder(path: &Path) -> Result<(), Error> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
     let refuse = |reason: &str| {
@@ -209,7 +585,7 @@ fn private_folder(path: &Path) -> Result<(), Error> {
 }
 
 #[cfg(windows)]
-fn private_folder(path: &Path) -> Result<(), Error> {
+pub(crate) fn private_folder(path: &Path) -> Result<(), Error> {
     let created = fs::create_dir(path);
     let metadata = path.symlink_metadata();
     if metadata.is_ok_and(|metadata| metadata.is_dir()) {
@@ -223,40 +599,8 @@ fn private_folder(path: &Path) -> Result<(), Error> {
     Err(Error::new(ErrorCode::Session, message))
 }
 
-/// Deletes logs that nobody will read any more, of all sessions. What fails is
-/// tried again later.
-fn sweep(root: &Path) {
-    let age = |path: &Path| -> Option<Duration> {
-        let modified = path.symlink_metadata().ok()?.modified().ok()?;
-        SystemTime::now().duration_since(modified).ok()
-    };
-    let marker = root.join(SWEPT);
-    if age(&marker).is_some_and(|age| age < SWEEP_EVERY) || File::create(&marker).is_err() {
-        return;
-    }
-    let entries = |path: &Path| {
-        let entries = fs::read_dir(path).into_iter().flatten();
-        entries.filter_map(|entry| Some(entry.ok()?.path()))
-    };
-    for session in entries(root).filter(|path| path.is_dir()) {
-        for file in entries(&session.join("logs")).chain(entries(&session.join("runs"))) {
-            if age(&file).is_none_or(|age| age < KEPT) {
-                continue;
-            }
-            // As in 12.log, 12.out.log and 12.json
-            let name = file.file_name().unwrap_or_default().to_string_lossy();
-            let run = name.split('.').next().unwrap_or_default();
-            let record = session.join("runs").join(format!("{run}.json"));
-            let record = Record::load(&record);
-            if record.is_none_or(|record| record.standing() != Status::Running) {
-                let _ = fs::remove_file(&file);
-            }
-        }
-    }
-}
-
 /// Whoever reads the file sees either the old or the new content.
-fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
 
     let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
@@ -271,81 +615,6 @@ pub fn now_ms() -> u64 {
     now.map_or(0, |now| now.as_millis() as u64)
 }
 
-/// What is known about a run, next to its log.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Record {
-    schema: u32,
-    pub run: u64,
-    pub label: String,
-    pub dir: Text,
-    pub script: Script,
-    pub timeout_ms: Option<u64>,
-    pub capture: Mode,
-    /// In milliseconds since 1970.
-    pub started_at: u64,
-    pub supervisor: Identity,
-    #[serde(flatten)]
-    pub outcome: Outcome,
-    #[serde(skip)]
-    path: PathBuf,
-}
-
-impl Record {
-    /// For a job that this process starts now.
-    pub fn new(job: &Job) -> Self {
-        Self {
-            schema: 1,
-            run: job.run,
-            label: job.label.clone(),
-            dir: job.dir.clone(),
-            script: job.script.clone(),
-            timeout_ms: job.timeout_ms,
-            capture: job.capture,
-            started_at: now_ms(),
-            supervisor: Identity::own(),
-            outcome: Outcome::new(Status::Running, None),
-            path: job.record.0.clone().into(),
-        }
-    }
-
-    pub fn load(path: &Path) -> Option<Self> {
-        serde_json::from_slice(&fs::read(path).ok()?).ok()
-    }
-
-    pub fn finish(&mut self, outcome: &Outcome) {
-        self.outcome = outcome.clone();
-    }
-
-    pub fn save(&self) -> io::Result<()> {
-        replace(&self.path, &serde_json::to_vec(self)?)
-    }
-
-    /// How the run stands now. Nobody writes the end of a run whose supervisor
-    /// was killed.
-    pub fn standing(&self) -> Status {
-        match self.outcome.status {
-            Status::Running if !process::is_running(self.supervisor) => Status::Lost,
-            status => status,
-        }
-    }
-
-    /// The command as it was given.
-    pub fn command(&self) -> String {
-        let mut command = String::new();
-        for step in &self.script.steps {
-            use crate::cmdline::Link;
-            command += match step.link {
-                _ if command.is_empty() => "",
-                Link::Always => "; ",
-                Link::IfOk => " && ",
-                Link::IfFailed => " || ",
-            };
-            command += &step.source;
-        }
-        command
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,7 +624,7 @@ mod tests {
             let found = vars.iter().find(|(key, _)| *key == name);
             found.map(|(_, value)| value.into())
         };
-        id(env, Path::new(dir))
+        id(None, env, Path::new(dir))
     }
 
     #[test]
@@ -396,7 +665,7 @@ mod tests {
         fs::create_dir_all(top.join("a/b")).unwrap();
         // In a worktree and in a submodule, it is a file.
         fs::write(top.join(".git"), "gitdir: x\n").unwrap();
-        let of = |dir: &Path| id(|_| None, dir).unwrap();
+        let of = |dir: &Path| id(None, |_| None, dir).unwrap();
         assert_eq!(of(&top), of(&top.join("a/b")));
         fs::create_dir(top.join("a/.git")).unwrap();
         assert_ne!(of(&top), of(&top.join("a/b")));

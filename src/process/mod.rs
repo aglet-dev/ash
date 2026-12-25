@@ -15,9 +15,10 @@ mod sys;
 mod sys;
 
 pub use sys::{
-    Group, Waiter, adopt_orphans, detach_from_terminal, end_group, is_named_pipe, is_plain_script,
-    is_running, keep_streams_private, null_device, on_stop_signal, own_streams, pipe, private_file,
-    reset_stop_signals, signal_name, stderr_as_stdin, was_broken_pipe,
+    Group, STOP_ALL, STOP_SIGNALS, STOP_SOME, Waiter, adopt_orphans, detach_from_terminal,
+    end_groups, end_known_group, is_named_pipe, is_plain_script, is_running, is_same_file,
+    keep_streams_private, kill, members, null_device, own_streams, pipe, private_file, signal,
+    signal_name, stderr_as_stdin, stop_watching, was_broken_pipe, watch_signals,
 };
 
 /// A process that is not mistaken for a later one with the same number.

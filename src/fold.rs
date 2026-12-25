@@ -13,7 +13,6 @@ use std::path::Path;
 use ard::budget::clip_line;
 use ard::config as ard_config;
 use ard::digest::recognise::{self, Rank};
-use ard::resume::command_line;
 use serde::Deserialize;
 
 /// Of a longer line, the rest is only counted.
@@ -233,7 +232,11 @@ fn push_gap(body: &mut Body, start: usize, end: usize, errors: usize) {
 }
 
 pub fn plural(count: usize, noun: &str) -> String {
-    let ending = if count == 1 { "" } else { "s" };
+    let ending = match count {
+        1 => "",
+        _ if noun.ends_with('s') => "es",
+        _ => "s",
+    };
     format!("{count} {noun}{ending}")
 }
 
@@ -557,12 +560,6 @@ fn is_binary(log: &Path) -> io::Result<bool> {
     let invalid = start.utf8_chunks().map(|part| part.invalid().len());
     let invalid: usize = invalid.sum();
     Ok(start.contains(&0) && (odd + invalid) * 20 > start.len())
-}
-
-/// A command that can be pasted into a shell.
-pub fn shown_command(args: &[&str]) -> String {
-    let args: Vec<_> = args.iter().map(Into::into).collect();
-    command_line(&args).unwrap_or_default()
 }
 
 #[cfg(test)]

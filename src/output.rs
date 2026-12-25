@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use serde::Serialize;
 
 use crate::fold::{self, Body, Kind, plural};
-use crate::protocol::{Masked, Outcome, Status};
+use crate::protocol::{Job, Masked, Outcome, Status};
+use crate::text::{ash, ash_words};
 
 /// A longer note is cut, such as one with a whole command line.
 const MAX_NOTE: usize = 600;
@@ -18,6 +19,10 @@ const MAX_NAMED: usize = 20;
 pub struct Target {
     pub run: u64,
     pub label: String,
+    /// The name that the directory is bound to.
+    pub slot: Option<String>,
+    /// The name of a job in the background.
+    pub job: Option<String>,
     /// The whole path.
     pub dir: String,
     pub log: PathBuf,
@@ -53,6 +58,20 @@ fn code(outcome: &Outcome, signal: Option<i32>) -> i32 {
 // ----- Text -----
 
 impl Target {
+    pub fn new(job: &Job, outcome: Outcome) -> Self {
+        Self {
+            run: job.run,
+            label: job.place.label.clone(),
+            slot: job.place.slot.clone(),
+            job: job.name.clone(),
+            dir: job.place.dir.shown().into_owned(),
+            log: job.log.clone().into(),
+            outcome,
+            timeout_ms: job.timeout_ms,
+            command: None,
+        }
+    }
+
     /// `[api] #12 /repo/api exit=101 (3.2s)`
     pub fn header(&self) -> String {
         let Self {
@@ -60,13 +79,14 @@ impl Target {
         } = self;
         let end = self.end();
         let took = match self.outcome.status {
-            Status::Running | Status::Queued | Status::Lost => String::new(),
+            Status::Queued | Status::Lost => String::new(),
             _ => format!(" ({})", duration(self.outcome.duration_ms)),
         };
         format!("[{label}] #{run} {dir} {end}{took}")
     }
 
-    fn end(&self) -> String {
+    /// `exit=101`, or what took its place.
+    pub fn end(&self) -> String {
         let outcome = &self.outcome;
         match outcome.status {
             Status::Exited => format!("exit={}", outcome.exit_code.unwrap_or_default()),
@@ -76,9 +96,10 @@ impl Target {
             Status::Timeout => "timeout".to_owned(),
             Status::SpawnError => "spawn-error".to_owned(),
             Status::Interrupted => "interrupted".to_owned(),
+            Status::Stopped => "stopped".to_owned(),
             Status::OutputLimit => "output-limit".to_owned(),
             Status::Lost => "lost".to_owned(),
-            Status::Running => "running".to_owned(),
+            Status::Running | Status::Detached => "running".to_owned(),
             Status::Queued => "queued".to_owned(),
         }
     }
@@ -101,6 +122,15 @@ impl Target {
             notes.push("ended because its log has reached the limit".to_owned());
         }
         notes.extend(self.outcome.notes.iter().cloned());
+        for left in &self.outcome.left {
+            let count = plural(left.members.len(), "process");
+            notes.push(format!(
+                "left running in the background: {count} (group {}); to end everything that this \
+                 session has started: {}",
+                left.group,
+                ash("end")
+            ));
+        }
         let cut = |note: String| ard::budget::elide_middle(&note, MAX_NOTE).replace('\n', " ");
         notes.into_iter().map(cut).collect()
     }
@@ -154,7 +184,7 @@ impl Target {
     /// Only the header and where to find the rest.
     fn smallest(&self, max: usize) -> String {
         let header = self.header();
-        let hint = format!("\n[ash] Full log: ash log {}\n", self.run);
+        let hint = format!("\n[ash] Full log: {}\n", ash(&format!("log {}", self.run)));
         let room = max.saturating_sub(hint.len());
         if room >= 40 {
             ard::budget::elide_middle(&header, room).into_owned() + &hint
@@ -185,11 +215,11 @@ impl Target {
                 format!("{errors} recognised{odd}, {shown} shown. ")
             }
         };
-        let run = self.run;
+        let log = ash(&format!("log {}", self.run));
         match hint.gap {
             _ if hint.is_binary => format!("[ash] Full log: {}", self.log.display()),
-            Some((start, end)) => format!("[ash] {errors}Full log: ash log {run}:{start}-{end}"),
-            None => format!("[ash] {errors}Full log: ash log {run} --raw"),
+            Some((start, end)) => format!("[ash] {errors}Full log: {log}:{start}-{end}"),
+            None => format!("[ash] {errors}Full log: {log} --raw"),
         }
     }
 }
@@ -331,7 +361,7 @@ pub fn summary(targets: &[Target], max: usize) -> String {
     let names: Vec<&str> = named.iter().map(|target| &*target.label).collect();
     let logs = named
         .iter()
-        .map(|target| format!("`ash log {}`", target.run));
+        .map(|target| format!("`{}`", ash(&format!("log {}", target.run))));
     let logs: Vec<String> = logs.collect();
     out += &format!(" ({}{more})\n", names.join(", "));
     out += &format!("      Failed: {}{more}\n", logs.join(", "));
@@ -339,6 +369,28 @@ pub fn summary(targets: &[Target], max: usize) -> String {
         out
     } else {
         short
+    }
+}
+
+/// `slots: api /repo/api | web /repo/web`, with as many items as fit into `max`
+/// characters. Nothing if there is none.
+pub fn list(name: &str, items: &[String], max: usize) -> String {
+    let mut line = format!("{:<6} ", format!("{name}:"));
+    let mut left = max.saturating_sub(chars_of(&line) + " | 9999 more\n".len());
+    let mut count = 0;
+    for item in items {
+        let Some(rest) = left.checked_sub(chars_of(item) + 3) else {
+            break;
+        };
+        left = rest;
+        line += if count > 0 { " | " } else { "" };
+        line += item;
+        count += 1;
+    }
+    match items.len() - count {
+        _ if count == 0 => String::new(),
+        0 => line + "\n",
+        more => line + &format!(" | {more} more\n"),
     }
 }
 
@@ -420,8 +472,8 @@ pub fn json(
     };
     let results = targets.iter().zip(bodies).map(|(target, body)| RunResult {
         run: target.run,
-        job: None,
-        slot: None,
+        job: target.job.clone(),
+        slot: target.slot.clone(),
         dir: target.dir.clone(),
         status: target.outcome.status,
         exit_code: match target.outcome.status {
@@ -452,9 +504,6 @@ pub fn next(run: u64, body: &Body) -> Vec<String> {
         // A line was cut, or it is no text.
         None => vec![run.to_string(), "--raw".to_owned()],
     };
-    ["ash", "log"]
-        .map(str::to_owned)
-        .into_iter()
-        .chain(run)
-        .collect()
+    let words = ash_words().into_iter().chain(["log".to_owned()]);
+    words.chain(run).collect()
 }

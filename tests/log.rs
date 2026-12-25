@@ -144,7 +144,7 @@ fn a_run_that_goes_on() {
     workspace.noted("pids", 1);
     std::thread::sleep(Duration::from_millis(100));
     let output = workspace.run(&["log"]);
-    assert!(output.out.contains(" running\n"), "{}", output.out);
+    assert!(output.out.contains(" running ("), "{}", output.out);
     assert_eq!(output.body(), numbered(32..=50) + "holding\n");
     assert_eq!(
         workspace.run(&["log", "--json"]).json()["data"]["status"],

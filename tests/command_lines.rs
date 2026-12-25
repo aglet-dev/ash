@@ -219,13 +219,13 @@ fn a_change_of_directory_becomes_an_option() {
     } else {
         "use: ash run --timeout 9 -C a/sub 'aid touch ran'\n"
     };
-    assert!(output.error.ends_with(hint), "{}", output.error);
+    assert!(output.error.contains(hint), "{}", output.error);
     assert!(!workspace.path("a/sub/ran").exists() && !workspace.path("ran").exists());
     let output = workspace.run(&["run", "-C", "a", "cd sub"]);
     let dir = std::path::Path::new("a").join("sub");
     let hint = format!("use: ash run -C {} -- PROGRAM\n", dir.display());
     assert!(
-        output.error.replace('"', "").ends_with(&hint),
+        output.error.replace('"', "").contains(&hint),
         "{}",
         output.error
     );

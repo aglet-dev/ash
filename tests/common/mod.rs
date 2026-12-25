@@ -9,7 +9,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
+use ash::capture::Mode;
+use ash::cmdline::Script;
 use ash::process::Identity;
+use ash::protocol::{Job, LogLimit};
+use ash::targets::Place;
 use serde_json::Value;
 
 pub struct Workspace {
@@ -57,7 +61,7 @@ impl Workspace {
             fs::create_dir_all(root.join(folder)).unwrap();
         }
         // The same form that `ash` prints.
-        let root = ash::jobs::whole_path(&root).unwrap();
+        let root = ash::targets::whole_path(&root).unwrap();
         Self { root }
     }
 
@@ -95,6 +99,7 @@ impl Workspace {
             "ASH_MAX_TOTAL_CHARS",
             "ASH_TIMEOUT",
             "ASH_CONCURRENCY",
+            "ASH_SESSION_TTL",
         ] {
             command.env_remove(name);
         }
@@ -152,6 +157,27 @@ impl Drop for Workspace {
             }
             thread::sleep(Duration::from_millis(50));
         }
+    }
+}
+
+/// A job for a supervisor in the directory `a`, with its log and its record in
+/// the root. `aid` stands for the whole path of the program, since the
+/// supervisor has the `PATH` of this test.
+pub fn job(workspace: &Workspace, run: u64, line: &str, capture: Mode) -> Job {
+    let line = line.replace("aid ", &format!("'{}' ", aid().display()));
+    let path = |name: String| workspace.path(&name).into_os_string();
+    Job {
+        run,
+        call: run,
+        name: None,
+        place: Place::new(workspace.path("a")),
+        script: Script::parse(&line).unwrap(),
+        timeout_ms: Some(20_000),
+        capture,
+        takes_stdin: false,
+        log: path(format!("{run}.log")).into(),
+        record: path(format!("{run}.json")).into(),
+        log_limit: LogLimit::End(1 << 30),
     }
 }
 

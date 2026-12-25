@@ -12,6 +12,8 @@ pub const DEFAULT_CONCURRENCY: usize = 4;
 /// Below the 120 seconds after which some hosts stop a command, so that `ash`
 /// is first, says so and shows the output.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(110);
+/// Without any call for so long, a session ends.
+pub const DEFAULT_SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
 /// The log of one run. More than that would only fill the disk.
 pub const LOG_LIMIT: u64 = 1 << 30;
 
@@ -80,6 +82,20 @@ fn from_env<T>(
     let text = value.to_string_lossy();
     parse(&text)
         .map_err(|reason| Error::usage(format!("invalid value '{text}' for {name}: {reason}")))
+}
+
+/// What `ASH_SESSION_TTL` says, where zero stands for never.
+pub fn session_ttl(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Duration>, Error> {
+    let parse = |text: &str| parse_switch(text).map(Some);
+    from_env(env, "ASH_SESSION_TTL", None, parse)
+}
+
+/// A duration, or `off`, which is the same as 0.
+pub fn parse_switch(text: &str) -> Result<Duration, String> {
+    match text {
+        "off" => Ok(Duration::ZERO),
+        text => parse_duration(text).map_err(|reason| reason + ", or off"),
+    }
 }
 
 /// Parses a limit from an option or a variable.

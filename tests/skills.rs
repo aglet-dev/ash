@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 
 use common::Workspace;
 
-const COMMANDS: [&str; 2] = ["run", "log"];
+const COMMANDS: [&str; 7] = ["run", "log", "use", "status", "bind", "unbind", "end"];
 
 fn printed(args: &[&str]) -> String {
     let output = Workspace::new().run(args);
@@ -63,14 +63,7 @@ fn the_skill_of_the_program_leads_to_the_others() {
         assert!(skill.contains(&format!("\nash {command} ")), "{command}");
     }
     // It only has what this version can do.
-    for later in [
-        "ash use",
-        "ash start",
-        "ash wait",
-        "ash status",
-        "ash eval",
-        "@",
-    ] {
+    for later in ["ash start", "ash wait", "ash stop", "ash again", "ash eval"] {
         for (name, skill) in skills() {
             assert!(!skill.contains(later), "{name}: {later}");
         }
@@ -141,10 +134,11 @@ fn a_skill_can_be_had_as_json() {
     assert_eq!(json["data"]["text"], printed(&["skills", "log"]));
 }
 
-/// Options that a text names in backticks, such as `--raw`.
-fn named_options(text: &str) -> BTreeSet<&str> {
+/// Options of a command that a text names in backticks, such as `--raw`.
+fn named_options<'a>(text: &'a str, command: &str) -> BTreeSet<&'a str> {
     let code = text.split('`').skip(1).step_by(2);
-    let ash = code.filter(|code| code.starts_with('-') || code.starts_with("ash "));
+    let of_command = format!("ash {command} ");
+    let ash = code.filter(|code| code.starts_with('-') || code.starts_with(&of_command));
     let own = ash.map(|code| code.split(" | ").next().unwrap());
     own.flat_map(str::split_whitespace)
         .filter(|word| word.starts_with('-') && !word.trim_start_matches('-').is_empty())
@@ -160,11 +154,14 @@ fn every_option_is_listed_and_no_other_is_named() {
         let blocks: Vec<&str> = skill.split("```").collect();
         let prose = blocks.into_iter().step_by(2).collect::<String>();
         let (prose, options) = prose.split_once("## Arguments and options").unwrap();
-        let options = named_options(options);
-        for option in ["--json", "--max-chars", "--raw"] {
+        let options = named_options(options, command);
+        for option in ["--json", "--max-chars", "--session"] {
             assert!(options.contains(option), "{command}: {option}");
         }
-        let unknown: Vec<_> = named_options(prose).difference(&options).copied().collect();
+        let unknown: Vec<_> = named_options(prose, command)
+            .difference(&options)
+            .copied()
+            .collect();
         assert_eq!(unknown, [""; 0], "{command}");
         // Each one is known: none is reported as unexpected.
         for option in options {
@@ -221,6 +218,8 @@ fn project() -> Workspace {
     for _ in 0..12 {
         workspace.aid(&["print", &file]);
     }
+    std::fs::create_dir_all(workspace.path("services/api")).unwrap();
+    workspace.run(&["bind", "web", "web"]);
     workspace
 }
 
@@ -231,13 +230,16 @@ fn every_example_works() {
     let readme =
         std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md")).unwrap();
     let mut texts = skills();
-    texts.push(("README.md".to_owned(), readme));
-    let workspace = project();
+    // Each part stands for itself.
+    let parts = readme.split("\n## ");
+    texts.extend(parts.map(|part| ("README.md".to_owned(), part.to_owned())));
     let ash = std::path::Path::new(env!("CARGO_BIN_EXE_ash"))
         .parent()
         .unwrap();
     let mut done = BTreeSet::new();
     for (name, text) in texts {
+        // `ash end` forgets what others need.
+        let workspace = project();
         for example in examples(&text) {
             if example.contains("SKILL.md") || !done.insert(example.clone()) {
                 continue;
@@ -267,18 +269,17 @@ fn every_example_works() {
 fn a_command_that_does_not_exist_says_what_to_use() {
     let workspace = Workspace::new();
     for (args, expected) in [
-        (&["cd", "a"][..], "use: ash run -C a -- PROGRAM"),
-        (&["enter", "a"], "use: ash run -C a -- PROGRAM"),
-        (&["entry", "a"], "use: ash run -C a -- PROGRAM"),
-        (&["use", "a"], "'ash use DIR' comes with a later version"),
-        (&["exit"], "'ash end' comes with a later version"),
-        (&["quit"], "'ash end' comes with a later version"),
-        (&["close"], "'ash end' comes with a later version"),
-        (&["clean"], "'ash end' comes with a later version"),
-        (&["list"], "'ash status' comes with a later version"),
-        (&["ls"], "'ash status' comes with a later version"),
-        (&["ps"], "'ash status' comes with a later version"),
-        (&["jobs"], "'ash status' comes with a later version"),
+        (&["cd", "a"][..], "use: ash use a\n"),
+        (&["enter", "a"], "use: ash use a\n"),
+        (&["entry", "a"], "use: ash use a\n"),
+        (&["exit"], "use: ash end\n"),
+        (&["quit"], "use: ash end\n"),
+        (&["close"], "use: ash end\n"),
+        (&["clean"], "use: ash end\n"),
+        (&["list"], "use: ash status\n"),
+        (&["ls"], "use: ash status\n"),
+        (&["ps"], "use: ash status\n"),
+        (&["jobs"], "use: ash status\n"),
         (&["logs", "3"], "use: ash log 3\n"),
         (&["tail", "3"], "use: ash log 3\n"),
         (&["kill", "3"], "'ash stop' comes with a later version"),
@@ -294,24 +295,17 @@ fn a_command_that_does_not_exist_says_what_to_use() {
         ),
         (&["daemon", "logs", "3"], "use: ash log 3\n"),
         (&["daemon", "wait"], "'ash wait' comes with a later version"),
-        (
-            &["daemon", "status"],
-            "'ash status' comes with a later version",
-        ),
+        (&["daemon", "status"], "use: ash status\n"),
         (&["daemon", "stop"], "'ash stop' comes with a later version"),
         (&["sessions", "new"], "sessions start by themselves"),
         (&["new"], "sessions start by themselves"),
-        (
-            &["@api", "--", "aid", "out"],
-            "use: ash run -C DIR -- aid out\n",
-        ),
         (
             &["aid", "touch", "ran"],
             "to run a program: ash run -- aid touch ran\n",
         ),
         (&["rnu", "--", "aid"], "did you mean 'ash run'?"),
         (&["skills", "rnu"], "did you mean 'ash skills run'?"),
-        (&["skills", "xyz"], "there are skills for run, log"),
+        (&["skills", "xyz"], "there are skills for run, log, "),
         (
             &["-c", "aid touch ran"],
             "it is not the Almquist shell\nuse: ash run --shell ",

@@ -14,6 +14,8 @@ pub mod exit {
     pub const FAILURE: i32 = 125;
     pub const NOT_EXECUTABLE: i32 = 126;
     pub const NOT_FOUND: i32 = 127;
+    /// Ended by `ash stop`, which starts with SIGTERM.
+    pub const STOPPED: i32 = SIGNAL_BASE + 15;
     /// Added to the number of the signal that ended a command.
     pub const SIGNAL_BASE: i32 = 128;
 }
@@ -26,10 +28,17 @@ pub enum ErrorCode {
     UnsupportedSyntax,
     /// A directory that is missing or is none.
     Directory,
-    /// The directory of the session cannot be used.
+    /// The session cannot be used, or its directory.
     Session,
-    /// There is no such run.
+    /// The session was unused for too long, and its directory is not known any
+    /// more.
+    Expired,
+    /// A name for a directory that is not bound, or bound to something else.
+    Slot,
+    /// There is no such run or job.
     NotFound,
+    /// A job with this name still runs.
+    Running,
     Io,
 }
 

@@ -6,17 +6,18 @@ description: Runs commands with the ash command, in one or several directories a
 # ash
 
 ```sh
-ash run -C api -- cargo test                    # in ./api, without cd
+ash use ./api                                   # from now on, in ./api
+ash run -- cargo test
+ash run 'cargo build && cargo test'             # a command line, as one argument
 ash run -C api -C web -- git status --short     # in both at once
-ash run 'cargo build 2>&1 && cargo test'        # a command line, as one argument
 ```
 
 ```text
 [api] #12 /repo/api exit=101 (3.2s)
 ...
-[ash: lines 22-240 left out, 3 error lines]
+[ash: lines 22-240 left out]
 ...
-[ash] 5 error lines recognised, 2 shown. Full log: ash log 12:22-240
+[ash] 2 error lines recognised, all shown. Full log: ash log 12:22-240
 ```
 
 The first line has the number of the run, the whole path and the result. The exit code of
@@ -25,16 +26,23 @@ The first line has the number of the run, the whole path and the result. The exi
 ## Commands
 
 ```sh
-ash run -C api -- cargo test       # run a command
+ash run -C api -- cargo test       # run a command, here or in other directories
 ash log 12:22-240                  # lines 22 to 240 of what run 12 has printed
 ash log 12 --tail 50               # its last 50 lines
+ash use ./api                      # choose the directory for what follows
+ash bind web ./web                 # give a directory a name
+ash @web -- git status --short     # run there; `ash @all` for all names
+ash unbind web                     # take the name away
+ash status                         # where am I, what runs, what ran last
+ash end                            # the task is done: end and delete everything
 ```
 
 `ash skills COMMAND` prints everything about one of them.
 
 ## How to work with it
 
-- Name the directory with `-C`. A `cd` never lasts longer than its command.
+- Name the directory with `ash use` or `-C`. A `cd` never lasts longer than its command.
+- If you send several calls at the same time, give each its `-C` or `@NAME`.
 - After `--`, every argument reaches the program as it is.
 - Put quotes around a whole command line with `&&`, `|` or `>`. Otherwise your own shell
   takes these signs first.

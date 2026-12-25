@@ -5,7 +5,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::{Duration, Instant};
 
 use super::{Args, Exit, Force, Identity, Launch, spawn_lock};
 
@@ -168,27 +169,76 @@ pub fn was_broken_pipe(exit: Exit) -> bool {
     exit == Exit::Signal(libc::SIGPIPE)
 }
 
-/// Ends a group whose supervisor is gone. Only used where the first process is
-/// the one that is known, or has ended: then the group still has its number.
-pub fn end_group(identity: Identity) {
-    let group = identity.pid as i32;
-    let is_reused = start_time(identity.pid).is_some_and(|time| time != identity.start_time);
-    if is_reused || !group_exists(group) {
+/// Ends groups whose supervisor has just gone. The first process of each is the
+/// one that is known, or has ended: then the group still has its number.
+pub fn end_groups(leaders: &[Identity], grace: Duration) {
+    let is_reused =
+        |leader: &Identity| start_time(leader.pid).is_some_and(|time| time != leader.start_time);
+    std::thread::scope(|scope| {
+        for leader in leaders.iter().filter(|leader| !is_reused(leader)) {
+            scope.spawn(|| end(leader.pid as i32, grace));
+        }
+    });
+}
+
+/// Ends a group that was left alone some time ago. Its number is still its own
+/// if one of its processes is one of those that are known. Returns whether that
+/// was so.
+pub fn end_known_group(group: u32, known: &[Identity], grace: Duration) -> bool {
+    let is_own = members(group).iter().any(|member| known.contains(member));
+    if is_own {
+        end(group as i32, grace);
+    }
+    is_own
+}
+
+fn end(group: i32, grace: Duration) {
+    if !group_exists(group) {
         return;
     }
     stop(group, Force::Ask);
-    let start = std::time::Instant::now();
+    let start = Instant::now();
+    let mut is_killed = false;
     loop {
         collect_orphans(group);
-        if !group_exists(group) {
+        if !group_exists(group) || start.elapsed() > grace + Duration::from_secs(1) {
             return;
         }
-        if start.elapsed() > crate::supervisor::GRACE {
+        if !is_killed && start.elapsed() > grace {
             stop(group, Force::Kill);
-            return;
+            is_killed = true;
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// The processes of a group, except those that have ended.
+pub fn members(group: u32) -> Vec<Identity> {
+    let member = |pid: u32| start_time(pid).map(|start_time| Identity { pid, start_time });
+    group_pids(group as i32)
+        .into_iter()
+        .filter_map(member)
+        .collect()
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn group_pids(group: i32) -> Vec<u32> {
+    let entries = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+    let pids = entries.filter_map(|entry| entry.file_name().to_str()?.parse().ok());
+    // SAFETY: takes numbers only.
+    pids.filter(|pid: &u32| unsafe { libc::getpgid(*pid as i32) } == group)
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn group_pids(group: i32) -> Vec<u32> {
+    let mut pids = vec![0_i32; 1024];
+    let size = size_of_val(&pids[..]) as i32;
+    // SAFETY: the call writes at most `size` bytes to the array.
+    let count = unsafe { libc::proc_listpgrppids(group, pids.as_mut_ptr().cast(), size) };
+    pids.truncate(usize::try_from(count).unwrap_or(0));
+    let pids = pids.into_iter().filter(|pid| *pid > 0);
+    pids.map(|pid| pid as u32).collect()
 }
 
 /// Whether this very process still runs.
@@ -234,6 +284,17 @@ pub fn private_file(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(true).mode(0o600);
     options.open(path)
+}
+
+/// Whether the path still leads to the open file.
+pub fn is_same_file(file: &File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let place = |metadata: std::fs::Metadata| (metadata.dev(), metadata.ino());
+    match (file.metadata(), path.metadata()) {
+        (Ok(file), Ok(path)) => place(file) == place(path),
+        _ => false,
+    }
 }
 
 pub fn null_device() -> &'static Path {
@@ -309,54 +370,49 @@ pub fn signal_name(signal: i32) -> String {
     name.to_owned()
 }
 
-/// What the handler writes, and where. Set before the handler is installed.
-static MESSAGE: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
-static LENGTH: AtomicUsize = AtomicUsize::new(0);
-static TARGET: AtomicI32 = AtomicI32::new(-1);
-static RECEIVED: AtomicI32 = AtomicI32::new(0);
+/// Where the handler writes the number of a signal.
+static NOTES: AtomicI32 = AtomicI32::new(-1);
 
-const STOP_SIGNALS: [i32; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+/// Signals that tell `ash` to stop.
+pub const STOP_SIGNALS: [i32; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+/// Tells a supervisor to stop everything.
+pub const STOP_ALL: i32 = libc::SIGTERM;
+/// Tells a supervisor to look which of its jobs have to stop.
+pub const STOP_SOME: i32 = libc::SIGUSR1;
 
-/// Sends `message` when this process is told to stop. The second signal ends
-/// it at once. Returns the signal that has arrived, or 0.
-pub fn on_stop_signal(to: &impl AsFd, message: Vec<u8>) -> &'static AtomicI32 {
-    use std::os::fd::AsRawFd;
+/// From now on, these signals do not end this process. Each arrives as a byte
+/// with its number. To be called once.
+pub fn watch_signals(signals: &[i32]) -> io::Result<PipeReader> {
+    use std::os::fd::IntoRawFd;
 
-    LENGTH.store(message.len(), Ordering::SeqCst);
-    TARGET.store(to.as_fd().as_raw_fd(), Ordering::SeqCst);
-    MESSAGE.store(message.leak().as_mut_ptr(), Ordering::SeqCst);
-    for signal in STOP_SIGNALS {
-        // SAFETY: the handler only uses atomics, `write` and `_exit`, which a
-        // handler may use. A signal that the caller has chosen to ignore, such
-        // as with `nohup`, stays ignored.
+    let (notes, to) = pipe()?;
+    NOTES.store(OwnedFd::from(to).into_raw_fd(), Ordering::SeqCst);
+    for signal in signals {
+        // SAFETY: the handler only uses an atomic and `write`, which a handler
+        // may use. A signal that the caller has chosen to ignore, such as with
+        // `nohup`, stays ignored.
         unsafe {
             let mut old: libc::sigaction = std::mem::zeroed();
-            libc::sigaction(signal, std::ptr::null(), &mut old);
+            libc::sigaction(*signal, std::ptr::null(), &mut old);
             if old.sa_sigaction == libc::SIG_IGN {
                 continue;
             }
             let mut new: libc::sigaction = std::mem::zeroed();
-            new.sa_sigaction = handle as extern "C" fn(i32) as usize;
+            new.sa_sigaction = take_note as extern "C" fn(i32) as usize;
             new.sa_flags = libc::SA_RESTART;
-            libc::sigaction(signal, &new, std::ptr::null_mut());
+            libc::sigaction(*signal, &new, std::ptr::null_mut());
         }
     }
-    &RECEIVED
+    Ok(notes)
 }
 
-extern "C" fn handle(signal: i32) {
-    if RECEIVED.swap(signal, Ordering::SeqCst) != 0 {
-        // SAFETY: may be called in a handler.
-        unsafe { libc::_exit(128 + signal) };
-    }
-    let message = MESSAGE.load(Ordering::SeqCst);
-    let (to, length) = (TARGET.load(Ordering::SeqCst), LENGTH.load(Ordering::SeqCst));
-    // SAFETY: the message is leaked and so lives for ever. It is shorter than
-    // what a pipe takes in one piece. The interrupted code keeps its error.
+extern "C" fn take_note(signal: i32) {
+    let note = signal as u8;
+    // SAFETY: may be called in a handler. The interrupted code keeps its error.
     unsafe {
         let error = error_number();
         let saved = *error;
-        libc::write(to, message.cast(), length);
+        libc::write(NOTES.load(Ordering::SeqCst), (&raw const note).cast(), 1);
         *error = saved;
     }
 }
@@ -373,16 +429,26 @@ unsafe fn error_number() -> *mut i32 {
     unsafe { libc::__error() }
 }
 
-/// Once the connection has ended, a signal ends `ash` as any other program.
-pub fn reset_stop_signals() {
-    for signal in STOP_SIGNALS {
+/// These signals end this process again, as any other program.
+pub fn stop_watching(signals: &[i32]) {
+    for signal in signals {
         // SAFETY: only takes away the handler, and leaves an ignored signal.
         unsafe {
             let mut old: libc::sigaction = std::mem::zeroed();
-            libc::sigaction(signal, std::ptr::null(), &mut old);
+            libc::sigaction(*signal, std::ptr::null(), &mut old);
             if old.sa_sigaction != libc::SIG_IGN {
-                libc::signal(signal, libc::SIG_DFL);
+                libc::signal(*signal, libc::SIG_DFL);
             }
         }
     }
+}
+
+pub fn kill(process: Identity) {
+    signal(process, libc::SIGKILL);
+}
+
+/// Sends a signal to this very process, or to none.
+pub fn signal(to: Identity, signal: i32) -> bool {
+    // SAFETY: takes numbers only.
+    is_running(to) && unsafe { libc::kill(to.pid as i32, signal) } == 0
 }

@@ -6,7 +6,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
-use std::io::{self, PipeReader, PipeWriter};
+use std::io::{self, PipeReader, PipeWriter, Read};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,10 +18,13 @@ use std::{env, thread};
 use crate::capture::{self, Capture, Writers};
 use crate::cmdline::{Link, Redirect, Simple, Step, Stream};
 use crate::model::exit;
-use crate::process::{self, Args, Exit, Force, Group, Launch};
+use crate::process::{self, Args, Exit, Force, Group, Launch, STOP_ALL, STOP_SOME};
 use crate::program::{self, Missing};
-use crate::protocol::{Job, Masked, Outcome, Reply, Request, Start, State, Status, receive, send};
-use crate::session::Record;
+use crate::protocol::{
+    Job, Left, Masked, Outcome, Reply, Request, Start, State, Status, receive, send,
+};
+use crate::record::{Record, stop_file};
+use crate::session::now_ms;
 use crate::text::Text;
 
 /// The hidden command that runs `main`.
@@ -29,10 +32,12 @@ pub const COMMAND: &str = "__supervise";
 
 /// Time to clean up between being asked to end and being killed.
 pub const GRACE: Duration = Duration::from_secs(2);
+/// The same for a job that somebody stops on purpose.
+pub const STOP_GRACE: Duration = Duration::from_secs(5);
 /// How long a process may hold the output after the command has ended.
 const LINGER: Duration = Duration::from_millis(500);
 /// What the system may take to end a killed process.
-const LAST_WAIT: Duration = Duration::from_secs(1);
+pub const LAST_WAIT: Duration = Duration::from_secs(1);
 /// What is left in a pipe is read by then, although a process still holds it.
 const DRAIN: Duration = Duration::from_millis(100);
 const POLL: Duration = Duration::from_millis(5);
@@ -40,9 +45,10 @@ const POLL: Duration = Duration::from_millis(5);
 pub fn main() -> io::Result<()> {
     process::detach_from_terminal();
     process::keep_streams_private();
+    let signals = process::watch_signals(&[STOP_ALL, STOP_SOME])?;
     let (mut from, to) = process::own_streams()?;
     if let Some(Request::Start(start)) = receive(&mut from)? {
-        serve(&start, from, to);
+        serve(&start, from, to, signals);
     }
     Ok(())
 }
@@ -59,15 +65,47 @@ enum Phase {
 
 enum Standing {
     Queued,
+    /// It will not start any more, or only to say so.
+    Refused(Reason),
     Running(Sender<Event>),
-    Ended(Outcome),
+    Ended,
+}
+
+/// A job as others see it.
+struct Entry {
+    standing: Standing,
+    record: Record,
+}
+
+impl Entry {
+    /// Without a record, `ash log` does not find the run, but the result stands.
+    fn save(&self) {
+        let _ = self.record.save();
+    }
+
+    fn state(&self) -> State {
+        match self.standing {
+            Standing::Queued | Standing::Refused(_) => State::Queued,
+            Standing::Running(_) => State::Running,
+            Standing::Ended => State::Ended(self.record.outcome.clone()),
+        }
+    }
+
+    fn stop(&mut self, reason: Reason, grace: Duration) {
+        match &self.standing {
+            Standing::Queued => self.standing = Standing::Refused(reason),
+            Standing::Running(events) => {
+                let _ = events.send(Event::Stop(reason, grace));
+            }
+            Standing::Refused(_) | Standing::Ended => {}
+        }
+    }
 }
 
 struct Shared {
     to: File,
     phase: Phase,
-    is_cancelled: bool,
-    jobs: Vec<Standing>,
+    jobs: Vec<Entry>,
 }
 
 impl Shared {
@@ -76,13 +114,24 @@ impl Shared {
         let _ = send(&mut self.to, reply);
     }
 
-    fn cancel(&mut self) {
-        self.is_cancelled = true;
-        for job in &self.jobs {
-            if let Standing::Running(events) = job {
-                let _ = events.send(Event::Cancel);
+    fn stop_all(&mut self, reason: Reason, grace: Duration) {
+        for job in &mut self.jobs {
+            job.stop(reason, grace);
+        }
+    }
+
+    /// Leaves the jobs that have not ended to themselves, under these names.
+    fn detach(&mut self, names: Vec<String>) {
+        self.phase = Phase::Detached;
+        for (job, name) in self.jobs.iter_mut().zip(names) {
+            if !matches!(job.standing, Standing::Ended) {
+                job.record.job.name.get_or_insert(name);
+                job.save();
             }
         }
+        // By now, other calls can find them.
+        let jobs = self.jobs.iter().map(Entry::state).collect();
+        self.reply(&Reply::Detached { jobs });
     }
 }
 
@@ -91,12 +140,15 @@ fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
 }
 
 /// Runs all jobs and returns when they have ended.
-fn serve(start: &Start, mut from: File, to: File) {
+fn serve(start: &Start, mut from: File, to: File, signals: PipeReader) {
+    let entry = |job| Entry {
+        standing: Standing::Queued,
+        record: Record::new(job),
+    };
     let shared = Mutex::new(Shared {
         to,
         phase: Phase::Attached,
-        is_cancelled: false,
-        jobs: start.jobs.iter().map(|_| Standing::Queued).collect(),
+        jobs: start.jobs.iter().map(entry).collect(),
     });
     let next = AtomicUsize::new(0);
     let work = || {
@@ -111,6 +163,7 @@ fn serve(start: &Start, mut from: File, to: File) {
     let workers = start.concurrency.clamp(1, start.jobs.len().max(1));
     thread::scope(|scope| {
         scope.spawn(|| listen(&mut from, &shared));
+        scope.spawn(|| listen_to_signals(signals, &shared));
         thread::scope(|scope| {
             for _ in 1..workers {
                 scope.spawn(work);
@@ -120,14 +173,11 @@ fn serve(start: &Start, mut from: File, to: File) {
         let mut shared = lock(&shared);
         if shared.phase == Phase::Attached {
             shared.phase = Phase::Finished;
-            let outcomes = shared.jobs.iter().map(|job| match job {
-                Standing::Ended(outcome) => outcome.clone(),
-                _ => Outcome::new(Status::Lost, None),
-            });
+            let outcomes = shared.jobs.iter().map(|job| job.record.outcome.clone());
             let outcomes = outcomes.collect();
             shared.reply(&Reply::Done { outcomes });
         }
-        // The other thread waits for a message that may never come.
+        // The other threads wait for messages that may never come.
         std::process::exit(0);
     });
 }
@@ -138,27 +188,37 @@ fn listen(from: &mut File, shared: &Mutex<Shared>) {
         let request = receive(from);
         let mut shared = lock(shared);
         match request {
-            Ok(Some(Request::Cancel)) => shared.cancel(),
-            Ok(Some(Request::Detach)) => {
-                // If everything has just ended, the result is on its way, and
-                // that is the answer.
-                if shared.phase == Phase::Attached {
-                    shared.phase = Phase::Detached;
-                    let states = shared.jobs.iter().map(|job| match job {
-                        Standing::Queued => State::Queued,
-                        Standing::Running(_) => State::Running,
-                        Standing::Ended(outcome) => State::Ended(outcome.clone()),
-                    });
-                    let jobs = states.collect();
-                    shared.reply(&Reply::Detached { jobs });
-                }
+            Ok(Some(Request::Cancel)) => shared.stop_all(Reason::Cancel, GRACE),
+            // If everything has just ended, the result is on its way, and that
+            // is the answer.
+            Ok(Some(Request::Detach { names })) if shared.phase == Phase::Attached => {
+                shared.detach(names);
             }
-            Ok(Some(Request::Start(_))) => {}
+            Ok(Some(_)) => {}
             Ok(None) | Err(_) => {
                 if shared.phase == Phase::Attached {
-                    shared.cancel();
+                    shared.stop_all(Reason::Cancel, GRACE);
                 }
                 return;
+            }
+        }
+    }
+}
+
+/// Takes what other calls want, such as `ash stop`.
+fn listen_to_signals(mut signals: PipeReader, shared: &Mutex<Shared>) {
+    let mut signal = [0];
+    while signals.read_exact(&mut signal).is_ok() {
+        let mut shared = lock(shared);
+        if i32::from(signal[0]) == STOP_ALL {
+            shared.stop_all(Reason::Stop, STOP_GRACE);
+            continue;
+        }
+        for job in &mut shared.jobs {
+            let file = stop_file(job.record.job.record.as_path());
+            if let Ok(text) = std::fs::read_to_string(&file) {
+                let grace = text.trim().parse().map(Duration::from_millis);
+                job.stop(Reason::Stop, grace.unwrap_or(STOP_GRACE));
             }
         }
     }
@@ -171,31 +231,36 @@ enum Event {
         exit: Exit,
     },
     Capture(capture::Event),
-    Cancel,
+    /// With the time until it is killed.
+    Stop(Reason, Duration),
 }
 
 /// Runs one job, writes its record and keeps the result.
 fn run(index: usize, job: &Job, shared: &Mutex<Shared>) {
     let (sender, events) = mpsc::channel();
-    let may_start = {
+    let refused = {
         let mut shared = lock(shared);
-        let may_start = !shared.is_cancelled;
-        if may_start {
-            shared.jobs[index] = Standing::Running(sender.clone());
+        let entry = &mut shared.jobs[index];
+        match entry.standing {
+            Standing::Refused(reason) => Some(reason),
+            _ => {
+                entry.standing = Standing::Running(sender.clone());
+                entry.record.started_at = now_ms();
+                entry.record.outcome.status = Status::Running;
+                entry.save();
+                None
+            }
         }
-        may_start
     };
-    let mut record = Record::new(job);
-    let outcome = if may_start {
-        let _ = record.save();
-        execute(index, job, shared, sender, events)
-    } else {
-        Outcome::new(Status::Interrupted, None)
+    let outcome = match refused {
+        Some(reason) => reason.outcome(),
+        None => execute(index, job, shared, sender, events),
     };
-    record.finish(&outcome);
-    // Without a record, `ash log` does not find the run, but the result stands.
-    let _ = record.save();
-    lock(shared).jobs[index] = Standing::Ended(outcome);
+    let mut shared = lock(shared);
+    let entry = &mut shared.jobs[index];
+    entry.record.outcome = outcome;
+    entry.save();
+    entry.standing = Standing::Ended;
 }
 
 fn execute(
@@ -235,6 +300,7 @@ fn execute(
         is_output_open: true,
         notes: Vec::new(),
         masked: Vec::new(),
+        left: Vec::new(),
     };
     let last = run.steps(&writers);
     let duration = start.elapsed();
@@ -244,14 +310,13 @@ fn execute(
     capture.close();
 
     let mut outcome = match run.stop.map(|stop| stop.reason) {
-        Some(Reason::Timeout) if !is_complete => Outcome::new(Status::Timeout, Some(exit::TIMEOUT)),
-        Some(Reason::Full) => Outcome::new(Status::OutputLimit, Some(exit::FAILURE)),
-        Some(Reason::Cancel) if !is_complete => Outcome::new(Status::Interrupted, None),
+        Some(reason) if !is_complete || reason == Reason::Full => reason.outcome(),
         _ => last.outcome(),
     };
     outcome.duration_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
     outcome.masked_failures = run.masked;
     outcome.notes = run.notes;
+    outcome.left = run.left;
     outcome
 }
 
@@ -303,11 +368,27 @@ fn end_of_pipeline(ends: &[End]) -> End {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reason {
     Timeout,
+    /// `ash` was told to end, or was killed.
     Cancel,
+    /// Another call has asked for it.
+    Stop,
     /// The log has reached its limit.
     Full,
     /// The command has ended, but something it has started has not.
     Leftover,
+}
+
+impl Reason {
+    /// The result of a command that was ended for this reason.
+    fn outcome(self) -> Outcome {
+        let (status, code) = match self {
+            Self::Timeout => (Status::Timeout, Some(exit::TIMEOUT)),
+            Self::Full => (Status::OutputLimit, Some(exit::FAILURE)),
+            Self::Stop => (Status::Stopped, Some(exit::STOPPED)),
+            Self::Cancel | Self::Leftover => (Status::Interrupted, None),
+        };
+        Outcome::new(status, code)
+    }
 }
 
 struct Stopping {
@@ -333,6 +414,7 @@ struct Run<'a> {
     is_output_open: bool,
     notes: Vec<String>,
     masked: Vec<Masked>,
+    left: Vec<Left>,
 }
 
 impl Run<'_> {
@@ -431,12 +513,14 @@ impl Run<'_> {
         mut streams: Streams,
     ) -> Result<usize, End> {
         self.redirect(&mut streams, &command.redirects)?;
-        let dir = self.job.dir.as_path();
+        let dir = self.job.place.dir.as_path();
         let mut env: Vec<(String, OsString)> = Vec::new();
         if cfg!(unix) {
             // As after `cd`: some programs ask it before they ask the system.
             env.push(("PWD".to_owned(), dir.into()));
         }
+        let of_place = self.job.place.env.iter();
+        env.extend(of_place.map(|(name, value)| (name.clone(), value.0.clone())));
         let given = command.env.iter();
         env.extend(given.map(|(name, value)| (name.clone(), value.0.clone())));
         let launch = |program: &Path, name: &OsStr, args: Args| -> io::Result<Launch> {
@@ -486,12 +570,16 @@ impl Run<'_> {
             && let Some(identity) = self.groups[group].identity()
         {
             let mut shared = lock(self.shared);
-            // Once `ash` may leave, nobody waits for it.
-            if shared.phase == Phase::Attached {
+            let is_attached = shared.phase == Phase::Attached;
+            let entry = &mut shared.jobs[self.index];
+            entry.record.groups.push(identity);
+            if is_attached {
                 shared.reply(&Reply::Started {
                     job: self.index,
                     group: identity,
                 });
+            } else {
+                entry.save();
             }
         }
         let events = self.sender.clone();
@@ -514,11 +602,14 @@ impl Run<'_> {
                 true => name.eq_ignore_ascii_case(wanted),
                 false => name == wanted,
             };
-            let given = command.env.iter().rev().find(|(name, _)| is_it(name));
-            given.map_or_else(|| env::var_os(wanted), |(_, value)| Some(value.0.clone()))
+            let of_place = self.job.place.env.iter();
+            let given = command.env.iter().map(|(name, value)| (name, value));
+            let mut all = of_place.chain(given).filter(|(name, _)| is_it(name));
+            let last = all.next_back();
+            last.map_or_else(|| env::var_os(wanted), |(_, value)| Some(value.0.clone()))
         };
         let (path, extensions) = (variable("PATH"), variable("PATHEXT"));
-        let dir = self.job.dir.as_path();
+        let dir = self.job.place.dir.as_path();
         let found = program::find(name, path.as_deref(), extensions.as_deref(), dir);
         let shown = name.to_string_lossy();
         let (note, code) = match found {
@@ -597,7 +688,7 @@ impl Run<'_> {
     fn open(&mut self, path: &Text, options: &OpenOptions) -> io::Result<File> {
         let path = match path.as_path() == Path::new("/dev/null") {
             true => process::null_device().to_owned(),
-            false => self.job.dir.as_path().join(path.as_path()),
+            false => self.job.place.dir.as_path().join(path.as_path()),
         };
         if !process::is_named_pipe(&path) {
             return options.open(path);
@@ -619,7 +710,7 @@ impl Run<'_> {
 
     // ----- Waiting and ending -----
 
-    fn stop(&mut self, reason: Reason) {
+    fn stop(&mut self, reason: Reason, grace: Duration) {
         if self.stop.is_some() {
             return;
         }
@@ -628,7 +719,7 @@ impl Run<'_> {
         }
         self.stop = Some(Stopping {
             reason,
-            kill_at: Instant::now() + GRACE,
+            kill_at: Instant::now() + grace,
             is_killed: false,
         });
     }
@@ -662,11 +753,11 @@ impl Run<'_> {
                 self.running -= 1;
             }
             Ok(Event::Capture(capture::Event::Ended)) => self.is_output_open = false,
-            Ok(Event::Capture(capture::Event::Full)) => self.stop(Reason::Full),
-            Ok(Event::Cancel) => self.stop(Reason::Cancel),
+            Ok(Event::Capture(capture::Event::Full)) => self.stop(Reason::Full, GRACE),
+            Ok(Event::Stop(reason, grace)) => self.stop(reason, grace),
             Err(_) if due.is_none_or(|due| Instant::now() < due) => {}
             Err(_) => match &mut self.stop {
-                None => self.stop(Reason::Timeout),
+                None => self.stop(Reason::Timeout, GRACE),
                 Some(stop) if stop.is_killed => return false,
                 Some(stop) => {
                     stop.is_killed = true;
@@ -687,18 +778,21 @@ impl Run<'_> {
             self.wait(Some(until));
         }
         if self.is_output_open && self.stop.is_none() {
-            self.stop(Reason::Leftover);
+            self.stop(Reason::Leftover, GRACE);
         }
         if self.stop.is_none() {
             self.groups.iter_mut().for_each(Group::reap);
             for group in &self.groups {
                 if !ends_soon(group)
-                    && let Some(identity) = group.identity()
+                    && let Some(leader) = group.identity()
                 {
-                    let pid = identity.pid;
-                    self.notes.push(format!(
-                        "processes that it has started still run; to end them: kill -- -{pid}"
-                    ));
+                    let members = process::members(leader.pid);
+                    if !members.is_empty() {
+                        self.left.push(Left {
+                            group: leader.pid,
+                            members,
+                        });
+                    }
                 }
             }
             return;

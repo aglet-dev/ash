@@ -52,15 +52,6 @@ pub fn for_unknown(name: &str, rest: &[OsString], cli: &Command) -> Option<Strin
         let command = ash(&["run", "--", "sh", name], rest);
         return Some(format!("{NOT_ALMQUIST}\nuse: {command}"));
     }
-    if let Some(slot) = name.strip_prefix('@') {
-        let command = match rest.iter().position(|arg| arg == "--") {
-            Some(at) => ash(&["run", "-C", "DIR"], &rest[at..]),
-            None => "ash run -C DIR -- PROGRAM".to_owned(),
-        };
-        let what = format!("names for directories, such as '{slot}'");
-        return Some(format!("{} \nuse: {command}", later(&what)).replace(" \n", "\n"));
-    }
-
     // Under `ash daemon`, the same commands had another name once.
     let (name, rest) = match (name, rest) {
         ("daemon" | "sessions", [inner, rest @ ..]) => (inner.to_str()?, rest),
@@ -71,38 +62,23 @@ pub fn for_unknown(name: &str, rest: &[OsString], cli: &Command) -> Option<Strin
         .first()
         .filter(|dir| !dir.to_string_lossy().starts_with('-'));
     let dir = dir.cloned().unwrap_or_else(|| "DIR".into());
-    let in_dir = || {
-        ash(
-            &["run", "-C"],
-            &[dir.clone(), "--".into(), "PROGRAM".into()],
-        )
-    };
-    let latest = "ash log".to_owned();
+    let unknown = || format!("no command is called '{name}'");
+    let use_dir = || ash(&["use"], std::slice::from_ref(&dir));
     let (reason, command) = match name {
-        "use" | "cd" | "enter" | "entry" => (later("'ash use DIR'"), in_dir()),
+        "cd" | "enter" | "entry" => (unknown(), use_dir()),
         "new" => {
             let reason = "sessions start by themselves, so there is no command for it";
-            (reason.to_owned(), in_dir())
+            (reason.to_owned(), use_dir())
         }
-        "end" | "exit" | "quit" | "close" | "clean" => {
-            let reason = "'ash end' comes with a later version; so far, nothing runs on after \
-                          'ash run', and logs are deleted after 7 days";
-            return Some(reason.to_owned());
-        }
-        "status" | "list" | "ls" | "ps" | "jobs" => (later("'ash status'"), latest),
-        "logs" | "tail" => (
-            format!("no command is called '{name}'"),
-            ash(&["log"], rest),
-        ),
+        "exit" | "quit" | "close" | "clean" => (unknown(), "ash end".to_owned()),
+        "list" | "ls" | "ps" | "jobs" => (unknown(), "ash status".to_owned()),
+        "logs" | "tail" => (unknown(), ash(&["log"], rest)),
         "stop" | "kill" => {
             let reason = "'ash stop' comes with a later version; so far, nothing runs on after \
                           'ash run', and --timeout ends a command";
             return Some(reason.to_owned());
         }
-        "exec" => (
-            format!("no command is called '{name}'"),
-            ash(&["run"], rest),
-        ),
+        "exec" => (unknown(), ash(&["run"], rest)),
         "start" | "bg" => {
             let reason = later("'ash start'");
             if cfg!(windows) {
@@ -115,13 +91,17 @@ pub fn for_unknown(name: &str, rest: &[OsString], cli: &Command) -> Option<Strin
             "ash run --timeout 10m -- PROGRAM".to_owned(),
         ),
         "again" | "rerun" => (later("'ash again'"), "ash run -- PROGRAM".to_owned()),
-        "bind" | "unbind" => (later("'ash bind'"), "ash run -C DIR -- PROGRAM".to_owned()),
         "eval" => (
             later("'ash eval'"),
             "ash run -C DIR -C DIR -- PROGRAM".to_owned(),
         ),
+        // After `daemon`
+        name if known().any(|known| known == name) => {
+            let reason = "the commands for jobs stand by themselves";
+            (reason.to_owned(), ash(&[name], rest))
+        }
         _ => {
-            let reason = format!("no command is called '{name}'");
+            let reason = unknown();
             let mut message = match similar::closest(name, known()) {
                 Some(close) => format!("{reason}; did you mean 'ash {close}'?"),
                 None => reason,
@@ -181,21 +161,23 @@ impl Call {
         ash(&["run"], &[&self.options[..], &rest].concat())
     }
 
-    /// The options without the directories.
+    /// The options without the directories, also those that have a name.
     fn without_dirs(&self) -> Vec<OsString> {
         let mut options = Vec::new();
         let mut given = self.options.iter();
         while let Some(option) = given.next() {
             let text = option.to_string_lossy();
-            if text == "-C" {
+            if text == "-C" || text == "-s" {
                 given.next();
-            } else if !text.starts_with("-C") {
+            } else if text != "--all" && !text.starts_with("-C") && !text.starts_with("-s") {
                 options.push(option.clone());
             }
         }
         options
     }
 
+    /// `dirs` are those that the command was meant for. None stands for the
+    /// current one.
     pub fn explain(&self, problem: &Problem, line: &str, dirs: &[PathBuf]) -> String {
         if is_file(line, dirs) {
             let command = self.with(&["--", line]);
@@ -220,15 +202,22 @@ impl Call {
                 let mut args = self.without_dirs();
                 let current = [PathBuf::new()];
                 let dirs = if dirs.is_empty() { &current[..] } else { dirs };
-                for base in dirs {
-                    args.extend(["-C".into(), base.join(dir).into_os_string()]);
+                let dirs = dirs.iter().map(|base| base.join(dir).into_os_string());
+                let args_of_dirs: Vec<OsString> = dirs.collect();
+                for dir in &args_of_dirs {
+                    args.extend(["-C".into(), dir.clone()]);
                 }
                 if rest.is_empty() {
                     args.extend(["--".into(), "PROGRAM".into()]);
                 } else {
                     args.push(rest.into());
                 }
-                format!("{problem}\nuse: {}", ash(&["run"], &args))
+                let mut message = format!("{problem}\nuse: {}", ash(&["run"], &args));
+                if let [dir] = &args_of_dirs[..] {
+                    let command = ash(&["use"], std::slice::from_ref(dir));
+                    message += &format!("\nor, for all commands that follow: {command}");
+                }
+                message
             }
         }
     }
@@ -257,6 +246,11 @@ impl Call {
             "the first argument is the name of the program; put a whole command line into one \
              argument, without '--'"
                 .to_owned()
+        } else if let Some(slot) = name.strip_prefix('@') {
+            let rest = words[1..].iter().map(|word| word.0.clone());
+            let rest: Vec<OsString> = rest.skip_while(|word| word == "--").collect();
+            let command = ash(&[&format!("@{slot}"), "--"], &rest);
+            format!("a name takes the place of 'run': {command}")
         } else if name == "cd" {
             let dir = words.get(1).map_or("DIR".into(), Text::shown);
             let command = ash(&["run", "-C", &dir, "--", "PROGRAM"], &[]);

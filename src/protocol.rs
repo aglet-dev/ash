@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::capture::Mode;
 use crate::cmdline::Script;
-use crate::process::Identity;
+use crate::process::{self, Identity};
+use crate::targets::Place;
 use crate::text::Text;
 
 /// Large enough for any command line, and small enough to notice nonsense.
@@ -21,8 +22,9 @@ const MAX_FRAME: u32 = 64 << 20;
 pub enum Request {
     /// Always the first one.
     Start(Start),
-    /// Keep the commands running without `ash`.
-    Detach,
+    /// Keep the commands running without `ash`, each under the name at its
+    /// place, unless it has one.
+    Detach { names: Vec<String> },
     /// Stop everything.
     Cancel,
 }
@@ -49,8 +51,11 @@ pub struct Start {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Job {
     pub run: u64,
-    pub label: String,
-    pub dir: Text,
+    /// The number of the first run of the same call.
+    pub call: u64,
+    /// The name of a job in the background.
+    pub name: Option<String>,
+    pub place: Place,
     pub script: Script,
     /// Counts from the start of the command, not from that of the call.
     pub timeout_ms: Option<u64>,
@@ -59,7 +64,25 @@ pub struct Job {
     pub takes_stdin: bool,
     pub log: Text,
     pub record: Text,
-    pub log_limit: u64,
+    pub log_limit: LogLimit,
+}
+
+/// What happens when the log has so many bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogLimit {
+    /// The command is ended.
+    End(u64),
+    /// A new log begins, and the last one is kept beside it.
+    Rotate(u64),
+}
+
+impl LogLimit {
+    pub fn bytes(self) -> u64 {
+        match self {
+            Self::End(bytes) | Self::Rotate(bytes) => bytes,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -78,12 +101,23 @@ pub enum Status {
     Signaled,
     SpawnError,
     Interrupted,
+    /// By `ash stop` or `ash end`.
+    Stopped,
     OutputLimit,
     /// The supervisor is gone, and nobody knows how the command has ended.
     Lost,
     /// These two are in records only until there is a result.
     Running,
     Queued,
+    /// This call has left it running in the background.
+    Detached,
+}
+
+impl Status {
+    /// Whether there is no result yet.
+    pub fn is_open(self) -> bool {
+        matches!(self, Self::Running | Self::Queued | Self::Detached)
+    }
 }
 
 /// How a job has ended.
@@ -100,6 +134,23 @@ pub struct Outcome {
     /// What went wrong apart from the output, such as a missing program.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// What the command has left running on purpose.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left: Vec<Left>,
+}
+
+/// Processes of a group whose command has ended.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Left {
+    pub group: u32,
+    pub members: Vec<Identity>,
+}
+
+impl Left {
+    pub fn is_running(&self) -> bool {
+        let mut members = self.members.iter();
+        members.any(|member| process::is_running(*member))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -117,6 +168,7 @@ impl Outcome {
             duration_ms: 0,
             masked_failures: Vec::new(),
             notes: Vec::new(),
+            left: Vec::new(),
         }
     }
 
@@ -170,10 +222,13 @@ mod tests {
     #[test]
     fn frames_follow_each_other() {
         let mut bytes = Vec::new();
-        send(&mut bytes, &Request::Detach).unwrap();
+        let detach = || Request::Detach {
+            names: vec!["x".to_owned()],
+        };
+        send(&mut bytes, &detach()).unwrap();
         send(&mut bytes, &Request::Cancel).unwrap();
         let mut from = &bytes[..];
-        assert_eq!(receive(&mut from).unwrap(), Some(Request::Detach));
+        assert_eq!(receive(&mut from).unwrap(), Some(detach()));
         assert_eq!(receive(&mut from).unwrap(), Some(Request::Cancel));
         assert_eq!(receive::<Request>(&mut from).unwrap(), None);
         // The other side was killed while it wrote.

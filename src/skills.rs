@@ -4,16 +4,21 @@
 
 use ard::similar;
 use ash::model::Error;
-use clap::{Arg, Command, CommandFactory};
+use clap::{Arg, Command};
 use serde::Serialize;
 
 use crate::Cli;
 
 /// The skill of the program comes first.
-const SKILLS: [(&str, &str); 3] = [
+const SKILLS: [(&str, &str); 8] = [
     ("ash", include_str!("skills/ash.md")),
     ("run", include_str!("skills/run.md")),
     ("log", include_str!("skills/log.md")),
+    ("use", include_str!("skills/use.md")),
+    ("status", include_str!("skills/status.md")),
+    ("bind", include_str!("skills/bind.md")),
+    ("unbind", include_str!("skills/unbind.md")),
+    ("end", include_str!("skills/end.md")),
 ];
 
 /// Stands in each of these files where the options belong.
@@ -61,8 +66,7 @@ pub fn find(command: Option<&str>) -> Result<Skill, Error> {
 
 /// The call, and a line for each argument and option.
 fn options(topic: &str) -> String {
-    let mut cli = Cli::command();
-    cli.build();
+    let mut cli = Cli::definition();
     let command = cli.find_subcommand_mut(topic);
     let mut command = command.cloned().unwrap_or(cli);
     let usage = command.render_usage().to_string();

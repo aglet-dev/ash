@@ -474,27 +474,11 @@ fn the_next_command_continues() {
 #[test]
 fn a_log_that_is_full_ends_the_command() {
     use ash::capture::Mode;
-    use ash::cmdline::Script;
-    use ash::protocol::{Job, Reply, Request, Start, Status, receive, send};
+    use ash::protocol::{LogLimit, Reply, Request, Start, Status, receive, send};
 
     let workspace = Workspace::new();
-    let path = |name: &str| workspace.path(name).into_os_string();
-    let job = Job {
-        run: 1,
-        label: "a".to_owned(),
-        dir: path("a").into(),
-        script: Script::parse(&format!(
-            "'{}' flood; aid touch after",
-            common::aid().display()
-        ))
-        .unwrap(),
-        timeout_ms: Some(20_000),
-        capture: Mode::Merged,
-        takes_stdin: false,
-        log: path("1.log").into(),
-        record: path("1.json").into(),
-        log_limit: 100_000,
-    };
+    let mut job = common::job(&workspace, 1, "aid flood; aid touch after", Mode::Merged);
+    job.log_limit = LogLimit::End(100_000);
     let mut supervisor = Command::new(env!("CARGO_BIN_EXE_ash"))
         .arg(ash::supervisor::COMMAND)
         .stdin(std::process::Stdio::piped())

@@ -8,7 +8,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::text::Text;
+use crate::text::{Text, command_line};
 
 /// What a run executes: pipelines, one after the other.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,17 +73,13 @@ impl Script {
     /// A program with its arguments, as they are. `KEY=VALUE` before the
     /// program sets a variable.
     pub fn from_argv(words: &[Text]) -> Option<Self> {
-        let assignment = |word: &Text| {
-            let (name, value) = word.0.to_str()?.split_once('=')?;
-            is_name(name).then(|| (name.to_owned(), Text::from(value)))
-        };
         let env: Vec<_> = words.iter().map_while(assignment).collect();
         let argv = words[env.len()..].to_vec();
-        let source: Vec<_> = words.iter().map(Text::shown).collect();
+        let words: Vec<_> = words.iter().map(Text::as_os_str).collect();
         (!argv.is_empty()).then(|| Self {
             steps: vec![Step {
                 link: Link::Always,
-                source: source.join(" "),
+                source: command_line(&words),
                 commands: vec![Simple {
                     env,
                     argv,
@@ -113,6 +109,27 @@ impl Script {
     pub fn parse(source: &str) -> Result<Self, Problem> {
         Parser::new(source).script()
     }
+
+    /// The command as it was given.
+    pub fn source(&self) -> String {
+        let mut source = String::new();
+        for step in &self.steps {
+            source += match step.link {
+                _ if source.is_empty() => "",
+                Link::Always => "; ",
+                Link::IfOk => " && ",
+                Link::IfFailed => " || ",
+            };
+            source += &step.source;
+        }
+        source
+    }
+}
+
+/// The two parts of `KEY=VALUE`.
+pub fn assignment(word: &Text) -> Option<(String, Text)> {
+    let (name, value) = word.0.to_str()?.split_once('=')?;
+    is_name(name).then(|| (name.to_owned(), Text::from(value)))
 }
 
 fn is_name(text: &str) -> bool {

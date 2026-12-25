@@ -18,6 +18,12 @@ clap = { version = "4", default-features = false, features = ["std", "derive", "
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+# It starts twice for each command, and a smaller program starts faster.
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
 [[bin]]
 name = "ash"
 path = "src/main.rs"

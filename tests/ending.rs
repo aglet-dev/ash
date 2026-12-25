@@ -312,18 +312,18 @@ fn what_was_put_in_the_background_goes_on() {
         return;
     }
     assert!(
-        output.out.contains("still run; to end them: kill -- -"),
+        output
+            .out
+            .contains("left running in the background: 1 process (group "),
         "{}",
         output.out
     );
     assert!(output.took < Duration::from_secs(1), "{:?}", output.took);
     assert!(processes.iter().all(is_running));
     assert_eq!(workspace.text("hold.log"), "holding\n");
-    // What it says works.
-    let end = output.out.split("to end them: ").nth(1).unwrap().trim();
-    let ended = std::process::Command::new("sh").args(["-c", end]).status();
-    assert!(ended.unwrap().success(), "{end}");
-    assert!(all_gone(&processes, Duration::from_millis(500)));
+    let output = workspace.run(&["end"]);
+    assert!(output.out.contains("(stopped #1 "), "{}", output.out);
+    assert!(all_gone(&processes, Duration::ZERO));
 }
 
 /// A process that has left its group cannot be ended, but nobody waits for it.

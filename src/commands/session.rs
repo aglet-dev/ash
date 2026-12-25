@@ -1,0 +1,383 @@
+//! `ash use`, `status`, `bind`, `unbind` and `end`
+
+use std::path::{Path, PathBuf};
+
+use ash::cleanup;
+use ash::config::Config;
+use ash::fold::plural;
+use ash::jobs::variable;
+use ash::model::{Error, ErrorCode};
+use ash::output::{self, Target};
+use ash::record::Record;
+use ash::session::{Expired, Position, Session, Slot, State};
+use ash::targets::{Env, directory};
+use ash::text::{Text, ash};
+use serde::Serialize;
+
+use super::{Context, Response};
+use crate::cli::{BindArgs, UseArgs};
+
+/// Runs that `ash status` shows.
+const RUNS: usize = 5;
+/// Characters shown of a command in a list.
+const COMMAND: usize = 60;
+
+// ----- ash use -----
+
+/// The `data` object of `ash use --json`.
+#[derive(Serialize)]
+struct UseData {
+    session: String,
+    cwd: String,
+    cwd_slot: Option<String>,
+    /// Names only, as everywhere.
+    env: Vec<String>,
+}
+
+pub fn choose(context: &Context, args: UseArgs) -> Result<Response, Error> {
+    let Some(given) = args.dir else {
+        return status(context);
+    };
+    let env = args.env.parse()?;
+    let session = context.session()?;
+    let position = session.update(|state| {
+        let position = find(context, state, &given.into(), env)?;
+        // Until now, commands ran where they were called.
+        let old = state.current.take().or_else(|| {
+            let dir = directory(Path::new(""), &context.current).ok()?;
+            Some(Position {
+                cwd: dir.into(),
+                cwd_slot: None,
+                env: Env::new(),
+            })
+        });
+        // Going to the same directory again does not forget the one before.
+        if let Some(old) = old.filter(|old| old.cwd != position.cwd) {
+            state.previous = Some(old);
+        }
+        state.current = Some(position.clone());
+        state.expired = None;
+        Ok(position)
+    })?;
+    let dir = position.cwd.shown().into_owned();
+    let text = format!(
+        "[ash] session={} cwd={dir}{}\n",
+        session.id,
+        match position.env.len() {
+            0 => String::new(),
+            count => format!(" (env: +{count})"),
+        }
+    );
+    let data = UseData {
+        session: session.id,
+        cwd: dir,
+        cwd_slot: position.cwd_slot,
+        env: position.env.into_keys().collect(),
+    };
+    Ok(context.respond("use", data, text))
+}
+
+fn find(context: &Context, state: &State, given: &Text, env: Env) -> Result<Position, Error> {
+    let text = given.shown();
+    if text == "-" {
+        let previous = state.previous.clone().ok_or_else(|| {
+            let message = "there is no directory to go back to";
+            Error::new(ErrorCode::Session, message)
+        })?;
+        if !previous.cwd.as_path().is_dir() {
+            let message = format!("the directory before is gone: {}", previous.cwd.shown());
+            return Err(Error::new(ErrorCode::Directory, message));
+        }
+        let env = if env.is_empty() { previous.env } else { env };
+        return Ok(Position { env, ..previous });
+    }
+    if let Some(name) = text.strip_prefix('@') {
+        let place = state.slot(name)?;
+        let mut all = place.env;
+        all.extend(env);
+        return Ok(Position {
+            cwd: place.dir,
+            cwd_slot: place.slot,
+            env: all,
+        });
+    }
+    let path = given.as_path();
+    let dir = directory(path, &context.current).map_err(|problem| {
+        let near = match state.slots.contains_key(&*text) {
+            true => format!("\nthe name needs an @: {}", ash(&format!("use @{text}"))),
+            false => state.nearby(path),
+        };
+        Error::new(ErrorCode::Directory, problem + &near)
+    })?;
+    Ok(Position {
+        cwd: dir.into(),
+        cwd_slot: None,
+        env,
+    })
+}
+
+// ----- ash bind and unbind -----
+
+/// The `data` object of `ash bind --json` and `ash unbind --json`.
+#[derive(Serialize)]
+struct SlotData {
+    name: String,
+    dir: String,
+    env: Vec<String>,
+}
+
+impl SlotData {
+    fn new(name: &str, slot: &Slot) -> Self {
+        Self {
+            name: name.to_owned(),
+            dir: slot.dir.shown().into_owned(),
+            env: slot.env.keys().cloned().collect(),
+        }
+    }
+
+    /// `api /workspace/api (env: PORT)`
+    fn text(&self) -> String {
+        format!("{} {}{}", self.name, self.dir, names_of(&self.env))
+    }
+}
+
+fn names_of(env: &[String]) -> String {
+    match env.is_empty() {
+        true => String::new(),
+        false => format!(" (env: {})", env.join(", ")),
+    }
+}
+
+pub fn bind(context: &Context, args: BindArgs) -> Result<Response, Error> {
+    let BindArgs {
+        name,
+        dir,
+        env,
+        force,
+    } = args;
+    let env = env.parse()?;
+    let session = context.session()?;
+    let (slot, note) = session.update(|state| {
+        let dir = directory(&dir, &context.current)
+            .map_err(|problem| Error::new(ErrorCode::Directory, problem + &state.nearby(&dir)))?;
+        let slot = Slot {
+            dir: dir.into(),
+            env,
+        };
+        let old = state.slots.get(&name).filter(|old| **old != slot);
+        if let Some(old) = old
+            && !force
+        {
+            let old = SlotData::new(&name, old).text();
+            let message = format!("the name is taken: {old}\nto replace it, add --force");
+            return Err(Error::new(ErrorCode::Slot, message));
+        }
+        // What `ash use` has chosen does not change behind anybody's back.
+        let is_chosen = |position: &Position| position.cwd_slot.as_ref() == Some(&name);
+        let note = match old.is_some() && state.current.as_ref().is_some_and(is_chosen) {
+            true => format!(
+                "[ash] the session stays as it was; to go on with the new one: {}\n",
+                ash(&format!("use @{name}"))
+            ),
+            false => String::new(),
+        };
+        state.slots.insert(name.clone(), slot.clone());
+        if let Some(expired) = &mut state.expired {
+            expired.slots.remove(&name);
+        }
+        Ok((slot, note))
+    })?;
+    let data = SlotData::new(&name, &slot);
+    let text = format!("[ash] bound {}\n{note}", data.text());
+    Ok(context.respond("bind", data, text))
+}
+
+pub fn unbind(context: &Context, name: &str) -> Result<Response, Error> {
+    let session = context.session()?;
+    let state = session.state()?;
+    let missing = || state.unbound(&format!("no directory has the name '{name}'"));
+    // Otherwise the attempt alone would create a session.
+    if !state.slots.contains_key(name) {
+        return Err(missing());
+    }
+    let slot = session.update(|state| state.slots.remove(name).ok_or_else(missing))?;
+    let data = SlotData::new(name, &slot);
+    let text = format!("[ash] unbound {}\n", data.text());
+    Ok(context.respond("unbind", data, text))
+}
+
+// ----- ash end -----
+
+/// The `data` object of `ash end --json`.
+#[derive(Serialize)]
+struct EndData {
+    session: String,
+    stopped: Vec<String>,
+    logs_deleted: usize,
+    logs_kept: Option<PathBuf>,
+}
+
+pub fn end(context: &Context, keeps_logs: bool) -> Result<Response, Error> {
+    let session = context.session()?;
+    let ended = cleanup::end(&session, keeps_logs)?;
+    let mut done = Vec::new();
+    if !ended.stopped.is_empty() {
+        done.push(format!("stopped {}", ended.stopped.join(", ")));
+    }
+    if ended.logs_deleted > 0 {
+        done.push(format!("deleted {}", plural(ended.logs_deleted, "log")));
+    }
+    let done = match done.is_empty() {
+        true => String::new(),
+        false => format!(" ({})", done.join(", ")),
+    };
+    let mut text = format!("[ash] session={} ended{done}\n", session.id);
+    if let Some(folder) = &ended.logs_kept {
+        text += &format!("[ash] logs of failed runs: {}\n", folder.display());
+    } else if keeps_logs {
+        text += "[ash] no run has failed, so no log was kept\n";
+    }
+    let data = EndData {
+        session: session.id,
+        stopped: ended.stopped,
+        logs_deleted: ended.logs_deleted,
+        logs_kept: ended.logs_kept,
+    };
+    Ok(context.respond("end", data, text))
+}
+
+// ----- ash status -----
+
+/// The `data` object of `ash status --json`.
+#[derive(Serialize)]
+struct StatusData {
+    session: String,
+    cwd: Option<String>,
+    cwd_slot: Option<String>,
+    env: Vec<String>,
+    slots: Vec<SlotData>,
+    left: Vec<LeftData>,
+    runs: Vec<RunData>,
+    /// What the session was about before it expired.
+    expired: Option<Expired>,
+}
+
+/// Processes that a finished command has left in the background.
+#[derive(Serialize)]
+struct LeftData {
+    run: u64,
+    label: String,
+    processes: usize,
+    group: u32,
+}
+
+#[derive(Serialize)]
+struct RunData {
+    run: u64,
+    job: Option<String>,
+    slot: Option<String>,
+    label: String,
+    dir: String,
+    command: String,
+    status: ash::protocol::Status,
+    exit_code: Option<i32>,
+    duration_ms: u64,
+}
+
+pub fn status(context: &Context) -> Result<Response, Error> {
+    let config = Config::resolve(&context.limits, variable)?;
+    let session = context.session()?;
+    let state = session.state()?;
+    let records = session.runs().into_iter();
+    let records: Vec<Record> = records.filter_map(|run| session.load(run)).collect();
+    let text = status_text(&session, &state, &records, config.max_chars);
+    let place = state.place(&context.current).ok();
+    let left = records.iter().flat_map(|record| {
+        record.left().map(|left| LeftData {
+            run: record.job.run,
+            label: record.job.place.label.clone(),
+            processes: left.members.len(),
+            group: left.group,
+        })
+    });
+    let data = StatusData {
+        cwd: place.as_ref().map(|place| place.dir.shown().into_owned()),
+        cwd_slot: place.as_ref().and_then(|place| place.slot.clone()),
+        env: place.map_or(Vec::new(), |place| place.env.into_keys().collect()),
+        slots: slots(&state),
+        left: left.collect(),
+        runs: records.iter().take(RUNS).map(run_data).collect(),
+        session: session.id,
+        expired: state.expired,
+    };
+    Ok(context.respond("status", data, text))
+}
+
+fn slots(state: &State) -> Vec<SlotData> {
+    let slots = state.slots.iter();
+    slots
+        .map(|(name, slot)| SlotData::new(name, slot))
+        .collect()
+}
+
+fn run_data(record: &Record) -> RunData {
+    let outcome = record.now();
+    let job = &record.job;
+    RunData {
+        run: job.run,
+        job: job.name.clone(),
+        slot: job.place.slot.clone(),
+        label: job.place.label.clone(),
+        dir: job.place.dir.shown().into_owned(),
+        command: job.script.source(),
+        status: outcome.status,
+        exit_code: outcome.exit_code,
+        duration_ms: outcome.duration_ms,
+    }
+}
+
+fn status_text(session: &Session, state: &State, records: &[Record], max: usize) -> String {
+    let mut text = format!("[ash] session={}", session.id);
+    text += &match (&state.expired, &state.current) {
+        (Some(expired), None) => match &expired.cwd {
+            Some(cwd) => format!(" expired\n{}\n", state.explain(expired, cwd)),
+            None => " expired\n".to_owned(),
+        },
+        (_, Some(position)) => {
+            let env: Vec<String> = position.env.keys().cloned().collect();
+            let is_there = position.cwd.as_path().is_dir();
+            let gone = if is_there { "" } else { " (gone)" };
+            format!(" cwd={}{gone}{}\n", position.cwd.shown(), names_of(&env))
+        }
+        (None, None) => " cwd: the current directory, until 'ash use DIR'\n".to_owned(),
+    };
+    let lost = state.expired.iter().flat_map(|expired| &expired.slots);
+    let lost = lost.map(|(name, dir)| format!("{name} {}", dir.shown()));
+    let left = records.iter().flat_map(|record| {
+        record.left().map(|left| {
+            let label = &record.job.place.label;
+            let count = plural(left.members.len(), "process");
+            format!("#{} {label} {count} (pgid {})", record.job.run, left.group)
+        })
+    });
+    let runs = records.iter().take(RUNS).map(|record| {
+        let target = Target::new(&record.job, record.now());
+        let command = record.job.script.source().replace('\n', " ");
+        let command = ard::budget::clip_line(&command, COMMAND).text.to_owned();
+        format!(
+            "#{} {} {} {command}",
+            target.run,
+            target.label,
+            target.end()
+        )
+    });
+    for (name, items) in [
+        ("slots", slots(state).iter().map(SlotData::text).collect()),
+        ("unbound", lost.collect::<Vec<_>>()),
+        ("left", left.collect()),
+        ("runs", runs.collect()),
+    ] {
+        text += &output::list(name, &items, max.saturating_sub(text.chars().count()));
+    }
+    text
+}

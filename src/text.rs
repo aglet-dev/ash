@@ -2,6 +2,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -42,6 +43,34 @@ impl From<Text> for PathBuf {
     fn from(text: Text) -> Self {
         text.0.into()
     }
+}
+
+/// Arguments in a form that can be pasted into a shell.
+pub fn command_line(args: &[impl AsRef<OsStr>]) -> String {
+    let args: Vec<OsString> = args.iter().map(|arg| arg.as_ref().to_owned()).collect();
+    ard::resume::command_line(&args).unwrap_or_default()
+}
+
+static SESSION: OnceLock<String> = OnceLock::new();
+
+/// Tells that this call has been given `--session ID`. Every command that it
+/// prints needs that too.
+pub fn use_session_option(id: &str) {
+    let _ = SESSION.set(id.to_owned());
+}
+
+/// The words that a command of `ash` starts with.
+pub fn ash_words() -> Vec<String> {
+    let mut words = vec!["ash".to_owned()];
+    if let Some(id) = SESSION.get() {
+        words.extend(["--session".to_owned(), id.clone()]);
+    }
+    words
+}
+
+/// A command of `ash` to print, such as `ash log 12`.
+pub fn ash(rest: &str) -> String {
+    format!("{} {rest}", ash_words().join(" "))
 }
 
 #[cfg(unix)]

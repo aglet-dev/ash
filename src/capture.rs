@@ -13,6 +13,7 @@ use std::thread;
 use serde::{Deserialize, Serialize};
 
 use crate::process;
+use crate::protocol::LogLimit;
 
 /// More than a pipe holds, so that one read empties it.
 const CHUNK: usize = 128 * 1024;
@@ -45,6 +46,8 @@ pub struct Writers {
 
 struct Log {
     file: File,
+    path: PathBuf,
+    limit: LogLimit,
     room: u64,
     is_closed: bool,
 }
@@ -59,20 +62,27 @@ pub fn stream_log(log: &Path, stream: &str) -> PathBuf {
     log.with_extension(format!("{stream}.log"))
 }
 
+/// Where the older part of a log is that has begun anew.
+pub fn older_log(log: &Path) -> PathBuf {
+    log.with_extension("old.log")
+}
+
 impl Capture {
     /// Reads in threads of its own until every writer is closed. `limit` is for
     /// each file.
     pub fn start<E: Send + 'static>(
         mode: Mode,
         log: &Path,
-        limit: u64,
+        limit: LogLimit,
         events: &Sender<E>,
         event: fn(Event) -> E,
     ) -> io::Result<(Writers, Self)> {
         let create = |path: &Path| -> io::Result<Arc<Mutex<Log>>> {
             Ok(Arc::new(Mutex::new(Log {
                 file: process::private_file(path)?,
-                room: limit,
+                path: path.to_owned(),
+                limit,
+                room: limit.bytes(),
                 is_closed: false,
             })))
         };
@@ -137,7 +147,21 @@ fn lock(log: &Mutex<Log>) -> MutexGuard<'_, Log> {
 /// Whether the log has just become full.
 fn write(log: &Mutex<Log>, bytes: &[u8]) -> bool {
     let mut log = lock(log);
-    if log.is_closed || log.room == 0 {
+    if log.is_closed {
+        return false;
+    }
+    let rotates = matches!(log.limit, LogLimit::Rotate(_));
+    if rotates && bytes.len() as u64 > log.room {
+        // What was read as one piece stays in one file. If there cannot be a new
+        // one, the old one goes on.
+        if std::fs::rename(&log.path, older_log(&log.path)).is_ok()
+            && let Ok(file) = process::private_file(&log.path)
+        {
+            log.file = file;
+        }
+        log.room = log.limit.bytes();
+    }
+    if log.room == 0 {
         return false;
     }
     let length = bytes
@@ -150,7 +174,7 @@ fn write(log: &Mutex<Log>, bytes: &[u8]) -> bool {
     } else {
         0
     };
-    log.room == 0
+    log.room == 0 && !rotates
 }
 
 fn copy<E>(
@@ -228,7 +252,10 @@ mod tests {
         let log = folder.join("1.log");
         let (sender, events) = mpsc::channel();
         let (writers, capture) =
-            Capture::start(Mode::Merged, &log, 1000, &sender, |event| event).unwrap();
+            Capture::start(Mode::Merged, &log, LogLimit::End(1000), &sender, |event| {
+                event
+            })
+            .unwrap();
         let Writers { mut out, mut err } = writers;
         for n in 0..5 {
             writeln!(out, "out {n}").unwrap();
@@ -247,8 +274,14 @@ mod tests {
         let folder = folder("split");
         let log = folder.join("1.log");
         let (sender, events) = mpsc::channel();
-        let (writers, capture) =
-            Capture::start(Mode::Split, &log, 1 << 20, &sender, |event| event).unwrap();
+        let (writers, capture) = Capture::start(
+            Mode::Split,
+            &log,
+            LogLimit::End(1 << 20),
+            &sender,
+            |event| event,
+        )
+        .unwrap();
         let write = |mut to: PipeWriter, name: &'static str| {
             thread::spawn(move || {
                 for n in 0..500 {
@@ -289,7 +322,10 @@ mod tests {
         let log = folder.join("1.log");
         let (sender, events) = mpsc::channel();
         let (writers, capture) =
-            Capture::start(Mode::Merged, &log, 10, &sender, |event| event).unwrap();
+            Capture::start(Mode::Merged, &log, LogLimit::End(10), &sender, |event| {
+                event
+            })
+            .unwrap();
         let Writers { mut out, err } = writers;
         // Much more than a pipe holds.
         out.write_all(&[b'x'; 1 << 20]).unwrap();
@@ -298,6 +334,38 @@ mod tests {
         assert_eq!(events, [Event::Full, Event::Ended]);
         capture.close();
         assert_eq!(std::fs::read(&log).unwrap(), [b'x'; 10]);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_log_that_begins_anew_keeps_the_last_one() {
+        let folder = folder("rotated");
+        let log = folder.join("1.log");
+        let (sender, events) = mpsc::channel();
+        let limit = LogLimit::Rotate(10);
+        let (writers, capture) =
+            Capture::start(Mode::Merged, &log, limit, &sender, |event| event).unwrap();
+        let Writers { mut out, err } = writers;
+        for n in 0..5 {
+            writeln!(out, "line {n}").unwrap();
+            // Until it was read, so that each line is a piece of its own.
+            let is_there = || {
+                std::fs::read_to_string(&log)
+                    .unwrap_or_default()
+                    .contains(&n.to_string())
+            };
+            while !is_there() {
+                thread::yield_now();
+            }
+        }
+        drop((out, err));
+        assert_eq!(events.recv(), Ok(Event::Ended));
+        capture.close();
+        let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+        assert_eq!(
+            (&*read(&older_log(&log)), &*read(&log)),
+            ("line 3\n", "line 4\n")
+        );
         std::fs::remove_dir_all(folder).unwrap();
     }
 }

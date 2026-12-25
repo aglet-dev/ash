@@ -22,9 +22,9 @@ test result: ok. 12 passed; 0 failed
       Failed: `ash log 12`
 ```
 
-- **The directory is always named.** `-C` takes the place of `cd DIR &&`, and the output
-  says where the command has run. Several `-C` run at the same time, and their outputs never
-  mix.
+- **The directory is always known.** `ash use DIR` holds for later calls, and `-C` for one. A
+  `cd` inside a command changes nothing for the next, and the output says where the command has
+  run. Several directories run at the same time, and their outputs never mix.
 - **Long output costs little.** Of a failure, the lines that look like errors are shown with
   what belongs to them, wherever they are. The whole output stays in a log, so nothing has to
   run twice.
@@ -33,12 +33,14 @@ test result: ok. 12 passed; 0 failed
 - **Command lines have one meaning.** `ash` reads `&&`, `|` and `>` by itself. What it does
   not know, it refuses instead of guessing.
 
-**Status: in development.** This is the first of six parts: `ash run`, `ash log` and `ash
-skills`. There is no release yet, and options may still change. [REQ.md](REQ.md) (in Chinese)
+**Status: in development.** The second of six parts is done: running commands, and sessions.
+Jobs in the background and scripts follow. There is no release yet, and options may still change. [REQ.md](REQ.md) (in Chinese)
 has the whole plan.
 
 **The only supported platform is macOS on Apple silicon (arm64).** The others come later.
-There is code for Linux and Windows, but nobody checks any more that it works.
+It is
+developed on Linux, where it works too, but nobody promises that. The code for Windows is not
+up to date and does not build.
 
 It is the third tool of [aglet.dev](https://aglet.dev), after
 [ard](https://github.com/aglet-dev/ard) (read) and [aed](https://github.com/aglet-dev/aed)
@@ -71,10 +73,11 @@ Run commands with `ash`, not `cd dir && ...`. Long output is folded around the
 errors it recognises, and the exit code is that of the command. Quote a command
 that has `&&`, `|` or `>`.
 
-  ash run -C api 'cargo build && cargo test'
+  ash use ./api
+  ash run 'cargo build && cargo test'
   ash run -C api -C web -- git status --short
 
-If lines are left out, read them with the `ash log` command that is printed,
+Run `ash end` when the task is done. If lines are left out, read them with the `ash log` command that is printed,
 instead of running it again. Run `ash --help` once to learn the rest.
 ````
 
@@ -111,12 +114,14 @@ backslash before a letter stays, so that `.\build.cmd` works.
 | Option | Meaning |
 | :-- | :-- |
 | `-C DIR` | Run in this directory, can be repeated |
+| `-s NAME`, `--all` | Run in the directory with this name, or in all that have one |
 | `--shell TEXT` | Let the shell of the system run this text |
 | `--timeout DURATION` | Limit such as `90s` or `10m`, 110 seconds by default, `0` for none |
 | `-j N` | Commands that run at the same time, 4 by default |
 | `--max-chars N` | Characters shown of one command, 8000 by default |
 | `--max-total-chars N` | Characters shown of all commands together, 24000 by default |
 | `--stdin` | Let the command read the input of `ash` |
+| `--session ID` | Use this session |
 | `--raw` | Print the output as it came |
 | `--json` | One JSON object |
 
@@ -128,8 +133,37 @@ backslash before a letter stays, so that `.\build.cmd` works.
 | 126, 127 | The program cannot be executed, or was not found |
 | 128 + N | Ended by signal N |
 
-These variables take the place of options: `ASH_TIMEOUT`, `ASH_CONCURRENCY`, `ASH_MAX_CHARS`
-and `ASH_MAX_TOTAL_CHARS`.
+These variables take the place of options: `ASH_SESSION`, `ASH_TIMEOUT`, `ASH_CONCURRENCY`,
+`ASH_MAX_CHARS` and `ASH_MAX_TOTAL_CHARS`.
+
+## Sessions
+
+```sh
+ash use ./api --env RUST_LOG=debug       # commands that follow run here
+ash run -- cargo test
+ash use -                                # back to the directory before
+ash bind web ./web                       # a name for a directory
+ash @web -- git status --short           # run there; ash @all for all names
+ash status                               # where am I, what runs, what ran last
+ash end                                  # end all processes, delete all logs
+```
+
+`ash` starts and ends with every call. What the calls share is in a small file for each
+session: the directory, the names, the numbers of runs. The session is that of `--session ID`
+or `ASH_SESSION`. Otherwise it is the session of Claude Code, and otherwise the Git worktree
+that you are in. Values of variables are kept there in plain text, but never printed.
+
+A session that nobody has used for 12 hours ends by itself. `ASH_SESSION_TTL` sets another
+time, or `off`. The next command that needs its directory then fails and says how to go on,
+instead of running somewhere else.
+
+If you write a program that runs agents, give each task its own session, and end it when the
+task is over or was interrupted:
+
+```sh
+export ASH_SESSION="task-$ID"            # before the agent starts
+ash end                                  # afterwards, whatever has happened
+```
 
 ## Logs
 
@@ -144,8 +178,7 @@ for 7 days, in a folder for temporary files that only you can read. The record n
 has the whole command, also variables such as `KEY=VALUE` before it, so do not write lasting
 secrets there.
 
-Runs are counted for each session. That is `ASH_SESSION` if it is set. Otherwise it is the
-session of Claude Code, and otherwise the Git worktree that you are in.
+Runs are counted for each session.
 
 Errors are found by [ard](https://github.com/aglet-dev/ard), with the rules of `ard read
 --log`. There is no common form for errors, so it can miss some. If it finds none in a failure,
@@ -154,16 +187,13 @@ Errors are found by [ard](https://github.com/aglet-dev/ard), with the rules of `
 ## What is ended, and what is not
 
 Each command runs under a small process of its own, the supervisor, which ends with it. After
-the time limit, all processes of the command are asked to end, and killed 2 seconds later. On
-Windows, they are ended at once.
+the time limit, all processes of the command are asked to end, and killed 2 seconds later.
 
 - If the command has ended but another process still holds its output, that one gets half a
   second, and is ended then.
 - A process that was put into the background with its output in a file goes on. `ash` says
-  so, with the command that ends it. On Windows, it is ended as well: it still holds the output of `ash`,
-  because processes inherit more there.
-- On Linux and macOS, a process that starts a session of its own, as daemons do, is out of
-  reach.
+  so, `ash status` lists it, and `ash end` or the end of the session by time ends it.
+- A process that starts a session of its own, as daemons do, is out of reach.
 
 ## Developing
 

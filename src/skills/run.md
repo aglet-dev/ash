@@ -41,9 +41,14 @@ Each `-C` is a target. All are checked before anything runs. They run at the sam
 most, and `-j 1` runs one after the other. The output comes in the order of the command
 line, never mixed. One failure does not stop the others.
 
+If `ash bind` has given directories names, `ash @api -- cargo test` runs in one of them with its
+variables, and `ash @all -- git status` in all. Options come before the command, as in `ash @api
+--timeout 5m 'npm ci && npm test'`. `-s api` does the same and can be mixed with `-C`.
+
 ## Output
 
-- Without `-C`, the command runs in the current directory.
+- Without `-C` or a name, the command runs in the directory that `ash use` has chosen, or
+  else in the current one. The first line has the whole path.
 - What fits in `--max-chars` is shown whole, without colours and progress bars.
 - Of a longer output, a success shows the last 20 lines. A failure shows the beginning, the
   end, and the lines in between that look like errors, with what belongs to them. If no line
@@ -53,7 +58,8 @@ line, never mixed. One failure does not stop the others.
   output, so it can go to a file or to another program.
 
 `exit=N` in the first line becomes `timeout`, `signal=SIGSEGV`, `spawn-error` (not found or
-not executable), `interrupted`, `output-limit` (more than 1 GB) or `lost`. With `--json`, it is
+not executable), `interrupted`, `stopped` (by `ash end`), `output-limit` (more than 1 GB) or
+`lost`. With `--json`, it is
 `status`, and each result has `run`, `dir`, `exit_code`, `output`, `truncated` and `log`.
 
 ## Time limit and what is left
@@ -67,10 +73,8 @@ ended after half a second. To keep a server running, send its output to a file:
 ash run --shell 'sleep 1 > server.log 2>&1 &'
 ```
 
-`ash` then prints the command that ends it, but does not end it by itself: run that command
-when you are done. On
-Windows this does not work, and such a process is ended too. A process that moves to a session
-of its own, as daemons do, cannot be ended by `ash` either.
+`ash status` lists it, and `ash end` ends it. A process that moves to a session of its own, as
+daemons do, is out of reach.
 
 ## Arguments and options
 
