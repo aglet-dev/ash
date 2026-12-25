@@ -197,7 +197,11 @@ fn nothing_runs_if_any_part_is_out_of_reach() {
         // The whole command, with its options
         let use_shell = "\na shell can run it: ash run -C b --shell ";
         let in_file = "\nto leave it running, send its output to a file: ash run -C b --shell ";
-        let hint = if found == "&" { in_file } else { use_shell };
+        let hint = match found {
+            "&" if cfg!(windows) => "; to run one after the other, write ';'",
+            "&" => in_file,
+            _ => use_shell,
+        };
         assert!(output.error.contains(hint), "{line}: {}", output.error);
         assert!(!workspace.path("b/ran").exists(), "{line}");
     }

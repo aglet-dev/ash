@@ -104,8 +104,11 @@ pub fn for_unknown(name: &str, rest: &[OsString], cli: &Command) -> Option<Strin
             ash(&["run"], rest),
         ),
         "start" | "bg" => {
-            let command = "ash run --shell 'PROGRAM > FILE 2>&1 &'".to_owned();
-            (later("'ash start'"), command)
+            let reason = later("'ash start'");
+            if cfg!(windows) {
+                return Some(format!("{reason}; so far, {NOTHING_STAYS}"));
+            }
+            (reason, "ash run --shell 'PROGRAM > FILE 2>&1 &'".to_owned())
         }
         "wait" => (
             later("'ash wait'"),
@@ -136,6 +139,10 @@ pub fn for_unknown(name: &str, rest: &[OsString], cli: &Command) -> Option<Strin
     }
     Some(message)
 }
+
+/// On Windows, a process in the background holds the output of `ash` even if it
+/// has another one, and so it is ended.
+const NOTHING_STAYS: &str = "nothing can go on after 'ash run' on Windows";
 
 const NOT_ALMQUIST: &str = "this ash runs commands for agents (aglet.dev), it is not the \
                             Almquist shell";
@@ -196,6 +203,9 @@ impl Call {
         }
         match &problem.kind {
             Kind::Malformed => problem.to_string(),
+            Kind::Unsupported if problem.found == "&" && cfg!(windows) => {
+                format!("{problem}\n{NOTHING_STAYS}; to run one after the other, write ';'")
+            }
             Kind::Unsupported if problem.found == "&" => format!(
                 "{problem}\nto leave it running, send its output to a file: {}",
                 self.with(&["--shell", &in_background(line)])

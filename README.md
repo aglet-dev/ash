@@ -157,7 +157,8 @@ Windows, they are ended at once.
 - If the command has ended but another process still holds its output, that one gets half a
   second, and is ended then.
 - A process that was put into the background with its output in a file goes on. `ash` names
-  its process group.
+  its process group. On Windows, it is ended as well: it still holds the output of `ash`,
+  because processes inherit more there.
 - On Linux and macOS, a process that starts a session of its own, as daemons do, is out of
   reach.
 
