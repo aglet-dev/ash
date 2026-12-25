@@ -2,6 +2,7 @@
 
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
+use std::net::TcpListener;
 use std::process::{Command, Stdio, exit};
 use std::time::Duration;
 use std::{env, thread};
@@ -101,6 +102,19 @@ fn main() {
                 sleep("5");
             }
             writeln!(out, "left").unwrap();
+        }
+        // A server that takes a while until it listens
+        ["serve", file, port, millis] => {
+            note(file);
+            writeln!(out, "starting").unwrap();
+            out.flush().unwrap();
+            sleep(millis);
+            let listener = TcpListener::bind(format!("127.0.0.1:{port}")).unwrap();
+            writeln!(out, "\u{1b}[32mlistening on {port}\u{1b}[0m").unwrap();
+            out.flush().unwrap();
+            for connection in listener.incoming() {
+                drop(connection);
+            }
         }
         ["touch", file] => drop(
             OpenOptions::new()

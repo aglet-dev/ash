@@ -1,5 +1,6 @@
 //! Core library of `ash`. The CLI is a thin layer over these modules.
 
+pub mod background;
 pub mod capture;
 pub mod cleanup;
 pub mod client;

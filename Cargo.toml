@@ -15,6 +15,8 @@ exclude = ["vendor"]
 # Only the folding of logs is used, which needs no grammar and no PDF.
 ard = { path = "vendor/ard", default-features = false }
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
+# The same as in ard.
+regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

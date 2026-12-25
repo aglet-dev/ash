@@ -8,6 +8,7 @@ use std::io::{self, Read, Write};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::background::Ready;
 use crate::capture::Mode;
 use crate::cmdline::Script;
 use crate::process::{self, Identity};
@@ -65,6 +66,9 @@ pub struct Job {
     pub log: Text,
     pub record: Text,
     pub log_limit: LogLimit,
+    /// Only for `ash start`: when it is ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready: Option<Ready>,
 }
 
 /// What happens when the log has so many bytes.

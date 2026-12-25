@@ -5,12 +5,15 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
-use crate::fold::{self, Body, Kind, plural};
+use crate::fold::{self, Body, Keep, Kind, plural};
+use crate::model::exit;
 use crate::protocol::{Job, Masked, Outcome, Status};
 use crate::text::{ash, ash_words};
 
 /// A longer note is cut, such as one with a whole command line.
 const MAX_NOTE: usize = 600;
+/// Lines shown of a command that still runs.
+pub const RUNNING_LINES: usize = 20;
 /// Failed targets that the summary names.
 const MAX_NAMED: usize = 20;
 
@@ -40,19 +43,34 @@ pub struct Budget {
 }
 
 /// The exit code of the call: that of the first target in the order of the
-/// command line that has not succeeded.
+/// command line that has failed. If none has, but some still run, that is no
+/// success yet.
 pub fn exit_code(targets: &[Target], signal: Option<i32>) -> i32 {
-    let failed = targets.iter().find(|target| !target.outcome.is_ok());
-    failed.map_or(0, |target| code(&target.outcome, signal))
+    match targets
+        .iter()
+        .find(|target| target.standing() == Standing::Failed)
+    {
+        Some(failed) => code(&failed.outcome, signal),
+        None if targets.iter().any(Target::is_open) => exit::RUNNING,
+        None => 0,
+    }
 }
 
 fn code(outcome: &Outcome, signal: Option<i32>) -> i32 {
-    use crate::model::exit;
     match (outcome.status, outcome.exit_code, signal) {
         (Status::Interrupted, _, Some(signal)) => exit::SIGNAL_BASE + signal,
         (_, Some(code), _) => code,
         _ => exit::FAILURE,
     }
+}
+
+/// How a target counts for the call as a whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    Ok,
+    Failed,
+    /// Still runs, or waits for its turn.
+    Open,
 }
 
 // ----- Text -----
@@ -72,17 +90,34 @@ impl Target {
         }
     }
 
-    /// `[api] #12 /repo/api exit=101 (3.2s)`
+    pub fn is_open(&self) -> bool {
+        self.outcome.status.is_open()
+    }
+
+    pub fn standing(&self) -> Standing {
+        match self.outcome.is_ok() {
+            _ if self.is_open() => Standing::Open,
+            true => Standing::Ok,
+            false => Standing::Failed,
+        }
+    }
+
+    /// `[api] #12 /repo/api exit=101 (3.2s)`, and `[api] #12 /repo/api DETACHED
+    /// -> job: api-build-7f3a (running 15.0s)` if this call has left it.
     pub fn header(&self) -> String {
         let Self {
             run, label, dir, ..
         } = self;
-        let end = self.end();
-        let took = match self.outcome.status {
-            Status::Queued | Status::Lost => String::new(),
-            _ => format!(" ({})", duration(self.outcome.duration_ms)),
+        let time = duration(self.outcome.duration_ms);
+        let job = self.job.as_deref().unwrap_or_default();
+        let end = match self.outcome.status {
+            Status::Detached => format!("DETACHED -> job: {job} (running {time})"),
+            Status::Queued if !job.is_empty() => format!("QUEUED -> job: {job}"),
+            Status::Queued | Status::Lost => self.end(),
+            Status::Running if !job.is_empty() => format!("running ({time}) job: {job}"),
+            _ => format!("{} ({time})", self.end()),
         };
-        format!("[{label}] #{run} {dir} {end}{took}")
+        format!("[{label}] #{run} {dir} {end}")
     }
 
     /// `exit=101`, or what took its place.
@@ -125,10 +160,11 @@ impl Target {
         for left in &self.outcome.left {
             let count = plural(left.members.len(), "process");
             notes.push(format!(
-                "left running in the background: {count} (group {}); to end everything that this \
-                 session has started: {}",
+                "left running in the background: {count} (group {}); to end: {}; next time, \
+                 {} keeps the output too",
                 left.group,
-                ash("end")
+                ash(&format!("stop {}", self.run)),
+                ash("start NAME")
             ));
         }
         let cut = |note: String| ard::budget::elide_middle(&note, MAX_NOTE).replace('\n', " ");
@@ -154,6 +190,9 @@ impl Target {
 
     /// Header, output and notes in at most `max` characters.
     pub fn render(&self, max: usize) -> io::Result<String> {
+        if self.is_open() {
+            return self.render_open(max, true);
+        }
         let header = self.head();
         let mut notes = String::new();
         for note in self.notes() {
@@ -179,6 +218,56 @@ impl Target {
             return Ok(self.smallest(max));
         }
         Ok(text)
+    }
+
+    /// The same for a command that still runs: its last lines. Without
+    /// `has_hints`, somebody else says how to go on.
+    pub fn render_open(&self, max: usize, has_hints: bool) -> io::Result<String> {
+        let mut head = self.head();
+        for note in self.notes() {
+            head += &format!("[ash] {note}\n");
+        }
+        let hints = if has_hints {
+            self.open_hints()
+        } else {
+            String::new()
+        };
+        let used = chars_of(&head) + chars_of(&hints);
+        if used > max {
+            return Ok(self.smallest(max));
+        }
+        let body = self.last_lines(max - used)?;
+        Ok(head + &body.text + &hints)
+    }
+
+    /// The last lines of a log that still grows.
+    fn last_lines(&self, max: usize) -> io::Result<Body> {
+        let total = fold::count_lines(&self.log)?;
+        let start = total.saturating_sub(RUNNING_LINES) + 1;
+        let mut body = fold::part(&self.log, (start, total), Keep::End, max)?;
+        match body.gaps.first_mut() {
+            Some(gap) => gap.0 = 1,
+            None if start > 1 => body.gaps.push((1, start - 1)),
+            None => {}
+        }
+        body.is_truncated |= !body.gaps.is_empty();
+        Ok(body)
+    }
+
+    /// How to go on with a command that still runs.
+    pub fn open_hints(&self) -> String {
+        let name = match &self.job {
+            Some(job) => job.clone(),
+            None => self.run.to_string(),
+        };
+        let what = match self.outcome.status {
+            Status::Queued => "Command waits for its turn in the background.",
+            _ => "Command still running in background.",
+        };
+        let logs = ash(&format!("log {name} --tail 30"));
+        let wait = ash(&format!("wait {name} --timeout 60s"));
+        let stop = ash(&format!("stop {name}"));
+        format!("[ash] {what}\n      Logs: `{logs}`\n      Wait: `{wait}`\n      Stop: `{stop}`\n")
     }
 
     /// Only the header and where to find the rest.
@@ -263,9 +352,14 @@ pub fn text(targets: &[Target], budget: Budget) -> io::Result<String> {
     let summary = summary(targets, budget.total);
     // An empty line follows each target.
     let room = budget.total.saturating_sub(summary.chars().count());
+    // The summary says how to go on with those that still run.
+    let render = |target: &Target, max| match target.is_open() {
+        true => target.render_open(max, false),
+        false => target.render(max),
+    };
     let wanted: Vec<String> = targets
         .iter()
-        .map(|target| target.render(budget.target))
+        .map(|target| render(target, budget.target))
         .collect::<io::Result<_>>()?;
     let chars: Vec<usize> = wanted.iter().map(|text| chars_of(text)).collect();
     if chars.iter().sum::<usize>() + targets.len() <= room {
@@ -278,8 +372,7 @@ pub fn text(targets: &[Target], budget: Budget) -> io::Result<String> {
         .zip(&chars)
         .map(|(target, chars)| chars_of(&target.smallest(budget.target)).min(*chars))
         .collect();
-    let is_ok = |index: &usize| targets[*index].outcome.is_ok();
-    let (ok, failed): (Vec<usize>, Vec<usize>) = (0..targets.len()).partition(is_ok);
+    let groups = by_standing(targets);
     // First a place for each, and then the output of those that have failed. If
     // there are too many, there has to be room to say so.
     let unlisted = |count| format!("[ash] {} not listed\n\n", plural(count, "target"));
@@ -291,12 +384,12 @@ pub fn text(targets: &[Target], budget: Budget) -> io::Result<String> {
     };
     let mut left = room.saturating_sub(reserved);
     let mut shares = vec![0; targets.len()];
-    for index in failed.iter().chain(&ok) {
+    for index in groups.iter().flatten() {
         if let Some(rest) = left.checked_sub(least[*index] + 1) {
             (left, shares[*index]) = (rest, least[*index]);
         }
     }
-    for group in [&failed, &ok] {
+    for group in &groups {
         let listed: Vec<usize> = group
             .iter()
             .copied()
@@ -313,7 +406,7 @@ pub fn text(targets: &[Target], budget: Budget) -> io::Result<String> {
         }
         out += &match chars_of(&text) <= share {
             true => text,
-            false => targets[index].render(share)?,
+            false => render(&targets[index], share)?,
         };
         out.push('\n');
     }
@@ -322,6 +415,17 @@ pub fn text(targets: &[Target], budget: Budget) -> io::Result<String> {
         out += &unlisted(count);
     }
     Ok(out + &summary)
+}
+
+/// The indices of those that have failed, then of those that still run, and then
+/// of the others.
+fn by_standing(targets: &[Target]) -> [Vec<usize>; 3] {
+    [Standing::Failed, Standing::Open, Standing::Ok].map(|standing| {
+        let indices = 0..targets.len();
+        indices
+            .filter(|index| targets[*index].standing() == standing)
+            .collect()
+    })
 }
 
 /// Gives each target the same, but none more than it wants.
@@ -338,38 +442,70 @@ fn share_out(group: &[usize], wanted: &[usize], shares: &mut [usize], left: &mut
 }
 
 /// ```text
-/// [ash] 3 targets: 1 ok, 2 failed (api, web)
-///       Failed: `ash log 12`, `ash log 13`
+/// [ash] 4 targets: 1 ok, 1 failed (api), 2 in background (web, worker)
+///       Failed: `ash log 12`
+///       Wait:   `ash wait 13 14`
 /// ```
 pub fn summary(targets: &[Target], max: usize) -> String {
-    let failed: Vec<&Target> = targets
-        .iter()
-        .filter(|target| !target.outcome.is_ok())
-        .collect();
-    let ok = targets.len() - failed.len();
-    let mut out = format!("[ash] {} targets: {ok} ok", targets.len());
-    if failed.is_empty() {
-        return out + "\n";
+    let of = |standing| -> Vec<&Target> {
+        let targets = targets.iter();
+        targets
+            .filter(|target| target.standing() == standing)
+            .collect()
+    };
+    let (failed, open) = (of(Standing::Failed), of(Standing::Open));
+    let ok = targets.len() - failed.len() - open.len();
+    let count = |targets: &[&Target], what: &str, has_names: bool| {
+        if targets.is_empty() {
+            return String::new();
+        }
+        let names = targets.iter().take(MAX_NAMED).map(|target| &*target.label);
+        let names = names.collect::<Vec<_>>().join(", ");
+        let names = match has_names {
+            true => format!(" ({names}{})", more(targets)),
+            false => String::new(),
+        };
+        format!(", {} {what}{names}", targets.len())
+    };
+    let first = |has_names| {
+        let failed = count(&failed, "failed", has_names);
+        let open = count(&open, "in background", has_names);
+        format!("[ash] {} targets: {ok} ok{failed}{open}\n", targets.len())
+    };
+    // Nobody could go on without this line.
+    let wait = match open.is_empty() {
+        true => String::new(),
+        false => format!("      Wait:   `{}`\n", wait_words(&open).join(" ")),
+    };
+    let logs = failed.iter().take(MAX_NAMED);
+    let logs = logs.map(|target| format!("`{}`", ash(&format!("log {}", target.run))));
+    let logs = match failed.is_empty() {
+        true => String::new(),
+        false => {
+            let logs = logs.collect::<Vec<_>>().join(", ");
+            format!("      Failed: {logs}{}\n", more(&failed))
+        }
+    };
+    let whole = first(true) + &logs + &wait;
+    if chars_of(&whole) <= max / 2 {
+        whole
+    } else {
+        first(false) + &wait
     }
-    out += &format!(", {} failed", failed.len());
-    let short = out.clone() + "\n";
-    let named = &failed[..failed.len().min(MAX_NAMED)];
-    let more = match failed.len() - named.len() {
+}
+
+fn more(targets: &[&Target]) -> String {
+    match targets.len().saturating_sub(MAX_NAMED) {
         0 => String::new(),
         more => format!(" and {more} more"),
-    };
-    let names: Vec<&str> = named.iter().map(|target| &*target.label).collect();
-    let logs = named
-        .iter()
-        .map(|target| format!("`{}`", ash(&format!("log {}", target.run))));
-    let logs: Vec<String> = logs.collect();
-    out += &format!(" ({}{more})\n", names.join(", "));
-    out += &format!("      Failed: {}{more}\n", logs.join(", "));
-    if out.chars().count() <= max / 2 {
-        out
-    } else {
-        short
     }
+}
+
+/// `ash wait 13 14`
+fn wait_words(open: &[&Target]) -> Vec<String> {
+    let runs = open.iter().map(|target| target.run.to_string());
+    let words = ash_words().into_iter().chain(["wait".to_owned()]);
+    words.chain(runs).collect()
 }
 
 /// `slots: api /repo/api | web /repo/web`, with as many items as fit into `max`
@@ -442,31 +578,35 @@ pub fn json(
     budget: Budget,
     signal: Option<i32>,
 ) -> io::Result<(RunData, bool, Option<Vec<String>>)> {
+    let render = |target: &Target, max| match target.is_open() {
+        true => target.last_lines(max),
+        false => fold::fold(&target.log, target.kind(), max),
+    };
     let mut bodies = Vec::new();
     for target in targets {
-        bodies.push(fold::fold(&target.log, target.kind(), budget.target)?);
+        bodies.push(render(target, budget.target)?);
     }
     let wanted: Vec<usize> = bodies
         .iter()
         .map(|body| body.text.chars().count())
         .collect();
     if wanted.iter().sum::<usize>() > budget.total {
-        let is_ok = |index: &usize| targets[*index].outcome.is_ok();
-        let (ok, failed): (Vec<usize>, Vec<usize>) = (0..targets.len()).partition(is_ok);
         let (mut shares, mut left) = (vec![0; targets.len()], budget.total);
-        share_out(&failed, &wanted, &mut shares, &mut left);
-        share_out(&ok, &wanted, &mut shares, &mut left);
+        for group in by_standing(targets) {
+            share_out(&group, &wanted, &mut shares, &mut left);
+        }
         for (index, body) in bodies.iter_mut().enumerate() {
             if shares[index] < wanted[index] {
-                let target = &targets[index];
-                *body = fold::fold(&target.log, target.kind(), shares[index])?;
+                *body = render(&targets[index], shares[index])?;
             }
         }
     }
     let cut: Vec<usize> = (0..bodies.len())
         .filter(|index| bodies[*index].is_truncated)
         .collect();
+    let open: Vec<&Target> = targets.iter().filter(|target| target.is_open()).collect();
     let next = match cut[..] {
+        _ if !open.is_empty() => Some(wait_words(&open)),
         [index] => Some(next(targets[index].run, &bodies[index])),
         _ => None,
     };

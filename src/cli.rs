@@ -7,10 +7,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use ash::cmdline::assignment;
-use ash::config::{parse_duration, parse_limit};
+use ash::config::{parse_duration, parse_limit, parse_switch};
 use ash::jobs::Which;
 use ash::model::Error;
-use ash::session::is_name;
+use ash::session::{Id, is_name};
 use ash::targets::{Aim, Env};
 use ash::text::Text;
 use clap::{Arg, ArgMatches, Command, CommandFactory, Parser};
@@ -52,11 +52,27 @@ pub enum Subcommand {
     /// Print the log of a run
     #[command(override_usage = "ash log [OPTIONS] [RUN][:START-END]")]
     Log(LogArgs),
+    /// Start a command that goes on in the background, such as a server
+    #[command(
+        override_usage = "ash start [OPTIONS] NAME -- PROGRAM [ARGUMENT]...\nash start [OPTIONS] NAME 'COMMAND LINE'\nash start [OPTIONS] NAME --shell 'TEXT'"
+    )]
+    Start(StartArgs),
+    /// Wait until commands in the background have ended
+    #[command(override_usage = "ash wait [OPTIONS] JOB...")]
+    Wait(WaitArgs),
+    /// Stop commands in the background
+    #[command(override_usage = "ash stop [OPTIONS] JOB...\nash stop [OPTIONS] --all")]
+    Stop(StopArgs),
     /// Choose the directory for the commands that follow
     #[command(override_usage = "ash use [OPTIONS] DIR\nash use [OPTIONS] @NAME\nash use -")]
     Use(UseArgs),
     /// Show the directory, the names and the last runs of the session
-    Status,
+    #[command(override_usage = "ash status [OPTIONS] [JOB]")]
+    Status {
+        /// Show only this job or run, by its name or number
+        #[arg(value_parser = Id::parse)]
+        job: Option<Id>,
+    },
     /// Give a directory a name
     #[command(override_usage = "ash bind [OPTIONS] NAME DIR")]
     Bind(BindArgs),
@@ -87,7 +103,10 @@ impl Subcommand {
             Self::Run(_) => "run",
             Self::Log(_) => "log",
             Self::Use(_) => "use",
-            Self::Status => "status",
+            Self::Start(_) => "start",
+            Self::Wait(_) => "wait",
+            Self::Stop(_) => "stop",
+            Self::Status { .. } => "status",
             Self::Bind(_) => "bind",
             Self::Unbind { .. } => "unbind",
             Self::End { .. } => "end",
@@ -149,8 +168,14 @@ pub struct RunArgs {
     #[arg(long, value_name = "TEXT", conflicts_with = "command")]
     pub shell: Option<OsString>,
 
+    /// Leave commands that still run after this time to go on in the background,
+    /// or never with `off` [env: ASH_DETACH_AFTER] [default: 15s]
+    #[arg(long, value_name = "DURATION", value_parser = parse_switch)]
+    pub detach_after: Option<Duration>,
+
     /// End the command after this time, such as 90s, 10m or 1h, and never with 0
-    /// [env: ASH_TIMEOUT] [default: 110s]
+    /// [env: ASH_JOB_TIMEOUT] [default: 30m]. With `--detach-after off` [env:
+    /// ASH_TIMEOUT] [default: 110s]
     #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
     pub timeout: Option<Duration>,
 
@@ -163,7 +188,8 @@ pub struct RunArgs {
     #[arg(long, value_name = "N", value_parser = parse_limit)]
     pub max_total_chars: Option<NonZeroUsize>,
 
-    /// Let the command read the standard input of ash, in one directory only
+    /// Let the command read the standard input of ash, in one directory only and
+    /// without the background
     #[arg(long)]
     pub stdin: bool,
 
@@ -173,9 +199,82 @@ pub struct RunArgs {
 }
 
 #[derive(clap::Args)]
+pub struct StartArgs {
+    /// Stands for the job from now on, as in `ash stop NAME`
+    #[arg(value_parser = parse_job)]
+    pub name: Option<String>,
+
+    /// The command, in the same forms as for `ash run`
+    #[arg(value_name = "COMMAND")]
+    pub command: Vec<OsString>,
+
+    /// Run in this directory [default: the one that `ash use` has chosen, or
+    /// else the current one]
+    #[arg(short = 'C', value_name = "DIR")]
+    pub dir: Option<PathBuf>,
+
+    /// Run in the directory with this name
+    #[arg(short = 's', value_name = "SLOT", value_parser = parse_slot, conflicts_with = "dir")]
+    pub slot: Option<String>,
+
+    /// Let the shell of the system run this text
+    #[arg(long, value_name = "TEXT", conflicts_with = "command")]
+    pub shell: Option<OsString>,
+
+    /// Return when this port on this machine accepts connections
+    #[arg(long, value_name = "PORT", value_parser = clap::value_parser!(u16).range(1..))]
+    pub wait_port: Option<u16>,
+
+    /// Return when a line of the output matches this regular expression
+    #[arg(long, value_name = "REGEX")]
+    pub wait_pattern: Option<String>,
+
+    /// Return after this time even if it is not ready, which then goes on
+    /// [default: 30s]
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+    pub wait_timeout: Option<Duration>,
+}
+
+#[derive(clap::Args)]
+pub struct WaitArgs {
+    /// Names or numbers, as in `ash wait api-build-7f3a 13`
+    #[arg(value_name = "JOB", value_parser = Id::parse)]
+    pub jobs: Vec<Id>,
+
+    /// Return after this time even if they still run, and never with 0 [default:
+    /// 110s]
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+    pub timeout: Option<Duration>,
+
+    /// Characters shown of all commands together [env: ASH_MAX_TOTAL_CHARS]
+    /// [default: 24000]
+    #[arg(long, value_name = "N", value_parser = parse_limit)]
+    pub max_total_chars: Option<NonZeroUsize>,
+
+    /// Print the whole output as it came, with colours and without a limit
+    #[arg(long, conflicts_with = "json")]
+    pub raw: bool,
+}
+
+#[derive(clap::Args)]
+pub struct StopArgs {
+    /// Names or numbers, as in `ash stop api-srv 13`
+    #[arg(value_name = "JOB", value_parser = Id::parse)]
+    pub jobs: Vec<Id>,
+
+    /// Stop everything that runs in the background
+    #[arg(long, conflicts_with = "jobs")]
+    pub all: bool,
+
+    /// Time to clean up before it is killed [default: 5s]
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+    pub grace: Option<Duration>,
+}
+
+#[derive(clap::Args)]
 pub struct LogArgs {
-    /// The number of the run, and the lines to print, as in 12, 12:22-240 or
-    /// :22-240 [default: the latest run]
+    /// The number of the run or the name of the job, and the lines to print, as in
+    /// 12, api-srv, 12:22-240 or :22-240 [default: the latest run]
     #[arg(value_name = "RUN", value_parser = Which::parse)]
     pub which: Option<Which>,
 
@@ -290,12 +389,25 @@ pub fn replace_slot(args: Vec<OsString>) -> Vec<OsString> {
     args
 }
 
+fn parse_job(name: &str) -> Result<String, String> {
+    match is_name(name) {
+        true => Ok(name.to_owned()),
+        false => Err(
+            "a job needs a name first, of lowercase letters, digits, '-' and '_', as in: ash \
+             start api-srv -- npm run dev"
+                .to_owned(),
+        ),
+    }
+}
+
 /// Where the command starts that `ash` is to run. Everything from there on is
 /// not for `ash`, not even `--help`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Given {
-    /// Index of `run`.
-    pub run: usize,
+    /// Index of `run` or `start`.
+    pub verb: usize,
+    /// Index of the name of the job, after `start`.
+    pub name: Option<usize>,
     /// Index of the first word of the command.
     pub start: usize,
     pub has_dashes: bool,
@@ -304,18 +416,28 @@ pub struct Given {
 /// Finds it with the options that `clap` knows. `None` if this is another
 /// command, or if an option is unknown, which `clap` then reports.
 pub fn given_command(cli: &Command, args: &[OsString]) -> Option<Given> {
-    let run = cli.find_subcommand("run")?;
-    let known: Vec<&Arg> = run.get_arguments().collect();
-    let mut found = None;
-    let mut index = 1;
+    let verb = command_index(args)?;
+    let is_start = match args[verb].to_str()? {
+        "run" => false,
+        "start" => true,
+        _ => return None,
+    };
+    let command = cli.find_subcommand(&args[verb])?;
+    let known: Vec<&Arg> = command.get_arguments().collect();
+    let mut name = None;
+    let mut index = verb + 1;
+    let given = |name, start, has_dashes| {
+        Some(Given {
+            verb,
+            name,
+            start,
+            has_dashes,
+        })
+    };
     while let Some(arg) = args.get(index) {
         let text = arg.to_string_lossy();
         if text == "--" {
-            return found.map(|run| Given {
-                run,
-                start: index + 1,
-                has_dashes: true,
-            });
+            return given(name, index + 1, true);
         }
         let takes_value = |arg: &Arg| arg.get_action().takes_values();
         if let Some(long) = text.strip_prefix("--") {
@@ -327,18 +449,11 @@ pub fn given_command(cli: &Command, args: &[OsString]) -> Option<Given> {
             let option = known.iter().find(|arg| arg.get_short() == Some(short))?;
             let has_value = text.chars().count() > 2;
             index += 1 + usize::from(takes_value(option) && !has_value);
-        } else if found.is_none() {
-            if text != "run" {
-                return None;
-            }
-            found = Some(index);
+        } else if is_start && name.is_none() {
+            name = Some(index);
             index += 1;
         } else {
-            return found.map(|run| Given {
-                run,
-                start: index,
-                has_dashes: false,
-            });
+            return given(name, index, false);
         }
     }
     None

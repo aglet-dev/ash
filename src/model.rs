@@ -9,6 +9,8 @@ pub const SCHEMA_VERSION: u32 = 1;
 
 /// Exit codes that `ash` gives by itself. Any other is that of a command.
 pub mod exit {
+    /// A command still runs in the background.
+    pub const RUNNING: i32 = 75;
     pub const TIMEOUT: i32 = 124;
     /// `ash` itself failed, or refused to run.
     pub const FAILURE: i32 = 125;
@@ -39,6 +41,8 @@ pub enum ErrorCode {
     NotFound,
     /// A job with this name still runs.
     Running,
+    /// Another program has the port that a job is to listen on.
+    Port,
     Io,
 }
 

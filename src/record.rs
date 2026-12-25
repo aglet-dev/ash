@@ -38,37 +38,43 @@ impl Record {
         }
     }
 
+    /// Reads a record, with how the run stands at this moment. Nobody writes the
+    /// end of a run whose supervisor was killed.
     pub fn load(path: &Path) -> Option<Self> {
-        serde_json::from_slice(&fs::read(path).ok()?).ok()
+        let read = || -> Option<Self> { serde_json::from_slice(&fs::read(path).ok()?).ok() };
+        let is_open = |record: &Self| record.outcome.status.is_open();
+        let record = read()?;
+        if !is_open(&record) || process::is_running(record.supervisor) {
+            return Some(record);
+        }
+        // It may have written the end after the first look, and gone then.
+        let mut record = read()?;
+        if is_open(&record) {
+            record.outcome.status = Status::Lost;
+        }
+        Some(record)
     }
 
     pub fn save(&self) -> io::Result<()> {
         replace(self.job.record.as_path(), &serde_json::to_vec(self)?)
     }
 
-    /// How the run stands now. Nobody writes the end of a run whose supervisor
-    /// was killed.
+    /// The result, or the time that it has taken so far.
     pub fn now(&self) -> Outcome {
         let mut outcome = self.outcome.clone();
-        if !outcome.status.is_open() {
-            return outcome;
-        }
-        if !process::is_running(self.supervisor) {
-            outcome.status = Status::Lost;
-        } else if outcome.status == Status::Running {
+        if outcome.status == Status::Running {
             outcome.duration_ms = now_ms().saturating_sub(self.started_at);
         }
         outcome
     }
 
     pub fn is_open(&self) -> bool {
-        self.now().status.is_open()
+        self.outcome.status.is_open()
     }
 
     /// Whether it has ended by itself or at its limit, and not well.
     pub fn has_failed(&self) -> bool {
-        let status = self.outcome.status;
-        !self.outcome.is_ok() && !status.is_open() && status != Status::Stopped
+        !self.outcome.is_ok() && !self.is_open() && self.outcome.status != Status::Stopped
     }
 
     /// What to call it: the name of a job, or its number.
@@ -77,14 +83,23 @@ impl Record {
             run, name, place, ..
         } = &self.job;
         match name {
-            Some(name) => name.clone(),
+            Some(name) => format!("{name} #{run}"),
             None => format!("#{run} {}", place.label),
         }
     }
 
-    /// Processes that go on although the command has ended.
-    pub fn left(&self) -> impl Iterator<Item = &Left> {
-        self.outcome.left.iter().filter(|left| left.is_running())
+    /// Processes that go on although the command has ended, or although nobody
+    /// looks after it any more.
+    pub fn left(&self) -> Vec<Left> {
+        let mut left = self.outcome.left.clone();
+        if self.outcome.status == Status::Lost {
+            left.extend(self.groups.iter().map(|leader| Left {
+                group: leader.pid,
+                members: vec![*leader],
+            }));
+        }
+        left.retain(Left::is_running);
+        left
     }
 }
 

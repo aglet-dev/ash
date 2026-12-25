@@ -58,23 +58,39 @@ variables, and `ash @all -- git status` in all. Options come before the command,
   output, so it can go to a file or to another program.
 
 `exit=N` in the first line becomes `timeout`, `signal=SIGSEGV`, `spawn-error` (not found or
-not executable), `interrupted`, `stopped` (by `ash end`), `output-limit` (more than 1 GB) or
+not executable), `interrupted`, `stopped` (by `ash stop` or `ash
+end`), `output-limit` (more than 1 GB) or
 `lost`. With `--json`, it is
 `status`, and each result has `run`, `dir`, `exit_code`, `output`, `truncated` and `log`.
 
-## Time limit and what is left
+## Commands that take long
 
-After `--timeout`, 110 seconds by default, the command and everything it has started is
-ended, and what it has printed so far is shown. The same happens if `ash` is interrupted.
-When a command has ended, processes that it leaves behind and that still hold its output are
-ended after half a second. To keep a server running, send its output to a file:
-
-```sh
-ash run --shell 'sleep 1 > server.log 2>&1 &'
+```text
+[api] #12 /repo/api DETACHED -> job: api-build-7f3a (running 15.0s)
+   Compiling serde v1.0.215
+[ash] Command still running in background.
+      Wait: `ash wait api-build-7f3a --timeout 60s`
 ```
 
-`ash status` lists it, and `ash end` ends it. A process that moves to a session of its own, as
-daemons do, is out of reach.
+15 seconds after the call, `ash` returns with exit code 75, and what still runs goes on as if
+nothing had happened. `ash wait 12` prints the result as `ash run` would have done, and `ash
+stop 12` ends it. With several directories, those that have ended are shown as usual, and the
+last lines name both the failures and the `ash wait` command. If one has failed, the exit code
+is that of the failure and not 75.
+
+- `--detach-after 60s` waits longer, and `--detach-after off` until the end.
+- `--timeout` is the limit after which a command is ended, also in the background: 30 minutes,
+  or 110 seconds with `--detach-after off`.
+- For something that has no end, such as a server, use `ash start`.
+
+## What is left
+
+At the time limit, and if `ash` is interrupted, the command and everything it has started is
+ended, and what it has printed so far is shown. When a command has ended by itself, processes
+that it leaves behind and that still hold its output are ended after half a second. If their
+output goes to a file, they go on: `ash` says so, `ash status` lists them, and `ash stop 12` or
+`ash end` ends them. A process that moves to a session of its own, as daemons do, is out of
+reach.
 
 ## Arguments and options
 

@@ -4,8 +4,9 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
-use ash::cmdline::{Problem, Script};
+use ash::cmdline::Script;
 use ash::config::{Config, Overrides};
 use ash::jobs::{self, variable};
 use ash::model::{Envelope, Error, ErrorCode};
@@ -22,13 +23,23 @@ use crate::hints;
 pub fn run(
     context: &Context,
     args: RunArgs,
-    has_dashes: bool,
     call: &hints::Call,
+    called_at: Instant,
 ) -> Result<Response, Error> {
+    // What reads the input of `ash` cannot go on without it.
+    let detach_after = match (args.stdin, args.detach_after) {
+        (true, Some(time)) if !time.is_zero() => {
+            let message = "a command with --stdin cannot go on in the background";
+            return Err(Error::usage(message));
+        }
+        (true, _) => Some(Duration::ZERO),
+        (false, given) => given,
+    };
     let config = Config::resolve(
         &Overrides {
             max_total_chars: args.max_total_chars,
             concurrency: args.concurrency,
+            detach_after,
             timeout: args.timeout,
             ..context.limits.clone()
         },
@@ -37,12 +48,9 @@ pub fn run(
     let words: Vec<Text> = args.command.into_iter().map(Text).collect();
     let aims = args.targets.aims;
     let session = context.session()?;
-    let explain = |problem: &Problem, line: &str| {
-        let dirs = given_dirs(&aims, &session, context);
-        call.explain(problem, line, &dirs)
-    };
-    let script = script(&words, args.shell, has_dashes, explain)?;
-    let places = targets::resolve(&aims, &session.state()?, &context.current)?;
+    let script = script(context, &session, &aims, &words, args.shell, call)?;
+    let state = session.state()?;
+    let places = targets::resolve(&aims, &state, &context.current)?;
     if args.stdin && places.len() > 1 {
         return Err(Error::usage("--stdin works with one directory only"));
     }
@@ -50,30 +58,41 @@ pub fn run(
         places,
         script,
         takes_stdin: args.stdin,
+        called_at,
     };
-    let mut result = jobs::run(request, &session, &config)?;
-    call.add_notes(&mut result.targets, &words, has_dashes);
+    let mut result = jobs::run(request, &session, &state, &config)?;
+    call.add_notes(&mut result.targets, &words);
+    show(context, "run", &result, &config, args.raw)
+}
 
-    let exit = output::exit_code(&result.targets, result.signal);
+/// Prints what has come of some commands, with their exit code.
+pub fn show(
+    context: &Context,
+    command: &'static str,
+    call: &jobs::Call,
+    config: &Config,
+    is_raw: bool,
+) -> Result<Response, Error> {
+    let targets = &call.targets[..];
+    let exit = output::exit_code(targets, call.signal);
     let budget = Budget {
         target: config.max_chars,
         total: config.max_total_chars,
     };
     let failed = |error: io::Error| Error::io(format!("cannot read a log: {error}"));
-    if args.raw {
-        return print_raw(&result.targets, exit).map_err(failed);
+    if is_raw {
+        return print_raw(targets, exit).map_err(failed);
     }
     if context.is_json {
-        let (data, truncated, next) =
-            output::json(&result.targets, budget, result.signal).map_err(failed)?;
+        let (data, truncated, next) = output::json(targets, budget, call.signal).map_err(failed)?;
         let envelope = Envelope {
             truncated,
             next,
-            ..Envelope::new("run", exit == 0, data)
+            ..Envelope::new(command, exit == 0, data)
         };
         return Ok(Response::json(&envelope, exit));
     }
-    let text = output::text(&result.targets, budget).map_err(failed)?;
+    let text = output::text(targets, budget).map_err(failed)?;
     Ok(Response {
         exit,
         ..Response::said(text)
@@ -81,25 +100,31 @@ pub fn run(
 }
 
 /// What a run has to execute, from one of the three ways to write it.
-fn script(
+pub fn script(
+    context: &Context,
+    session: &Session,
+    aims: &[Aim],
     words: &[Text],
     shell: Option<OsString>,
-    has_dashes: bool,
-    explain: impl Fn(&Problem, &str) -> String,
+    call: &hints::Call,
 ) -> Result<Script, Error> {
     if let Some(text) = shell {
         return Ok(Script::from_shell(&Text(text)));
     }
     if let [line] = words
-        && !has_dashes
+        && !call.has_dashes
     {
         let line = line.0.to_str();
         let line = line.ok_or_else(|| Error::usage("the command line is not valid Unicode"))?;
-        return Script::parse(line)
-            .map_err(|problem| Error::new(ErrorCode::UnsupportedSyntax, explain(&problem, line)));
+        return Script::parse(line).map_err(|problem| {
+            let dirs = given_dirs(aims, session, context);
+            let message = call.explain(&problem, line, &dirs);
+            Error::new(ErrorCode::UnsupportedSyntax, message)
+        });
     }
     Script::from_argv(words).ok_or_else(|| {
-        Error::usage("there is no command to run\nuse: ash run -- PROGRAM [ARGUMENT]...")
+        let message = "there is no command to run\nuse: ash run -- PROGRAM [ARGUMENT]...";
+        Error::usage(message)
     })
 }
 
@@ -150,6 +175,9 @@ fn print_raw(targets: &[Target], exit: i32) -> io::Result<Response> {
                 error += &target.head();
             }
             error += &notes;
+            if target.is_open() {
+                error += &target.open_hints();
+            }
         } else {
             let end = if last == b'\n' { "" } else { "\n" };
             print(format!("{end}{notes}\n").as_bytes());

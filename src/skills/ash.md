@@ -1,6 +1,6 @@
 ---
 name: ash
-description: Runs commands with the ash command, in one or several directories at once, with a time limit and with output that is cut around the errors. Use it instead of cd DIR && COMMAND whenever you build, test, lint or run anything in a project, and above all when the output may be long or several directories are involved.
+description: Runs commands with the ash command, in one or several directories at once, with output that is cut around the errors, and moves long ones to the background. Use it instead of cd DIR && COMMAND whenever you build, test, lint or run anything in a project, and above all when the output may be long, the command may take long, a server has to run, or several directories are involved.
 ---
 
 # ash
@@ -29,6 +29,9 @@ The first line has the number of the run, the whole path and the result. The exi
 ash run -C api -- cargo test       # run a command, here or in other directories
 ash log 12:22-240                  # lines 22 to 240 of what run 12 has printed
 ash log 12 --tail 50               # its last 50 lines
+ash wait 12                        # the result of a command that went to the background
+ash start srv -- sleep 600         # a server or the like, in the background from the start
+ash stop srv                       # end it
 ash use ./api                      # choose the directory for what follows
 ash bind web ./web                 # give a directory a name
 ash @web -- git status --short     # run there; `ash @all` for all names
@@ -51,12 +54,14 @@ ash end                            # the task is done: end and delete everything
 - Do not run a command again to see more of its output. The whole output is in the log: use
   the `ash log` command that is printed.
 - For anything only a shell can do, such as `$VAR`, `*.rs` or `for`, use `--shell '...'`.
-- A command ends after 110 seconds. For a long build, give `--timeout 10m`, and give your own
-  tool as much time.
+- A command that takes more than 15 seconds goes on in the background. `ash` then returns with
+  exit code 75 and prints the `ash wait` command that gets the result. Nothing is lost, so never
+  start it again. Do something else meanwhile, or wait.
+- To run a server, use `ash start` instead of `&`. It can wait until a port is open.
 - Commands have no input, so one that asks a question does not hang.
 
 Exit codes: that of the command; with several directories, the first that is not 0, in the
-order of the command line; 124 the time limit; 125 `ash` itself, and then nothing was run, or
+order of the command line; 75 still running in the background; 124 the time limit; 125 `ash` itself, and then nothing was run, or
 the log was too long; 126 not executable; 127 not found; 128 + N ended by signal N.
 
 The only supported platform is macOS on Apple silicon.

@@ -287,7 +287,7 @@ fn no_more_run_at_once_than_allowed() {
 #[test]
 fn an_unknown_option_is_not_a_program() {
     let workspace = Workspace::new();
-    for option in ["--nope", "-x", "--detach-after"] {
+    for option in ["--nope", "-x", "--detach"] {
         let output = workspace.run(&["run", option, "5", "--", "aid", "touch", "ran"]);
         assert_eq!(output.exit, 125, "{option}");
         assert!(output.error.contains(option), "{}", output.error);

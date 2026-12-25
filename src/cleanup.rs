@@ -56,18 +56,16 @@ pub fn end(session: &Session, keeps_logs: bool) -> Result<Ended, Error> {
     let prefix = if keeps_logs { ENDED_WITH_LOGS } else { ENDED };
     let folder = rename(session, prefix)?;
     drop(lock);
+    let records = records(&folder);
     let mut ended = Ended {
-        stopped: stop_all(&records(&folder)),
+        stopped: stop_all(&records),
         ..Ended::default()
     };
     let is_log = |path: &PathBuf| path.extension().is_some_and(|name| name == "log");
     let logs: Vec<PathBuf> = entries(&folder.join("logs")).filter(is_log).collect();
     if keeps_logs {
-        let failed: Vec<u64> = records(&folder)
-            .into_iter()
-            .filter(|record| record.has_failed())
-            .map(|record| record.job.run)
-            .collect();
+        let failed = records.iter().filter(|record| record.has_failed());
+        let failed: Vec<u64> = failed.map(|record| record.job.run).collect();
         for log in &logs {
             if run_of(log).is_some_and(|run| failed.contains(&run)) {
                 ended.logs_kept = Some(folder.join("logs"));
@@ -123,7 +121,7 @@ fn replace_with_note(session: &Session, ttl: Option<Duration>) -> Result<Option<
     let Some(state) = state else {
         return Ok(Some(folder));
     };
-    let ran = |record: &Record| record.is_open() || record.left().next().is_some();
+    let ran = |record: &Record| record.is_open() || !record.left().is_empty();
     let stopped = records(&folder).into_iter().filter(ran);
     let slots = state.slots.into_iter();
     let note = Expired {
@@ -174,7 +172,7 @@ fn stop_all(records: &[Record]) -> Vec<String> {
         groups.extend(&record.groups);
     }
     let left = records.iter().filter(|record| !record.is_open());
-    let left = left.filter(|record| record.left().next().is_some());
+    let left = left.filter(|record| !record.left().is_empty());
     let left: Vec<&Record> = left.collect();
     thread::scope(|scope| {
         for (supervisor, groups) in supervisors.values() {
@@ -199,7 +197,7 @@ fn stop_all(records: &[Record]) -> Vec<String> {
 pub fn end_left(record: &Record, grace: Duration) {
     thread::scope(|scope| {
         for left in record.left() {
-            scope.spawn(|| process::end_known_group(left.group, &left.members, grace));
+            scope.spawn(move || process::end_known_group(left.group, &left.members, grace));
         }
     });
 }
@@ -232,7 +230,9 @@ fn start_sweeper() {
         return;
     };
     let mut command = Command::new(program);
-    command.arg(COMMAND).stdin(Stdio::null());
+    // Each session has its own limit, and this one is only for that of the call.
+    command.arg(COMMAND).env_remove("ASH_SESSION_TTL");
+    command.stdin(Stdio::null());
     #[allow(clippy::zombie_processes, reason = "it outlives this process")]
     let _ = command.stdout(Stdio::null()).stderr(Stdio::null()).spawn();
 }
@@ -279,13 +279,22 @@ fn sweep(session: &Session) {
         let _ = end(session, false);
         return;
     }
+    if let Ok(state) = session.state() {
+        let is_gone = |run: &u64| !session.record(*run).exists();
+        if state.jobs.values().any(is_gone) {
+            let _ = session.update(|state| {
+                state.jobs.retain(|_, run| !is_gone(run));
+                Ok(())
+            });
+        }
+    }
     let folders = ["logs", "runs"].map(|name| session.folder.join(name));
     for file in folders.iter().flat_map(|folder| entries(folder)) {
         if age(&file).is_none_or(|age| age < KEPT) {
             continue;
         }
         let record = run_of(&file).and_then(|run| session.load(run));
-        let is_needed = |record: Record| record.is_open() || record.left().next().is_some();
+        let is_needed = |record: Record| record.is_open() || !record.left().is_empty();
         if !record.is_some_and(is_needed) {
             let _ = fs::remove_file(&file);
         }

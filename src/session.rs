@@ -5,8 +5,10 @@
 //! How it ends is in `cleanup`.
 
 use std::collections::BTreeMap;
+use std::collections::hash_map::RandomState;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
+use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -17,6 +19,7 @@ use crate::cleanup;
 use crate::config::{DEFAULT_SESSION_TTL, session_ttl};
 use crate::model::{Error, ErrorCode};
 use crate::process;
+use crate::protocol::Job;
 use crate::record::Record;
 use crate::targets::{Env, Origin, Place};
 use crate::text::{Text, ash};
@@ -206,6 +209,34 @@ impl State {
                 dir.display()
             ),
             None => String::new(),
+        }
+    }
+
+    /// A name for a job that nobody has named, such as `api-build-7f3a`.
+    pub fn name_job(&mut self, job: &Job) -> String {
+        let word = |text: &str, length: usize| -> String {
+            let is_allowed = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
+            let text = text.to_ascii_lowercase();
+            let text = text.chars().take(length);
+            let text: String = text.map(|c| if is_allowed(c) { c } else { '-' }).collect();
+            text.trim_matches(['-', '_']).to_owned()
+        };
+        let label = word(&job.place.label, 20);
+        let command = word(&job.script.nickname(), 16);
+        let words = [label, command].into_iter().filter(|word| !word.is_empty());
+        let words = words.collect::<Vec<_>>().join("-");
+        loop {
+            // Every state of the standard library has a random part.
+            let random = RandomState::new().build_hasher().finish() as u16;
+            // It always has a letter.
+            let name = match is_name(&words) {
+                true => format!("{words}-{random:04x}"),
+                false => format!("job-{random:04x}"),
+            };
+            if !self.jobs.contains_key(&name) {
+                self.jobs.insert(name.clone(), job.run);
+                return name;
+            }
         }
     }
 

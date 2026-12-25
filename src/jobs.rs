@@ -2,26 +2,27 @@
 
 use std::ffi::OsString;
 use std::io;
+use std::time::Instant;
 
 use crate::capture::Mode;
-use crate::client::{Connection, Takes};
+use crate::client::{Connection, Leave, Takes};
 use crate::cmdline::Script;
 use crate::config::{self, Config};
 use crate::fold::{self, Keep};
 use crate::model::{Error, ErrorCode};
-use crate::output::Target;
+use crate::output::{RUNNING_LINES, Target};
 use crate::process;
 use crate::protocol::{Job, LogLimit, Outcome, Start, State, Status};
-use crate::session::{Id, Session};
+use crate::record::Record;
+use crate::session::{self, Id, Session};
 use crate::targets::Place;
-
-/// Lines shown of a command that still runs.
-const RUNNING_LINES: usize = 20;
 
 pub struct Run {
     pub places: Vec<Place>,
     pub script: Script,
     pub takes_stdin: bool,
+    /// When `ash` was called, from which the time counts until it leaves.
+    pub called_at: Instant,
 }
 
 /// What came of `ash run`.
@@ -31,7 +32,17 @@ pub struct Call {
     pub signal: Option<i32>,
 }
 
-pub fn run(run: Run, session: &Session, config: &Config) -> Result<Call, Error> {
+pub fn run(
+    run: Run,
+    session: &Session,
+    state: &session::State,
+    config: &Config,
+) -> Result<Call, Error> {
+    let twins: Vec<_> = run
+        .places
+        .iter()
+        .map(|place| twin(place, &run.script, state, session))
+        .collect();
     let count = run.places.len() as u64;
     let first = session.update(|state| Ok(state.take_numbers(count)))?;
     let job = |(number, place): (u64, Place)| Job {
@@ -46,6 +57,7 @@ pub fn run(run: Run, session: &Session, config: &Config) -> Result<Call, Error> 
         log: session.log(number).into(),
         record: session.record(number).into(),
         log_limit: LogLimit::End(config::LOG_LIMIT),
+        ready: None,
     };
     let jobs: Vec<Job> = (first..).zip(run.places).map(job).collect();
     let start = Start {
@@ -57,20 +69,83 @@ pub fn run(run: Run, session: &Session, config: &Config) -> Result<Call, Error> 
         signals: true,
     };
     let connection = Connection::open(start, takes)?;
-    let finished = connection.finish(None);
-    process::stop_watching(&process::STOP_SIGNALS);
-    let targets = jobs.iter().zip(finished.states).map(|(job, state)| {
-        let outcome = match state {
-            State::Ended(outcome) => outcome,
-            State::Running => Outcome::new(Status::Detached, None),
-            State::Queued => Outcome::new(Status::Queued, None),
+    let mut names = Vec::new();
+    let mut name_jobs = || {
+        let name = |state: &mut session::State| {
+            let names = jobs.iter().map(|job| state.name_job(job));
+            Ok(names.collect::<Vec<_>>())
         };
-        Target::new(job, outcome)
+        // Without a name, a job still has its number.
+        names = session.update(name).unwrap_or_default();
+        names.clone()
+    };
+    let leave = config.detach_after.map(|time| Leave {
+        at: run.called_at + time,
+        names: &mut name_jobs,
     });
+    let finished = connection.finish(leave);
+    process::stop_watching(&process::STOP_SIGNALS);
+    let is_over = |state: &State| matches!(state, State::Ended(_));
+    let unused = names.iter().zip(&finished.states);
+    let unused = unused.filter(|(_, state)| is_over(state));
+    let unused: Vec<&String> = unused.map(|(name, _)| name).collect();
+    if !unused.is_empty() {
+        session.update(|state| {
+            state.jobs.retain(|name, _| !unused.contains(&name));
+            Ok(())
+        })?;
+    }
+    let mut targets = Vec::new();
+    for (index, (job, state)) in jobs.iter().zip(finished.states).enumerate() {
+        let status = match state {
+            State::Ended(outcome) => {
+                targets.push(Target::new(job, outcome));
+                continue;
+            }
+            State::Running => Status::Detached,
+            State::Queued => Status::Queued,
+        };
+        let record = Record::load(job.record.as_path());
+        let outcome = record.map(|record| record.now());
+        let mut outcome = outcome.unwrap_or_else(|| Outcome::new(status, None));
+        // It may have ended meanwhile, but what counts is what this call saw.
+        (outcome.status, outcome.exit_code) = (status, None);
+        targets.push(Target {
+            job: names.get(index).cloned(),
+            ..Target::new(job, outcome)
+        });
+    }
+    for (target, twin) in targets.iter_mut().zip(twins) {
+        target.outcome.notes.extend(twin);
+    }
     Ok(Call {
-        targets: targets.collect(),
+        targets,
         signal: finished.signal,
     })
+}
+
+/// Says so if the same command already runs there in the background.
+fn twin(
+    place: &Place,
+    script: &Script,
+    state: &session::State,
+    session: &Session,
+) -> Option<String> {
+    // Names stay after the end of their jobs, so only the latest are looked at.
+    let mut runs: Vec<u64> = state.jobs.values().copied().collect();
+    runs.sort_unstable_by(|a, b| b.cmp(a));
+    let records = runs
+        .into_iter()
+        .take(20)
+        .filter_map(|run| session.load(run));
+    let is_same = |record: &Record| {
+        record.job.place.dir == place.dir && record.job.script == *script && record.is_open()
+    };
+    let twin = records.into_iter().find(is_same)?;
+    let title = twin.title();
+    Some(format!(
+        "the same command already runs there in the background as {title}"
+    ))
 }
 
 // ----- ash log -----
@@ -136,7 +211,7 @@ pub fn log(session: &Session, which: &Which, tail: Option<usize>) -> Result<Log,
     };
     let run = target.run;
     let not_found = |message: String| Error::new(ErrorCode::NotFound, message);
-    let tail = tail.or((status == Status::Running).then_some(RUNNING_LINES));
+    let tail = tail.or(status.is_open().then_some(RUNNING_LINES));
     let part = match (which.lines, tail) {
         (None, None) => None,
         (lines, tail) => {

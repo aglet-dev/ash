@@ -11,11 +11,11 @@ ash end --keep-logs      # but keep the logs of runs that have failed
 ```
 
 ```text
-[ash] session=task-42 ended (stopped #12 api, deleted 3 logs)
+[ash] session=task-42 ended (stopped api-srv #13, deleted 3 logs)
 ```
 
-- It ends commands that still run, also those of other calls in the same session, and processes
-  that finished commands have left in the background. They are asked to end, and killed 5
+- It ends all jobs in the background, commands that other calls in the same session still wait
+  for, and processes that finished commands have left behind. They are asked to end, and killed 5
   seconds later.
 - The directory of `ash use` and the names of `ash bind` are forgotten. The next `ash run`
   starts a new session, in the directory in which it is called.

@@ -8,6 +8,7 @@ use ash::fold::plural;
 use ash::jobs::variable;
 use ash::model::{Error, ErrorCode};
 use ash::output::{self, Target};
+use ash::protocol::Status;
 use ash::record::Record;
 use ash::session::{Expired, Position, Session, Slot, State};
 use ash::targets::{Env, directory};
@@ -256,6 +257,8 @@ struct StatusData {
     cwd_slot: Option<String>,
     env: Vec<String>,
     slots: Vec<SlotData>,
+    /// All that run, and the last ones that have ended.
+    jobs: Vec<RunData>,
     left: Vec<LeftData>,
     runs: Vec<RunData>,
     /// What the session was about before it expired.
@@ -279,7 +282,7 @@ struct RunData {
     label: String,
     dir: String,
     command: String,
-    status: ash::protocol::Status,
+    status: Status,
     exit_code: Option<i32>,
     duration_ms: u64,
 }
@@ -293,7 +296,7 @@ pub fn status(context: &Context) -> Result<Response, Error> {
     let text = status_text(&session, &state, &records, config.max_chars);
     let place = state.place(&context.current).ok();
     let left = records.iter().flat_map(|record| {
-        record.left().map(|left| LeftData {
+        record.left().into_iter().map(|left| LeftData {
             run: record.job.run,
             label: record.job.place.label.clone(),
             processes: left.members.len(),
@@ -306,11 +309,28 @@ pub fn status(context: &Context) -> Result<Response, Error> {
         env: place.map_or(Vec::new(), |place| place.env.into_keys().collect()),
         slots: slots(&state),
         left: left.collect(),
-        runs: records.iter().take(RUNS).map(run_data).collect(),
+        jobs: jobs(&records).map(run_data).collect(),
+        runs: runs(&records).map(run_data).collect(),
         session: session.id,
         expired: state.expired,
     };
     Ok(context.respond("status", data, text))
+}
+
+/// Those that run in the background, and the last ones that have ended there.
+fn jobs(records: &[Record]) -> impl Iterator<Item = &Record> {
+    let jobs = records.iter().filter(|record| record.job.name.is_some());
+    let mut ended = 0;
+    jobs.filter(move |record| {
+        ended += usize::from(!record.is_open());
+        record.is_open() || ended <= RUNS
+    })
+}
+
+/// The last of the others.
+fn runs(records: &[Record]) -> impl Iterator<Item = &Record> {
+    let others = records.iter().filter(|record| record.job.name.is_none());
+    others.take(RUNS)
 }
 
 fn slots(state: &State) -> Vec<SlotData> {
@@ -354,13 +374,21 @@ fn status_text(session: &Session, state: &State, records: &[Record], max: usize)
     let lost = state.expired.iter().flat_map(|expired| &expired.slots);
     let lost = lost.map(|(name, dir)| format!("{name} {}", dir.shown()));
     let left = records.iter().flat_map(|record| {
-        record.left().map(|left| {
+        record.left().into_iter().map(|left| {
             let label = &record.job.place.label;
             let count = plural(left.members.len(), "process");
             format!("#{} {label} {count} (pgid {})", record.job.run, left.group)
         })
     });
-    let runs = records.iter().take(RUNS).map(|record| {
+    let jobs = jobs(records).map(|record| {
+        let target = Target::new(&record.job, record.now());
+        let time = output::duration(target.outcome.duration_ms);
+        match target.outcome.status {
+            Status::Running => format!("{} running {time}", record.title()),
+            _ => format!("{} {}", record.title(), target.end()),
+        }
+    });
+    let runs = runs(records).map(|record| {
         let target = Target::new(&record.job, record.now());
         let command = record.job.script.source().replace('\n', " ");
         let command = ard::budget::clip_line(&command, COMMAND).text.to_owned();
@@ -374,6 +402,7 @@ fn status_text(session: &Session, state: &State, records: &[Record], max: usize)
     for (name, items) in [
         ("slots", slots(state).iter().map(SlotData::text).collect()),
         ("unbound", lost.collect::<Vec<_>>()),
+        ("jobs", jobs.collect()),
         ("left", left.collect()),
         ("runs", runs.collect()),
     ] {

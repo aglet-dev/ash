@@ -5,6 +5,7 @@ mod skills;
 
 use std::ffi::OsString;
 use std::process::ExitCode;
+use std::time::Instant;
 
 use ash::config::Overrides;
 use ash::model::{Envelope, Error, exit};
@@ -16,6 +17,7 @@ use cli::{Cli, Given, Subcommand};
 use commands::{Context, Response};
 
 fn main() -> ExitCode {
+    let called_at = Instant::now();
     let mut args: Vec<OsString> = std::env::args_os().collect();
     // What `ash` starts of itself.
     let hidden = args.get(1).and_then(|arg| arg.to_str());
@@ -48,13 +50,13 @@ fn main() -> ExitCode {
         args.insert(given.start, "--".into());
     }
     let response = match Cli::parse_args(&mut definition, &args) {
-        Ok(cli) => execute(cli, given, &original),
+        Ok(cli) => execute(cli, given, &original, called_at),
         Err(error) => explain(&error, &definition, &original, is_json),
     };
     response.print()
 }
 
-fn execute(cli: Cli, given: Option<Given>, args: &[OsString]) -> Response {
+fn execute(cli: Cli, given: Option<Given>, args: &[OsString], called_at: Instant) -> Response {
     let context = Context {
         is_json: cli.json,
         limits: Overrides {
@@ -70,13 +72,20 @@ fn execute(cli: Cli, given: Option<Given>, args: &[OsString]) -> Response {
     let name = cli.command.name();
     let result = match cli.command {
         Subcommand::Run(args_of_run) => {
-            let call = hints::Call::new(args, given.map(|given| (given.run, given.start)));
-            let has_dashes = given.is_some_and(|given| given.has_dashes);
-            commands::run::run(&context, args_of_run, has_dashes, &call)
+            let call = hints::Call::new(args, given);
+            commands::run::run(&context, args_of_run, &call, called_at)
         }
         Subcommand::Log(args) => commands::log::log(&context, args),
         Subcommand::Use(args) => commands::session::choose(&context, args),
-        Subcommand::Status => commands::session::status(&context),
+        Subcommand::Start(args_of_start) => {
+            let has_name = given.is_none_or(|given| given.name.is_some());
+            let call = hints::Call::new(args, given);
+            commands::background::start(&context, args_of_start, has_name, &call)
+        }
+        Subcommand::Wait(args) => commands::background::wait(&context, args),
+        Subcommand::Stop(args) => commands::background::stop(&context, args),
+        Subcommand::Status { job: None } => commands::session::status(&context),
+        Subcommand::Status { job: Some(id) } => commands::background::status(&context, &id),
         Subcommand::Bind(args) => commands::session::bind(&context, args),
         Subcommand::Unbind { name } => commands::session::unbind(&context, &name),
         Subcommand::End { keep_logs } => commands::session::end(&context, keep_logs),

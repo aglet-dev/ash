@@ -110,6 +110,26 @@ impl Script {
         Parser::new(source).script()
     }
 
+    /// One word that says what it does, such as `build` for `cargo build`.
+    pub fn nickname(&self) -> String {
+        let first = self.steps.first().and_then(|step| step.commands.first());
+        let Some(first) = first.filter(|command| command.shell.is_none()) else {
+            return "sh".to_owned();
+        };
+        let is_word = |word: &str| {
+            let is_allowed =
+                |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || "-_:".contains(c);
+            word.starts_with(|c: char| c.is_ascii_lowercase()) && word.chars().all(is_allowed)
+        };
+        let words = first.argv.iter().skip(1).map(Text::shown);
+        // As in `npm run dev`
+        let mut words = words.filter(|word| is_word(word) && word != "run");
+        let program = first.argv.first().map(Text::as_path);
+        let program = program.and_then(|path| path.file_stem());
+        let program = program.unwrap_or_default().to_string_lossy();
+        words.next().unwrap_or(program).into_owned()
+    }
+
     /// The command as it was given.
     pub fn source(&self) -> String {
         let mut source = String::new();
@@ -1150,5 +1170,21 @@ mod tests {
                 assert!(problem.column >= 1 && !problem.reason.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn a_script_has_a_nickname() {
+        for (line, expected) in [
+            ("cargo build --release", "build"),
+            ("RUST_LOG=x cargo +nightly test && ls", "test"),
+            ("npm run dev", "dev"),
+            ("python3 -m pytest", "pytest"),
+            ("node ./server.js", "node"),
+            ("/usr/bin/make", "make"),
+            ("sleep 30", "sleep"),
+        ] {
+            assert_eq!(Script::parse(line).unwrap().nickname(), expected, "{line}");
+        }
+        assert_eq!(Script::from_shell(&"a b".into()).nickname(), "sh");
     }
 }

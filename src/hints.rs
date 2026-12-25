@@ -14,6 +14,8 @@ use ash::program;
 use ash::text::Text;
 use clap::Command;
 
+use crate::cli::Given;
+
 fn shown(args: &[OsString]) -> String {
     command_line(args).unwrap_or_default()
 }
@@ -73,23 +75,9 @@ pub fn for_unknown(name: &str, rest: &[OsString], cli: &Command) -> Option<Strin
         "exit" | "quit" | "close" | "clean" => (unknown(), "ash end".to_owned()),
         "list" | "ls" | "ps" | "jobs" => (unknown(), "ash status".to_owned()),
         "logs" | "tail" => (unknown(), ash(&["log"], rest)),
-        "stop" | "kill" => {
-            let reason = "'ash stop' comes with a later version; so far, nothing runs on after \
-                          'ash run', and --timeout ends a command";
-            return Some(reason.to_owned());
-        }
+        "kill" => (unknown(), ash(&["stop"], rest)),
         "exec" => (unknown(), ash(&["run"], rest)),
-        "start" | "bg" => {
-            let reason = later("'ash start'");
-            if cfg!(windows) {
-                return Some(format!("{reason}; so far, {NOTHING_STAYS}"));
-            }
-            (reason, "ash run --shell 'PROGRAM > FILE 2>&1 &'".to_owned())
-        }
-        "wait" => (
-            later("'ash wait'"),
-            "ash run --timeout 10m -- PROGRAM".to_owned(),
-        ),
+        "bg" => (unknown(), ash(&["start", "NAME", "--"], rest)),
         "again" | "rerun" => (later("'ash again'"), "ash run -- PROGRAM".to_owned()),
         "eval" => (
             later("'ash eval'"),
@@ -114,15 +102,11 @@ pub fn for_unknown(name: &str, rest: &[OsString], cli: &Command) -> Option<Strin
     // `ash ls` can also mean the program.
     let path = variable("PATH");
     let is_program = program::find(name.as_ref(), path.as_deref(), None, Path::new("/")).is_ok();
-    if is_program && !matches!(name, "cd" | "wait" | "bg" | "jobs") {
+    if is_program && !matches!(name, "cd" | "bg" | "jobs") {
         message += &format!("\nto run the program {name}: {}", program());
     }
     Some(message)
 }
-
-/// On Windows, a process in the background holds the output of `ash` even if it
-/// has another one, and so it is ended.
-const NOTHING_STAYS: &str = "nothing can go on after 'ash run' on Windows";
 
 const NOT_ALMQUIST: &str = "this ash runs commands for agents (aglet.dev), it is not the \
                             Almquist shell";
@@ -138,27 +122,45 @@ fn later(what: &str) -> String {
 
 // ----- Command lines that ash cannot run -----
 
-/// A call of `ash run`, to write it in another way.
+/// A call of `ash run` or `ash start`, to write it in another way.
 pub struct Call {
+    /// `run`, or `start` and the name of the job.
+    verb: Vec<OsString>,
     /// The options before the command, without `--`.
     options: Vec<OsString>,
+    /// Whether the first word of the command was given after `--`.
+    pub has_dashes: bool,
 }
 
 impl Call {
-    /// `at` has the index of `run` and that of the command.
-    pub fn new(args: &[OsString], at: Option<(usize, usize)>) -> Self {
-        let (run, start) = at.unwrap_or((args.len(), args.len()));
-        let before = args.get(1..run).unwrap_or_default();
-        let after = args.get(run + 1..start).unwrap_or_default();
-        let options = before.iter().chain(after).filter(|arg| *arg != "--");
+    pub fn new(args: &[OsString], given: Option<Given>) -> Self {
+        let Some(given) = given else {
+            return Self {
+                verb: vec!["run".into()],
+                options: args.get(2..).unwrap_or_default().to_vec(),
+                has_dashes: false,
+            };
+        };
+        let is_option = |(index, arg): &(usize, &OsString)| {
+            *index != given.verb && Some(*index) != given.name && *arg != "--"
+        };
+        let before = args[..given.start].iter().enumerate().skip(1);
+        let options = before.filter(is_option).map(|(_, arg)| arg.clone());
+        let verb = [Some(given.verb), given.name].into_iter().flatten();
         Self {
-            options: options.cloned().collect(),
+            verb: verb.map(|index| args[index].clone()).collect(),
+            options: options.collect(),
+            has_dashes: given.has_dashes,
         }
     }
 
     fn with(&self, rest: &[&str]) -> String {
         let rest: Vec<OsString> = rest.iter().map(OsString::from).collect();
-        ash(&["run"], &[&self.options[..], &rest].concat())
+        self.write(&self.options, &rest)
+    }
+
+    fn write(&self, options: &[OsString], rest: &[OsString]) -> String {
+        ash(&[], &[&self.verb, options, rest].concat())
     }
 
     /// The options without the directories, also those that have a name.
@@ -185,13 +187,15 @@ impl Call {
         }
         match &problem.kind {
             Kind::Malformed => problem.to_string(),
-            Kind::Unsupported if problem.found == "&" && cfg!(windows) => {
-                format!("{problem}\n{NOTHING_STAYS}; to run one after the other, write ';'")
+            Kind::Unsupported if problem.found == "&" => {
+                let program = line.trim_end().strip_suffix('&');
+                let command: Vec<OsString> = match program {
+                    Some(program) if !program.contains('&') => vec![program.trim_end().into()],
+                    _ => vec!["--".into(), "PROGRAM".into()],
+                };
+                let command = ash(&["start", "NAME"], &[&self.options[..], &command].concat());
+                format!("{problem}\nto leave it running: {command}")
             }
-            Kind::Unsupported if problem.found == "&" => format!(
-                "{problem}\nto leave it running, send its output to a file: {}",
-                self.with(&["--shell", &in_background(line)])
-            ),
             Kind::Unsupported => {
                 format!(
                     "{problem}\na shell can run it: {}",
@@ -212,7 +216,7 @@ impl Call {
                 } else {
                     args.push(rest.into());
                 }
-                let mut message = format!("{problem}\nuse: {}", ash(&["run"], &args));
+                let mut message = format!("{problem}\nuse: {}", self.write(&args, &[]));
                 if let [dir] = &args_of_dirs[..] {
                     let command = ash(&["use"], std::slice::from_ref(dir));
                     message += &format!("\nor, for all commands that follow: {command}");
@@ -223,11 +227,11 @@ impl Call {
     }
 
     /// Adds what to write instead to programs that were not found.
-    pub fn add_notes(&self, targets: &mut [Target], words: &[Text], has_dashes: bool) {
+    pub fn add_notes(&self, targets: &mut [Target], words: &[Text]) {
         let Some(name) = words.first().map(Text::shown) else {
             return;
         };
-        let is_line = words.len() == 1 && !has_dashes;
+        let is_line = words.len() == 1 && !self.has_dashes;
         let note = if is_line {
             let dirs: Vec<PathBuf> = targets.iter().map(|target| (&target.dir).into()).collect();
             if name.contains(' ') && is_file(&name, &dirs) {
@@ -272,15 +276,4 @@ fn is_file(text: &str, dirs: &[PathBuf]) -> bool {
     let current = [PathBuf::new()];
     let dirs = if dirs.is_empty() { &current[..] } else { dirs };
     program::has_folder(text.as_ref()) && dirs.iter().any(|dir| dir.join(text).is_file())
-}
-
-/// Without a file for its output, the program would be ended with the shell.
-fn in_background(line: &str) -> String {
-    let line = line.trim_end();
-    match line.strip_suffix('&') {
-        Some(program) if !program.contains('>') => {
-            format!("{} > output.log 2>&1 &", program.trim_end())
-        }
-        _ => line.to_owned(),
-    }
 }

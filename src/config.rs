@@ -9,9 +9,19 @@ use crate::model::Error;
 pub const DEFAULT_MAX_CHARS: usize = 8000;
 pub const DEFAULT_MAX_TOTAL_CHARS: usize = 24_000;
 pub const DEFAULT_CONCURRENCY: usize = 4;
-/// Below the 120 seconds after which some hosts stop a command, so that `ash`
-/// is first, says so and shows the output.
+/// A command that takes longer goes on in the background.
+pub const DEFAULT_DETACH_AFTER: Duration = Duration::from_secs(15);
+/// For a command that can go on in the background.
+pub const DEFAULT_JOB_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// For one that cannot. Below the 120 seconds after which some hosts stop a
+/// command, so that `ash` is first, says so and shows the output.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(110);
+/// How long `ash wait` waits, for the same reason.
+pub const DEFAULT_WAIT: Duration = Duration::from_secs(110);
+/// How long `ash start` waits until a job is ready.
+pub const DEFAULT_READY_WAIT: Duration = Duration::from_secs(30);
+/// The log of a job without an end begins anew after so many bytes.
+pub const ROTATE_AT: u64 = 50 << 20;
 /// Without any call for so long, a session ends.
 pub const DEFAULT_SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
 /// The log of one run. More than that would only fill the disk.
@@ -23,6 +33,8 @@ pub struct Overrides {
     pub max_chars: Option<NonZeroUsize>,
     pub max_total_chars: Option<NonZeroUsize>,
     pub concurrency: Option<NonZeroUsize>,
+    /// Zero stands for never.
+    pub detach_after: Option<Duration>,
     /// Zero stands for no limit.
     pub timeout: Option<Duration>,
 }
@@ -34,6 +46,8 @@ pub struct Config {
     /// Characters of one call.
     pub max_total_chars: usize,
     pub concurrency: usize,
+    /// `None` if `ash` waits for the end, however long that takes.
+    pub detach_after: Option<Duration>,
     /// `None` if a command may take as long as it likes.
     pub timeout: Option<Duration>,
 }
@@ -53,9 +67,18 @@ impl Config {
                 parse_limit(text).map(NonZeroUsize::get)
             }),
         };
-        let timeout = match given.timeout {
-            Some(timeout) => timeout,
-            None => from_env(&env, "ASH_TIMEOUT", DEFAULT_TIMEOUT, parse_duration)?,
+        let is_set = |duration: &Duration| !duration.is_zero();
+        let detach_after = match given.detach_after {
+            Some(time) => time,
+            None => from_env(&env, "ASH_DETACH_AFTER", DEFAULT_DETACH_AFTER, parse_switch)?,
+        };
+        let detach_after = Some(detach_after).filter(is_set);
+        let timeout = match (given.timeout, detach_after) {
+            (Some(timeout), _) => timeout,
+            (None, Some(_)) => {
+                from_env(&env, "ASH_JOB_TIMEOUT", DEFAULT_JOB_TIMEOUT, parse_duration)?
+            }
+            (None, None) => from_env(&env, "ASH_TIMEOUT", DEFAULT_TIMEOUT, parse_duration)?,
         };
         Ok(Self {
             max_chars: number(given.max_chars, "ASH_MAX_CHARS", DEFAULT_MAX_CHARS)?,
@@ -65,7 +88,8 @@ impl Config {
                 DEFAULT_MAX_TOTAL_CHARS,
             )?,
             concurrency: number(given.concurrency, "ASH_CONCURRENCY", DEFAULT_CONCURRENCY)?,
-            timeout: Some(timeout).filter(|timeout| !timeout.is_zero()),
+            detach_after,
+            timeout: Some(timeout).filter(is_set),
         })
     }
 }
@@ -164,9 +188,15 @@ mod tests {
 
     #[test]
     fn options_beat_variables_and_variables_beat_defaults() {
-        let vars = [("ASH_MAX_CHARS", "500"), ("ASH_TIMEOUT", "0")];
+        let vars = [("ASH_MAX_CHARS", "500"), ("ASH_JOB_TIMEOUT", "0")];
         let config = Config::resolve(&Overrides::default(), env_of(&vars)).unwrap();
         assert_eq!((config.max_chars, config.timeout), (500, None));
+        assert_eq!(config.detach_after, Some(DEFAULT_DETACH_AFTER));
+        // Without the background, another limit counts.
+        let vars = [vars[1], ("ASH_DETACH_AFTER", "off"), ("ASH_TIMEOUT", "7")];
+        let config = Config::resolve(&Overrides::default(), env_of(&vars)).unwrap();
+        assert_eq!(config.detach_after, None);
+        assert_eq!(config.timeout, Some(Duration::from_secs(7)));
         assert_eq!(config.concurrency, DEFAULT_CONCURRENCY);
         let given = Overrides {
             max_chars: NonZeroUsize::new(70),
@@ -184,7 +214,8 @@ mod tests {
             "ASH_MAX_CHARS",
             "ASH_MAX_TOTAL_CHARS",
             "ASH_CONCURRENCY",
-            "ASH_TIMEOUT",
+            "ASH_DETACH_AFTER",
+            "ASH_JOB_TIMEOUT",
         ] {
             let vars = [(name, "many")];
             let error = Config::resolve(&Overrides::default(), env_of(&vars)).unwrap_err();

@@ -28,13 +28,15 @@ test result: ok. 12 passed; 0 failed
 - **Long output costs little.** Of a failure, the lines that look like errors are shown with
   what belongs to them, wherever they are. The whole output stays in a log, so nothing has to
   run twice.
-- **Nothing hangs, and nothing is left.** Commands have no input and a time limit. When it is
-  over, or when `ash` is interrupted or killed, everything they have started is ended.
+- **Nothing hangs, and nothing is lost.** Commands have no input. One that takes longer than 15
+  seconds goes on in the background, and `ash wait` gets its result as if nothing had happened.
+- **Nothing is left.** When a command reaches its time limit, or when `ash` is interrupted or
+  killed, everything it has started is ended. `ash end` ends all the rest.
 - **Command lines have one meaning.** `ash` reads `&&`, `|` and `>` by itself. What it does
   not know, it refuses instead of guessing.
 
-**Status: in development.** The second of six parts is done: running commands, and sessions.
-Jobs in the background and scripts follow. There is no release yet, and options may still change. [REQ.md](REQ.md) (in Chinese)
+**Status: in development.** The third of six parts is done: running commands, sessions, and
+jobs in the background. Scripts follow. There is no release yet, and options may still change. [REQ.md](REQ.md) (in Chinese)
 has the whole plan.
 
 **The only supported platform is macOS on Apple silicon (arm64).** The others come later.
@@ -77,6 +79,10 @@ that has `&&`, `|` or `>`.
   ash run 'cargo build && cargo test'
   ash run -C api -C web -- git status --short
 
+Exit code 75 means that it still runs in the background: use the `ash wait`
+command that is printed, and do not start it again. Start servers with
+`ash start NAME --wait-port PORT -- PROGRAM`.
+
 Run `ash end` when the task is done. If lines are left out, read them with the `ash log` command that is printed,
 instead of running it again. Run `ash --help` once to learn the rest.
 ````
@@ -116,7 +122,8 @@ backslash before a letter stays, so that `.\build.cmd` works.
 | `-C DIR` | Run in this directory, can be repeated |
 | `-s NAME`, `--all` | Run in the directory with this name, or in all that have one |
 | `--shell TEXT` | Let the shell of the system run this text |
-| `--timeout DURATION` | Limit such as `90s` or `10m`, 110 seconds by default, `0` for none |
+| `--detach-after DURATION` | Time until a command goes on in the background, 15 seconds by default, or `off` |
+| `--timeout DURATION` | Time until a command is ended, 30 minutes by default, `0` for none |
 | `-j N` | Commands that run at the same time, 4 by default |
 | `--max-chars N` | Characters shown of one command, 8000 by default |
 | `--max-total-chars N` | Characters shown of all commands together, 24000 by default |
@@ -128,13 +135,37 @@ backslash before a letter stays, so that `.\build.cmd` works.
 | Exit code | Meaning |
 | :-- | :-- |
 | That of the command | With several directories, the first that is not 0, in the order given |
+| 75 | Nothing has failed, but something still runs in the background |
 | 124 | The time limit |
 | 125 | `ash` itself: a mistake in the call, or a log of more than 1 GB |
 | 126, 127 | The program cannot be executed, or was not found |
 | 128 + N | Ended by signal N |
 
-These variables take the place of options: `ASH_SESSION`, `ASH_TIMEOUT`, `ASH_CONCURRENCY`,
-`ASH_MAX_CHARS` and `ASH_MAX_TOTAL_CHARS`.
+These variables take the place of options: `ASH_SESSION`, `ASH_DETACH_AFTER`,
+`ASH_JOB_TIMEOUT`, `ASH_CONCURRENCY`, `ASH_MAX_CHARS` and `ASH_MAX_TOTAL_CHARS`. With
+`--detach-after off`, the time limit is 110 seconds or `ASH_TIMEOUT`, so that `ash` is faster
+than the 120 seconds of many hosts.
+
+## In the background
+
+```sh
+ash run --detach-after 1s -- sleep 2 || ash wait 13    # exit code 75, and then that of the command
+ash start api-srv -C api --wait-port 38471 -- python3 -m http.server 38471
+ash log api-srv --tail 30
+ash status                                             # all jobs
+ash stop api-srv
+```
+
+A command is started by the supervisor from the first moment. If it takes long, only `ash`
+leaves, so nothing about the command changes. In `ash run ... && NEXT`, `NEXT` does not run,
+because exit code 75 is not 0.
+
+`ash start` is for what does not end by itself. It can wait until a port accepts connections
+(`--wait-port`) or a line of the output matches (`--wait-pattern`). `ash stop` returns once all
+processes are gone.
+
+Some hosts end all processes below them after each call, also those that have moved away. Then
+a job is `lost`.
 
 ## Sessions
 
@@ -192,7 +223,9 @@ the time limit, all processes of the command are asked to end, and killed 2 seco
 - If the command has ended but another process still holds its output, that one gets half a
   second, and is ended then.
 - A process that was put into the background with its output in a file goes on. `ash` says
-  so, `ash status` lists it, and `ash end` or the end of the session by time ends it.
+  so, `ash status` lists it, and `ash stop`, `ash end` or the end of the session by time ends it.
+- If the supervisor of a job in the background is killed with SIGKILL, the job goes on without
+  one. `ash status` lists it as `lost`, and `ash stop` ends it.
 - A process that starts a session of its own, as daemons do, is out of reach.
 
 ## Developing

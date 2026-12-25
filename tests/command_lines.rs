@@ -196,10 +196,8 @@ fn nothing_runs_if_any_part_is_out_of_reach() {
         assert!(output.error.starts_with(&place), "{line}: {}", output.error);
         // The whole command, with its options
         let use_shell = "\na shell can run it: ash run -C b --shell ";
-        let in_file = "\nto leave it running, send its output to a file: ash run -C b --shell ";
         let hint = match found {
-            "&" if cfg!(windows) => "; to run one after the other, write ';'",
-            "&" => in_file,
+            "&" => "\nto leave it running: ash start NAME -C b -- PROGRAM\n",
             _ => use_shell,
         };
         assert!(output.error.contains(hint), "{line}: {}", output.error);

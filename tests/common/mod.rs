@@ -100,6 +100,8 @@ impl Workspace {
             "ASH_TIMEOUT",
             "ASH_CONCURRENCY",
             "ASH_SESSION_TTL",
+            "ASH_DETACH_AFTER",
+            "ASH_JOB_TIMEOUT",
         ] {
             command.env_remove(name);
         }
@@ -150,6 +152,19 @@ impl Workspace {
 
 impl Drop for Workspace {
     fn drop(&mut self) {
+        // A test that has failed may have left something.
+        let roots = fs::read_dir(self.path("tmp"))
+            .into_iter()
+            .flatten()
+            .flatten();
+        for session in roots.flat_map(|root| fs::read_dir(root.path()).into_iter().flatten()) {
+            let id = session.map(|session| session.file_name().into_string().unwrap());
+            if let Ok(id) = id.as_deref()
+                && !id.starts_with(['.', '~'])
+            {
+                self.run(&["--session", id, "end"]);
+            }
+        }
         // Windows keeps files that a process has just had open.
         for _ in 0..20 {
             if fs::remove_dir_all(&self.root).is_ok() {
@@ -178,6 +193,7 @@ pub fn job(workspace: &Workspace, run: u64, line: &str, capture: Mode) -> Job {
         log: path(format!("{run}.log")).into(),
         record: path(format!("{run}.json")).into(),
         log_limit: LogLimit::End(1 << 30),
+        ready: None,
     }
 }
 

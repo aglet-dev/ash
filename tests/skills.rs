@@ -7,7 +7,9 @@ use std::collections::BTreeSet;
 
 use common::Workspace;
 
-const COMMANDS: [&str; 7] = ["run", "log", "use", "status", "bind", "unbind", "end"];
+const COMMANDS: [&str; 10] = [
+    "run", "log", "start", "wait", "stop", "use", "status", "bind", "unbind", "end",
+];
 
 fn printed(args: &[&str]) -> String {
     let output = Workspace::new().run(args);
@@ -63,7 +65,7 @@ fn the_skill_of_the_program_leads_to_the_others() {
         assert!(skill.contains(&format!("\nash {command} ")), "{command}");
     }
     // It only has what this version can do.
-    for later in ["ash start", "ash wait", "ash stop", "ash again", "ash eval"] {
+    for later in ["ash again", "ash eval"] {
         for (name, skill) in skills() {
             assert!(!skill.contains(later), "{name}: {later}");
         }
@@ -215,7 +217,10 @@ fn project() -> Workspace {
     assert!(git.status().unwrap().success());
     let lines: String = (0..300).map(|n| format!("line {n}\n")).collect();
     let file = workspace.put("lines", lines);
-    for _ in 0..12 {
+    for name in ["api-build-7f3a", "api-srv"] {
+        workspace.run(&["start", name, "--", "aid", "out", "done"]);
+    }
+    for _ in 2..12 {
         workspace.aid(&["print", &file]);
     }
     std::fs::create_dir_all(workspace.path("services/api")).unwrap();
@@ -282,21 +287,18 @@ fn a_command_that_does_not_exist_says_what_to_use() {
         (&["jobs"], "use: ash status\n"),
         (&["logs", "3"], "use: ash log 3\n"),
         (&["tail", "3"], "use: ash log 3\n"),
-        (&["kill", "3"], "'ash stop' comes with a later version"),
+        (&["kill", "3"], "use: ash stop 3\n"),
         (
             &["exec", "-C", "a", "--", "aid", "touch", "ran"],
             "use: ash run -C a -- aid touch ran\n",
         ),
-        (&["bg", "aid"], "'ash start' comes with a later version"),
+        (&["bg", "aid"], "use: ash start NAME -- aid\n"),
         (&["rerun"], "'ash again' comes with a later version"),
-        (
-            &["daemon", "start", "x"],
-            "'ash start' comes with a later version",
-        ),
+        (&["daemon", "start", "x"], "use: ash start x\n"),
         (&["daemon", "logs", "3"], "use: ash log 3\n"),
-        (&["daemon", "wait"], "'ash wait' comes with a later version"),
+        (&["daemon", "wait", "x"], "use: ash wait x\n"),
         (&["daemon", "status"], "use: ash status\n"),
-        (&["daemon", "stop"], "'ash stop' comes with a later version"),
+        (&["daemon", "stop"], "use: ash stop\n"),
         (&["sessions", "new"], "sessions start by themselves"),
         (&["new"], "sessions start by themselves"),
         (
