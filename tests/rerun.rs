@@ -497,7 +497,7 @@ fn a_job_starts_again_under_its_name() {
     assert!(
         output
             .error
-            .contains("srv #1 still runs\nto stop it: ash stop srv"),
+            .contains("srv #1 still runs\nto start it anew: ash restart srv\n"),
         "{}",
         output.error
     );

@@ -149,12 +149,14 @@ fn replace_with_note(session: &Session, ttl: Option<Duration>) -> Result<Option<
     let ran = |record: &Record| record.is_open() || !record.left().is_empty();
     let stopped = records(&folder).into_iter().filter(ran);
     let slots = state.slots.into_iter();
+    let (cwd, env) = match state.current {
+        Some(position) => (Some(position.cwd), position.env),
+        None => Default::default(),
+    };
     let note = Expired {
-        env: match &state.current {
-            Some(position) => position.env.keys().cloned().collect(),
-            None => Vec::new(),
-        },
-        cwd: state.current.map(|position| position.cwd),
+        env: env.names(),
+        env_files: env.paths(),
+        cwd,
         slots: slots.map(|(name, slot)| (name, slot.dir)).collect(),
         stopped: stopped.map(|record| record.title()).collect(),
         ttl_ms: ttl.map_or(state.ttl_ms, |ttl| ttl.as_millis() as u64),

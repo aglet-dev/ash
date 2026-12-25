@@ -39,11 +39,26 @@ ash run -C api -C web -- git status --short
 
 Each `-C` is a target. All are checked before anything runs. They run at the same time, 4 at
 most, and `-j 1` runs one after the other. The output comes in the order of the command
-line, never mixed. One failure does not stop the others.
+line, never mixed. One failure does not stop the others, unless you add `--fail-fast`: then those
+that run are ended, and the rest is not started. They are listed as `cancelled`, and the exit
+code is that of the failure.
 
 If `ash bind` has given directories names, `ash @api -- cargo test` runs in one of them with its
 variables, and `ash @all -- git status` in all. Options come before the command, as in `ash @api
 --timeout 5m 'npm ci && npm test'`. `-s api` does the same and can be mixed with `-C`.
+
+## Variables
+
+`--env-file .env` reads variables for the command, so that no secret has to stand in it. Only the
+path is recorded, and the file is read at each start, also by `ash again`. Of two values, that
+of `KEY=VALUE` before the command counts, then that of `--env-file`, then those of `ash use` or
+`ash bind`, and then those that `ash` itself has. What a command prints is shown and logged,
+secrets too.
+
+The file has lines such as `KEY=value`, `export KEY=value  # comment`, `KEY='as it is, $ and \ too'`
+and `KEY="a\tb"`, with `\n`, `\r`, `\t`, `\"`, `\\`, `\$` and `` \` ``. Values in quotes can have
+several lines. Programs differ in how they read a `$` or a `\` elsewhere, so that is refused, and
+nothing runs. The message has the number of the line, never what it says.
 
 ## Output
 
@@ -61,7 +76,8 @@ variables, and `ash @all -- git status` in all. Options come before the command,
   output, so it can go to a file or to another program.
 
 `exit=N` in the first line becomes `timeout`, `signal=SIGSEGV`, `spawn-error` (not found or
-not executable), `interrupted`, `stopped` (by `ash stop` or `ash end`), `output-limit` (more
+not executable), `interrupted`, `stopped` (by `ash stop` or `ash end`),
+`cancelled` (by `--fail-fast`), `output-limit` (more
 than 1 GB) or `lost`. With `--json`, it is `status`, and each result has `run`, `dir`,
 `exit_code`, `output`, `truncated` and `log`.
 

@@ -31,8 +31,10 @@ ash again                          # the last command once more, as after a fix
 ash eval 'return ash.slots()'      # a script that runs commands and returns what matters
 ash log 12:22-240                  # lines 22 to 240 of what run 12 has printed
 ash log 12 --tail 50               # its last 50 lines
+ash log 12:241-                    # what has come after line 240
 ash wait 12                        # the result of a command that went to the background
 ash start srv -- sleep 600         # a server or the like, in the background from the start
+ash restart srv                    # stop it and start it anew, as after a change
 ash stop srv                       # end it
 ash use ./api                      # choose the directory for what follows
 ash bind web ./web                 # give a directory a name
@@ -61,7 +63,8 @@ ash end                            # the task is done: end and delete everything
 - A command that takes more than 15 seconds goes on in the background. `ash` then returns with
   exit code 75 and prints the `ash wait` command that gets the result. Nothing is lost, so never
   start it again. Do something else meanwhile, or wait.
-- To run a server, use `ash start` instead of `&`. It can wait until a port is open.
+- To run a server, use `ash start` instead of `&`. It can wait until a port is
+  open or an address answers.
 - When you would need several calls and only a part of what they print, write a script for
   `ash eval`. In it, `ash.ard` reads the code of an error and `ash.aed` changes it, before the
   tests run again. `ash skills eval` has examples.
@@ -71,8 +74,6 @@ Exit codes: that of the command; with several directories, the first that is not
 order of the command line; 75 still running in the background; 124 the time limit; 125 `ash`
 itself, and then nothing was run, or the log was too long; 126 not executable; 127 not found;
 128 + N ended by signal N.
-
-The only supported platform is macOS on Apple silicon.
 
 ## Options of every command
 

@@ -74,7 +74,9 @@ impl Record {
 
     /// Whether it has ended by itself or at its limit, and not well.
     pub fn has_failed(&self) -> bool {
-        !self.outcome.is_ok() && !self.is_open() && self.outcome.status != Status::Stopped
+        let status = self.outcome.status;
+        let was_ended = matches!(status, Status::Stopped | Status::Cancelled);
+        !self.outcome.is_ok() && !self.is_open() && !was_ended
     }
 
     /// What to call it: the name of a job, or its number.

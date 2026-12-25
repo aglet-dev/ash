@@ -15,6 +15,8 @@ use ard::config as ard_config;
 use ard::digest::recognise::{self, Rank};
 use serde::Deserialize;
 
+use crate::capture::{Part, open_log};
+
 /// Of a longer line, the rest is only counted.
 const MAX_LINE_BYTES: usize = 1 << 20;
 /// Characters shown of a line in an output that is cut.
@@ -61,14 +63,14 @@ pub fn whole(log: &Path, max: usize) -> io::Result<Option<Body>> {
     let mut body = Body::default();
     let mut left = max;
     let mut is_whole = true;
-    each_line(log, |line| {
+    each_line(log, |number, line| {
         let chars = line.text.chars().count() + 1;
         if chars > left || line.dropped_chars > 0 {
             is_whole = false;
             return ControlFlow::Break(());
         }
         left -= chars;
-        body.total_lines += 1;
+        body.total_lines = number;
         body.error_lines += usize::from(is_error(&line.text));
         body.text += &line.text;
         body.text.push('\n');
@@ -122,7 +124,7 @@ pub fn judged_lines(log: &Path, max: u64) -> io::Result<Option<Vec<(String, bool
         return Ok(None);
     }
     let (mut lines, mut is_whole) = (Vec::new(), true);
-    each_line(log, |line| {
+    each_line(log, |_, line| {
         is_whole &= line.dropped_chars == 0;
         lines.push((line.text.to_string(), is_error(&line.text)));
         ControlFlow::Continue(())
@@ -130,12 +132,15 @@ pub fn judged_lines(log: &Path, max: u64) -> io::Result<Option<Vec<(String, bool
     Ok(is_whole.then_some(lines))
 }
 
-/// Each line as text, unless the log is none.
-pub fn each_text_line(log: &Path, mut sink: impl FnMut(&str) -> ControlFlow<()>) -> io::Result<()> {
+/// Each line as text with its number, unless the log is none.
+pub fn each_text_line(
+    log: &Path,
+    mut sink: impl FnMut(usize, &str) -> ControlFlow<()>,
+) -> io::Result<()> {
     if is_binary(log)? {
         return Ok(());
     }
-    each_line(log, |line| sink(&line.text))
+    each_line(log, |number, line| sink(number, &line.text))
 }
 
 /// The last `max` bytes of a log as text, otherwise as it is, and whether more
@@ -234,12 +239,13 @@ struct LeftOut {
 /// `None` if `ard` cannot read the log, or not in so little space.
 fn digest(log: &Path, max: usize) -> Option<Body> {
     let mut room = max;
+    let before = first_line(log).ok()? - 1;
     for _ in 0..6 {
         let digest = ard::digest::read_file(log, &limits(room)).ok()?;
         let json = digest.to_envelope(None, &ard_config::Overrides::default());
         let json = serde_json::to_value(&json).ok()?;
         let chosen: Chosen = serde_json::from_value(json).ok()?;
-        let body = lay_out(chosen.data);
+        let body = lay_out(chosen.data, before);
         let chars = body.text.chars().count();
         if chars <= max {
             return Some(body);
@@ -250,9 +256,10 @@ fn digest(log: &Path, max: usize) -> Option<Body> {
     None
 }
 
-fn lay_out(data: ChosenData) -> Body {
+/// `before` is the number of lines before those that `ard` has seen.
+fn lay_out(data: ChosenData, before: usize) -> Body {
     let mut body = Body {
-        total_lines: data.total_lines,
+        total_lines: before + data.total_lines,
         error_lines: data.error_lines,
         error_lines_shown: data.error_lines_shown,
         ..Body::default()
@@ -260,7 +267,7 @@ fn lay_out(data: ChosenData) -> Body {
     let mut gaps = data.left_out.into_iter().peekable();
     for line in data.lines {
         while let Some(gap) = gaps.next_if(|gap| gap.start < line.n) {
-            push_gap(&mut body, gap.start, gap.end, gap.errors);
+            push_gap(&mut body, before + gap.start, before + gap.end, gap.errors);
         }
         let mut shown = String::new();
         if line.col > 1 {
@@ -274,7 +281,8 @@ fn lay_out(data: ChosenData) -> Body {
         shown.push('\n');
         body.text += &shown;
         let more = line.count - 1;
-        let note = format!("[ash: line {} repeated {more} more times]\n", line.n);
+        let number = before + line.n;
+        let note = format!("[ash: line {number} repeated {more} more times]\n");
         if more > 0 && note.len() < more * shown.len() {
             body.text += &note;
         } else {
@@ -282,7 +290,7 @@ fn lay_out(data: ChosenData) -> Body {
         }
     }
     for gap in gaps {
-        push_gap(&mut body, gap.start, gap.end, gap.errors);
+        push_gap(&mut body, before + gap.start, before + gap.end, gap.errors);
     }
     body
 }
@@ -321,11 +329,12 @@ fn ends(log: &Path, max: usize, head: usize, max_tail: usize) -> io::Result<Body
     let mut start = Vec::new();
     let mut end: VecDeque<Shown> = VecDeque::new();
     let (mut start_cost, mut end_cost) = (0, 0);
-    let mut total = 0;
-    each_line(log, |line| {
-        total += 1;
+    let before = first_line(log)? - 1;
+    let mut total = before;
+    each_line(log, |number, line| {
+        total = number;
         let line = Shown::new(&line, width);
-        if start.len() + 1 == total && start_cost + line.cost <= head {
+        if before + start.len() + 1 == total && start_cost + line.cost <= head {
             start_cost += line.cost;
             start.push(line);
             return ControlFlow::Continue(());
@@ -341,8 +350,8 @@ fn ends(log: &Path, max: usize, head: usize, max_tail: usize) -> io::Result<Body
         total_lines: total,
         ..Body::default()
     };
-    let shown = start.len() + end.len();
-    let gap = (shown < total).then(|| (start.len() + 1, total - end.len()));
+    let shown = before + start.len() + end.len();
+    let gap = (shown < total).then(|| (before + start.len() + 1, total - end.len()));
     for line in &start {
         line.push(&mut body);
     }
@@ -406,10 +415,14 @@ pub enum Keep {
 pub fn part(log: &Path, (start, end): (usize, usize), keep: Keep, max: usize) -> io::Result<Body> {
     let mut lines: VecDeque<Shown> = VecDeque::new();
     let (mut cost, mut first) = (0, start);
-    let (mut total, mut is_full) = (0, false);
-    each_line(log, |line| {
-        total += 1;
-        if total < start || total > end || is_full {
+    let (mut total, mut errors, mut is_full) = (0, 0, false);
+    let mut take = |number, line: Line| {
+        total = number;
+        if number < start || number > end {
+            return ControlFlow::Continue(());
+        }
+        errors += usize::from(is_error(&line.text));
+        if is_full {
             return ControlFlow::Continue(());
         }
         // A single line may take all there is.
@@ -431,12 +444,17 @@ pub fn part(log: &Path, (start, end): (usize, usize), keep: Keep, max: usize) ->
             first += 1;
         }
         ControlFlow::Continue(())
-    })?;
+    };
+    let parts = open_log(log)?;
+    for part in parts {
+        read_lines(part, &mut take)?;
+    }
     let mut body = Body {
         total_lines: total,
         ..Body::default()
     };
     lines.iter().for_each(|line| line.push(&mut body));
+    body.error_lines = errors;
     let (last, end) = (first + lines.len(), end.min(total));
     if first > start {
         body.gaps.push((start, first - 1));
@@ -446,15 +464,6 @@ pub fn part(log: &Path, (start, end): (usize, usize), keep: Keep, max: usize) ->
     }
     body.is_truncated |= !body.gaps.is_empty();
     Ok(body)
-}
-
-pub fn count_lines(log: &Path) -> io::Result<usize> {
-    let mut lines = 0;
-    each_line(log, |_| {
-        lines += 1;
-        ControlFlow::Continue(())
-    })?;
-    Ok(lines)
 }
 
 // ----- Lines -----
@@ -475,10 +484,92 @@ fn open(log: &Path) -> io::Result<Option<File>> {
     }
 }
 
-/// Reads a log piece by piece, so its length does not matter.
-fn each_line(log: &Path, mut sink: impl FnMut(Line) -> ControlFlow<()>) -> io::Result<()> {
-    let Some(mut file) = open(log)? else {
-        return Ok(());
+/// The lines that a log has so far.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Extent {
+    /// The first one that is still there.
+    pub first: usize,
+    /// The last one that has an end.
+    pub last: usize,
+    /// What stands behind that.
+    pub unfinished: Option<String>,
+}
+
+impl Extent {
+    pub fn of(log: &Path) -> io::Result<Self> {
+        let parts = open_log(log)?;
+        let first = parts.first().map_or(1, |(_, first)| *first as usize);
+        let Some((mut file, begin)) = parts.into_iter().next_back() else {
+            return Ok(Self {
+                first,
+                ..Self::default()
+            });
+        };
+        let mut last = begin as usize - 1;
+        let mut open = Vec::new();
+        let mut buffer = vec![0; 64 * 1024];
+        loop {
+            let bytes = match file.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(length) => &buffer[..length],
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            let ends = bytes.iter().filter(|byte| **byte == b'\n').count();
+            if ends > 0 {
+                last += ends;
+                open.clear();
+            }
+            let after = bytes.iter().rposition(|byte| *byte == b'\n');
+            let after = &bytes[after.map_or(0, |end| end + 1)..];
+            let room = MAX_LINE_BYTES - open.len();
+            open.extend_from_slice(&after[..after.len().min(room)]);
+        }
+        let mut unfinished = None;
+        let mut splitter = Splitter::default();
+        let mut sink = |line: Line| {
+            unfinished = Some(line.text.into_owned());
+            ControlFlow::Continue(())
+        };
+        let _ = splitter.push(&open, &mut sink);
+        if splitter.is_open {
+            let _ = splitter.end_line(&mut sink);
+        }
+        Ok(Self {
+            first,
+            last,
+            unfinished,
+        })
+    }
+
+    /// The number of lines once nothing follows any more.
+    pub fn total(&self) -> usize {
+        self.last + usize::from(self.unfinished.is_some())
+    }
+}
+
+/// Reads the part of a log that is written, with the numbers of the lines.
+fn each_line(log: &Path, sink: impl FnMut(usize, Line) -> ControlFlow<()>) -> io::Result<()> {
+    match open_log(log)?.pop() {
+        Some(part) => read_lines(part, sink),
+        None => Ok(()),
+    }
+}
+
+/// The number of the first line of that part.
+fn first_line(log: &Path) -> io::Result<usize> {
+    Ok(open_log(log)?.pop().map_or(1, |(_, first)| first as usize))
+}
+
+/// Reads piece by piece, so the length does not matter.
+fn read_lines(
+    (mut file, first): Part,
+    mut sink: impl FnMut(usize, Line) -> ControlFlow<()>,
+) -> io::Result<()> {
+    let mut number = first as usize - 1;
+    let mut sink = |line: Line| {
+        number += 1;
+        sink(number, line)
     };
     let mut splitter = Splitter::default();
     let mut buffer = vec![0; 64 * 1024];
@@ -768,7 +859,7 @@ mod tests {
         assert_eq!((body.text, body.gaps), (numbered(7..=9), vec![(5, 6)]));
         let body = part((99, 200), Keep::Start, 1000);
         assert_eq!((body.text, body.gaps), (numbered(99..=100), vec![]));
-        assert_eq!(count_lines(&log.0).unwrap(), 100);
+        assert_eq!(Extent::of(&log.0).unwrap().total(), 100);
     }
 
     #[test]

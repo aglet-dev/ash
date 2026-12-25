@@ -337,7 +337,7 @@ fn a_job_takes_the_same_commands() {
         ),
         (
             &["start", "x", "--wait-timeout", "3", "aid touch ran"],
-            "needs --wait-port or",
+            "needs --wait-port, --wait-http or",
         ),
         (
             &["start", "x", "--wait-port", "0", "aid touch ran"],
@@ -371,7 +371,7 @@ fn a_name_is_free_again_after_its_job() {
     assert!(
         output
             .error
-            .contains("x #1 still runs\nto stop it: ash stop x\n"),
+            .contains("x #1 still runs\nto start it anew: ash restart x\nto stop it: ash stop x\n"),
         "{}",
         output.error
     );

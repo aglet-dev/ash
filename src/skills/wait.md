@@ -16,11 +16,13 @@ ash wait 11 12                           # until both have ended
 - After `--timeout`, 110 seconds by default, it returns with 75 and shows the last lines. The
   command goes on, so you can call `ash wait` again. Exit code 124 is something else: the command
   itself has reached its own time limit and was ended.
+- `no output for 3m10s` says that a command has printed nothing for that long. It may still work, or
+  hang: look at the last lines before you end it.
 - It works again and again, also long after the command has ended.
 - Without a job, it waits for nothing. It fails with 125 and lists those that run.
 
-You do not have to wait. Do something else first, and look with `ash status` or `ash log 12
---tail 30`.
+You do not have to wait. Do something else first, and look with `ash status`, or with
+`ash log 12:241-` for what is new.
 
 ## Arguments and options
 

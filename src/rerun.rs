@@ -82,6 +82,7 @@ fn before(record: &Record, session: &Session) -> Option<Record> {
         other.job.script == job.script
             && other.job.place.dir == job.place.dir
             && other.job.place.env == job.place.env
+            && other.job.place.own_env == job.place.own_env
     };
     records.find(|record| is_same(record) && !record.is_open())
 }
@@ -103,6 +104,11 @@ pub fn chosen(id: Option<&Id>, session: &Session) -> Result<Vec<Record>, Error> 
 /// Where a command runs again: in the same directory, with the variables that
 /// its name or the session has now.
 pub fn place(job: &Job, state: &State) -> Result<Place, Error> {
+    let own_env = job.place.own_env.clone();
+    current_place(job, state).map(|place| Place { own_env, ..place })
+}
+
+fn current_place(job: &Job, state: &State) -> Result<Place, Error> {
     let place = &job.place;
     let is_here = |current: &Position| current.cwd == place.dir;
     match (place.origin, &place.slot) {

@@ -3,8 +3,9 @@
 use std::io::{self, Write};
 use std::num::NonZeroUsize;
 
+use ash::capture::open_log;
 use ash::config::Config;
-use ash::fold::{self, plural};
+use ash::fold::{self, Keep, plural};
 use ash::jobs::{self, variable};
 use ash::model::{Envelope, Error};
 use ash::output::{self, Target};
@@ -12,7 +13,7 @@ use ash::protocol::Status;
 use ash::text::ash;
 use serde::Serialize;
 
-use super::run::copy_log;
+use super::run::{copy, copy_log};
 use super::{Context, Response};
 use crate::cli::LogArgs;
 
@@ -32,6 +33,7 @@ struct LogData {
     /// choice of its lines.
     start: Option<usize>,
     end: Option<usize>,
+    /// Those that have an end, as long as the command runs.
     total_lines: usize,
     output: String,
     truncated: bool,
@@ -70,32 +72,57 @@ pub fn log(context: &Context, args: LogArgs) -> Result<Response, Error> {
     if args.raw {
         let mut out = io::stdout().lock();
         let (start, end) = part.lines;
-        let mut line = 1;
-        copy_log(target, |bytes| {
-            for piece in bytes.split_inclusive(|byte| *byte == b'\n') {
-                if (start..=end).contains(&line) {
-                    let _ = out.write_all(piece);
+        for (file, first) in open_log(&target.log).map_err(failed)? {
+            let mut line = first as usize;
+            copy(file, |bytes| {
+                for piece in bytes.split_inclusive(|byte| *byte == b'\n') {
+                    if (start..=end).contains(&line) {
+                        let _ = out.write_all(piece);
+                    }
+                    line += usize::from(piece.ends_with(b"\n"));
                 }
-                line += usize::from(piece.ends_with(b"\n"));
-            }
-        })
-        .map_err(failed)?;
+            })
+            .map_err(failed)?;
+        }
         return Ok(Response::said(String::new()));
     }
     if context.is_json {
-        let body = fold::part(&target.log, part.lines, part.keep, config.max_chars);
-        return Ok(log_json(target, &body.map_err(failed)?, Some(part)));
+        let lines = (part.lines.0.max(log.extent.first), part.lines.1);
+        let body = fold::part(&target.log, lines, part.keep, config.max_chars);
+        let mut body = body.map_err(failed)?;
+        body.total_lines = part.total;
+        return Ok(log_json(target, &body, Some(jobs::Part { lines, ..part })));
     }
 
     let mut head = target.head();
     let widest = ash("log 99999999:99999999-99999999");
-    let more = format!("[ash] More: {widest}\n");
-    let used =
-        head.chars().count() + "[ash] Lines 99999999-99999999 of 99999999\n".len() + more.len();
+    let more = format!("[ash] More: {widest} (99999999 error lines)\n");
+    let first = log.extent.first;
+    let gone = match part.lines.0 < first {
+        true => format!(
+            "[ash] lines {}-{} are gone, because the log has begun anew\n",
+            part.lines.0,
+            part.lines.1.min(first - 1)
+        ),
+        false => String::new(),
+    };
+    let is_open = target.is_open();
+    let later = match is_open {
+        true => target.later(&log.extent),
+        false => String::new(),
+    };
+    let used = "[ash] Lines 99999999-99999999 of 99999999\n".len() + more.len();
+    let used = used + (head.clone() + &gone + &later).chars().count();
     let room = config.max_chars.saturating_sub(used);
-    let body = fold::part(&target.log, part.lines, part.keep, room).map_err(failed)?;
-    if part.total > 0 {
-        let (start, end) = shown_lines(&body, part.lines);
+    let lines = (part.lines.0.max(first), part.lines.1);
+    let body = fold::part(&target.log, lines, part.keep, room).map_err(failed)?;
+    head += &gone;
+    if lines.0 > lines.1 {
+        if gone.is_empty() {
+            head += &format!("[ash] nothing new after line {}\n", part.total);
+        }
+    } else {
+        let (start, end) = shown_lines(&body, lines);
         let lines = match start == end {
             true => format!("Line {start}"),
             false => format!("Lines {start}-{end}"),
@@ -103,9 +130,24 @@ pub fn log(context: &Context, args: LogArgs) -> Result<Response, Error> {
         head += &format!("[ash] {lines} of {}\n", part.total);
     }
     let mut text = head + &body.text;
-    if let Some((start, end)) = body.gaps.first() {
+    let gap = body.gaps.first().copied();
+    if let Some((start, end)) = gap {
+        // With what comes until then, if that was asked for
+        let end = if part.goes_on {
+            String::new()
+        } else {
+            end.to_string()
+        };
         let next = ash(&format!("log {}:{start}-{end}", target.run));
-        text += &format!("[ash] More: {next}\n");
+        let errors = body.error_lines - body.error_lines_shown;
+        let errors = match errors {
+            0 => String::new(),
+            errors => format!(" ({})", plural(errors, "error line")),
+        };
+        text += &format!("[ash] More: {next}{errors}\n");
+    }
+    if gap.is_none() || part.keep == Keep::End {
+        text += &later;
     }
     if text.chars().count() > config.max_chars {
         let smallest = plural(used + 100, "character");

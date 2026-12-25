@@ -301,9 +301,17 @@ pub fn unnamed_file(path: &Path, content: &[u8]) -> io::Result<File> {
 pub type FolderId = (u64, u64, u64);
 
 pub fn folder_id(path: &Path) -> Option<FolderId> {
+    id_of(&path.metadata().ok()?)
+}
+
+/// The same for a file that is open.
+pub fn file_id(file: &File) -> Option<FolderId> {
+    id_of(&file.metadata().ok()?)
+}
+
+fn id_of(metadata: &std::fs::Metadata) -> Option<FolderId> {
     use std::os::unix::fs::MetadataExt;
 
-    let metadata = path.metadata().ok()?;
     // Not every file system knows it.
     let created = metadata.created().ok();
     let created = created.and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());

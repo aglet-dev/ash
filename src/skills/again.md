@@ -15,8 +15,9 @@ ash again 12 --full        # show the whole output, not only what has changed
   and the other options below replace one of them, or say what to show.
 - Variables are those that the session or the name has now. If the name stands for another
   directory by now, nothing runs, and the message has a command that names the directory.
+  Files with variables are read again.
 - A job of `ash start` starts in the background again, under the same name and with the same
-  condition for when it is ready. Stop it first if it still runs.
+  condition for when it is ready. If it still runs, use `ash restart`.
 - What it has read with `--stdin` is not kept, so give that again.
 
 `ash` cannot know whether a command may run twice. A test may, but look at the command first if

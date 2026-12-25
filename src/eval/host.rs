@@ -19,6 +19,7 @@ use crate::cmdline::{Kind, Problem, Script};
 use crate::config::{Config, DEFAULT_READY_WAIT, Overrides};
 use crate::errors::{self, Found};
 use crate::fold;
+use crate::http::Url;
 use crate::jobs::{self, Run};
 use crate::model::{Error, ErrorCode};
 use crate::output::Target;
@@ -145,6 +146,7 @@ struct RunOptions {
     slot: Option<String>,
     cwd: Option<String>,
     env: Option<BTreeMap<String, Value>>,
+    env_file: Option<Paths>,
     timeout_ms: Option<f64>,
     detach_after_ms: Option<f64>,
 }
@@ -156,10 +158,20 @@ struct StartOptions {
     slot: Option<String>,
     cwd: Option<String>,
     env: Option<BTreeMap<String, Value>>,
+    env_file: Option<Paths>,
     wait_port: Option<u16>,
+    wait_http: Option<Url>,
     wait_pattern: Option<String>,
     wait_timeout_ms: Option<f64>,
     keep: Option<bool>,
+}
+
+/// A file, or an array of them.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Paths {
+    One(String),
+    Several(Vec<String>),
 }
 
 /// Of `ash.ard` and `ash.aed`. Their own options belong to the command.
@@ -225,6 +237,7 @@ struct SlotValue {
     name: String,
     dir: String,
     env_names: Vec<String>,
+    env_files: Vec<String>,
 }
 
 fn json(value: &impl Serialize) -> String {
@@ -416,6 +429,7 @@ impl Host {
         slot: Option<String>,
         cwd: Option<String>,
         env: Option<BTreeMap<String, Value>>,
+        env_file: Option<Paths>,
     ) -> Result<Place, Failure> {
         let mut place = match (slot, cwd) {
             (Some(_), Some(_)) => return Err(args.wrong("give either slot or cwd")),
@@ -429,12 +443,18 @@ impl Host {
         };
         for (name, value) in env.unwrap_or_default() {
             let problem = || args.wrong(&format!("env.{name} has to be a string"));
-            place
-                .env
-                .insert(name.clone(), plain(&value).ok_or_else(problem)?);
-            // `ash again` takes the variables as they are here.
-            place.origin = crate::targets::Origin::Dir;
+            let value = plain(&value).ok_or_else(problem)?;
+            place.own_env.vars.insert(name, value);
         }
+        let files = env_file.map_or(Vec::new(), |files| match files {
+            Paths::One(file) => vec![file],
+            Paths::Several(files) => files,
+        });
+        let whole = |file: String| {
+            let file = self.current.join(file);
+            std::path::absolute(&file).unwrap_or(file).into()
+        };
+        place.own_env.files = files.into_iter().map(whole).collect();
         Ok(place)
     }
 
@@ -457,7 +477,13 @@ impl Host {
         args.end()?;
         let timeout = args.millis("timeoutMs", options.timeout_ms)?;
         let detach_after = args.millis("detachAfterMs", options.detach_after_ms)?;
-        let place = self.place(args, options.slot, options.cwd, options.env)?;
+        let place = self.place(
+            args,
+            options.slot,
+            options.cwd,
+            options.env,
+            options.env_file,
+        )?;
         // The others end with the script at the latest.
         let job_timeout = detach_after.and(self.job_timeout);
         let config = Config {
@@ -479,7 +505,7 @@ impl Host {
         let options: ToolOptions = args.options()?;
         args.end()?;
         let timeout = args.millis("timeoutMs", options.timeout_ms)?;
-        let place = self.place(args, options.slot, options.cwd, None)?;
+        let place = self.place(args, options.slot, options.cwd, None, None)?;
         if tool == Tool::Aed {
             self.scope.check(&words, &place)?;
         }
@@ -601,6 +627,7 @@ impl Host {
         let ready = Ready {
             port: options.wait_port,
             pattern: options.wait_pattern,
+            http: options.wait_http,
             timeout_ms: limit.unwrap_or(DEFAULT_READY_WAIT).as_millis() as u64,
         };
         let input = options
@@ -608,7 +635,13 @@ impl Host {
             .as_deref()
             .map(|text| self.session.input(text));
         let new = NewJob {
-            place: self.place(args, options.slot, options.cwd, options.env)?,
+            place: self.place(
+                args,
+                options.slot,
+                options.cwd,
+                options.env,
+                options.env_file,
+            )?,
             name,
             script,
             ready,
@@ -634,6 +667,8 @@ impl Host {
             let started = watch.begin(&job)?;
             let title = started.record.title();
             let waited = crate::output::duration(started.waited.as_millis() as u64);
+            let answer = started.last_answer.map(|answer| format!(": {answer}"));
+            let answer = answer.unwrap_or_default();
             let message = match started.beginning {
                 Beginning::Runs => return Ok(json(&job_value(&started.record))),
                 Beginning::Ended => {
@@ -642,7 +677,7 @@ impl Host {
                 }
                 Beginning::NotReady => {
                     background::stop(vec![started.record], STOP_GRACE, &session)?;
-                    format!("{title} was not ready after {waited} and has been stopped")
+                    format!("{title} was not ready after {waited} and has been stopped{answer}")
                 }
             };
             let last = last_lines(&job.log);
@@ -721,7 +756,8 @@ impl Host {
         let slots = state.slots.into_iter().map(|(name, slot)| SlotValue {
             name,
             dir: slot.dir.shown().into_owned(),
-            env_names: slot.env.into_keys().collect(),
+            env_names: slot.env.names(),
+            env_files: slot.env.paths(),
         });
         Ok(Answer::Now(json(&slots.collect::<Vec<_>>())))
     }

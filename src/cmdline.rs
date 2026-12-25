@@ -158,10 +158,11 @@ impl Script {
 /// The two parts of `KEY=VALUE`.
 pub fn assignment(word: &Text) -> Option<(String, Text)> {
     let (name, value) = word.0.to_str()?.split_once('=')?;
-    is_name(name).then(|| (name.to_owned(), Text::from(value)))
+    is_variable(name).then(|| (name.to_owned(), Text::from(value)))
 }
 
-fn is_name(text: &str) -> bool {
+/// Whether a variable can have this name.
+pub fn is_variable(text: &str) -> bool {
     let is_word = |c: char| c == '_' || c.is_ascii_alphanumeric();
     text.chars().all(is_word) && text.starts_with(|c: char| !c.is_ascii_digit())
 }
@@ -302,7 +303,7 @@ impl Word {
         let end = (0..self.pieces.len()).find(|index| self.is_plain('=', *index))?;
         let name = &self.pieces[..end];
         let text: String = name.iter().map(|piece| piece.c).collect();
-        (name.iter().all(|piece| !piece.is_quoted) && is_name(&text)).then_some(text)
+        (name.iter().all(|piece| !piece.is_quoted) && is_variable(&text)).then_some(text)
     }
 }
 

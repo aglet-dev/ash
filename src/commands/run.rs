@@ -34,7 +34,11 @@ pub fn run(
     let session = context.session()?;
     let script = script(context, &session, &aims, &words, args.shell, call)?;
     let state = session.state()?;
-    let places = targets::resolve(&aims, &state, &context.current)?;
+    let mut places = targets::resolve(&aims, &state, &context.current)?;
+    let files = args.env.paths(&context.current);
+    for place in &mut places {
+        place.own_env.files.clone_from(&files);
+    }
     let request = jobs::Run {
         places,
         script,
@@ -206,7 +210,7 @@ fn print_raw(targets: &[Target], exit: i32) -> io::Result<Response> {
             }
             error += &notes;
             if target.is_open() {
-                error += &target.open_hints();
+                error += &target.open_hints(None);
             }
         } else {
             let end = if last == b'\n' { "" } else { "\n" };
@@ -224,12 +228,15 @@ fn print_raw(targets: &[Target], exit: i32) -> io::Result<Response> {
     })
 }
 
-pub fn copy_log(target: &Target, mut sink: impl FnMut(&[u8])) -> io::Result<()> {
-    let mut file = match File::open(&target.log) {
+pub fn copy_log(target: &Target, sink: impl FnMut(&[u8])) -> io::Result<()> {
+    match File::open(&target.log) {
         // The command has not started.
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        file => file?,
-    };
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        file => copy(file?, sink),
+    }
+}
+
+pub fn copy(mut file: File, mut sink: impl FnMut(&[u8])) -> io::Result<()> {
     let mut buffer = vec![0; 64 * 1024];
     loop {
         match file.read(&mut buffer) {

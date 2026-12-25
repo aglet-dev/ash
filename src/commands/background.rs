@@ -2,9 +2,9 @@
 
 use std::io;
 
-use ash::background::{self, Beginning, NewJob, Ready, Stopped};
+use ash::background::{self, Beginning, NewJob, Ready, Started, Stopped};
 use ash::config::{self, Config, DEFAULT_READY_WAIT, DEFAULT_WAIT, Overrides};
-use ash::fold::plural;
+use ash::fold::{Extent, plural};
 use ash::jobs::{self, variable};
 use ash::model::{Envelope, Error, exit};
 use ash::output::{self, Budget, RunResult, Target};
@@ -19,7 +19,7 @@ use serde::Serialize;
 
 use super::run::{script, show};
 use super::{Context, Response};
-use crate::cli::{StartArgs, StopArgs, WaitArgs};
+use crate::cli::{RestartArgs, StartArgs, StopArgs, WaitArgs};
 use crate::hints;
 
 // ----- ash start -----
@@ -31,6 +31,9 @@ struct StartData {
     /// `null` if nothing was said about when it is ready.
     ready: Option<bool>,
     waited_ms: u64,
+    /// The run that `ash restart` has stopped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stopped_run: Option<u64>,
     #[serde(flatten)]
     result: RunResult,
 }
@@ -61,19 +64,22 @@ pub fn start(
     let ready = Ready {
         port: args.wait_port,
         pattern: args.wait_pattern,
+        http: args.wait_http,
         timeout_ms: args.wait_timeout.unwrap_or(DEFAULT_READY_WAIT).as_millis() as u64,
     };
     if args.wait_timeout.is_some() && !ready.has_condition() {
-        let message = "--wait-timeout needs --wait-port or --wait-pattern";
+        let message = "--wait-timeout needs --wait-port, --wait-http or --wait-pattern";
         return Err(Error::usage(message));
     }
     let aims = args.target.aims();
     let session = context.session()?;
     let script = script(context, &session, &aims, &words, args.shell, call)?;
     let place = targets::resolve(&aims, &session.state()?, &context.current)?;
+    let mut place = place.into_iter().next().expect("there is one");
+    place.own_env.files = args.env.paths(&context.current);
     let job = NewJob {
         name,
-        place: place.into_iter().next().expect("there is one"),
+        place,
         script,
         ready,
         input: None,
@@ -93,9 +99,22 @@ pub fn begin(
     config: &Config,
     amend: impl FnOnce(&mut Target),
 ) -> Result<Response, Error> {
-    let has_condition = job.ready.has_condition();
     let started = background::start(job, session)?;
+    report(context, command, &started, None, config, amend)
+}
+
+/// Prints how a job has begun, and what has come of the one before.
+fn report(
+    context: &Context,
+    command: &'static str,
+    started: &Started,
+    before: Option<&Stopped>,
+    config: &Config,
+    amend: impl FnOnce(&mut Target),
+) -> Result<Response, Error> {
     let record = &started.record;
+    let ready = record.job.ready.as_ref();
+    let has_condition = ready.is_some_and(Ready::has_condition);
     let mut target = Target::new(&record.job, record.now());
     amend(&mut target);
     let waited = output::duration(started.waited.as_millis() as u64);
@@ -116,7 +135,10 @@ pub fn begin(
             }
         }
     };
-    target.outcome.notes.push(note);
+    target.outcome.notes.extend(before.map(line));
+    let answer = started.last_answer.as_ref();
+    let answer = answer.map_or(String::new(), |answer| format!("; {answer}"));
+    target.outcome.notes.push(note + &answer);
     let failed = |error: io::Error| jobs::cannot_read(&target, &error);
     if !context.is_json {
         let text = target.render(config.max_chars).map_err(failed)?;
@@ -135,6 +157,7 @@ pub fn begin(
         pid,
         ready: has_condition.then_some(started.beginning == Beginning::Runs),
         waited_ms: started.waited.as_millis() as u64,
+        stopped_run: before.map(|before| before.record.job.run),
         result: data.results.into_iter().next().expect("there is one"),
     };
     let envelope = Envelope {
@@ -143,6 +166,29 @@ pub fn begin(
         ..Envelope::new(command, exit == 0, data)
     };
     Ok(Response::json(&envelope, exit))
+}
+
+// ----- ash restart -----
+
+pub fn restart(context: &Context, args: RestartArgs) -> Result<Response, Error> {
+    let config = Config::resolve(&context.limits, variable)?;
+    let session = context.session()?;
+    let Some(id) = args.job else {
+        return Err(which("restart", &session));
+    };
+    let record = session.find(Some(&id))?;
+    let command = record.job.script.source();
+    let (stopped, started) = background::restart(record, &session)?;
+    report(
+        context,
+        "restart",
+        &started,
+        Some(&stopped),
+        &config,
+        |target| {
+            target.command = Some(command);
+        },
+    )
 }
 
 // ----- ash wait -----
@@ -235,7 +281,10 @@ pub fn stop(context: &Context, args: StopArgs) -> Result<Response, Error> {
     }
     let grace = args.grace.unwrap_or(STOP_GRACE);
     let stopped = background::stop(records, grace, &session)?;
-    let text = stopped.iter().map(line).collect();
+    let text = stopped
+        .iter()
+        .map(|stopped| format!("[ash] {}\n", line(stopped)));
+    let text = text.collect();
     let data = stopped.into_iter().map(|stopped| StoppedData {
         run: stopped.record.job.run,
         status: stopped.record.now().status,
@@ -258,12 +307,12 @@ fn line(stopped: &Stopped) -> String {
     match (stopped.was_running, stopped.left) {
         (true, _) if target.outcome.status == Status::Stopped => {
             let ran = output::duration(target.outcome.duration_ms);
-            format!("[ash] stopped {title}, which ran for {ran}\n")
+            format!("stopped {title}, which ran for {ran}")
         }
         // It was faster, or has not let itself be stopped.
-        (true, _) => format!("[ash] {title} has ended: {}\n", target.end()),
-        (false, 0) => format!("[ash] {title} had already ended: {}\n", target.end()),
-        (false, _) => format!("[ash] ended {left} that {title} had left\n"),
+        (true, _) => format!("{title} has ended: {}", target.end()),
+        (false, 0) => format!("{title} had already ended: {}", target.end()),
+        (false, _) => format!("ended {left} that {title} had left"),
     }
 }
 
@@ -283,6 +332,9 @@ struct JobData {
     pid: Option<u32>,
     duration_ms: u64,
     log: String,
+    /// Where `ash log RUN:N-` goes on, and how long nothing was printed.
+    next_line: Option<usize>,
+    silent_ms: Option<u64>,
 }
 
 pub fn status(context: &Context, id: &Id) -> Result<Response, Error> {
@@ -290,6 +342,8 @@ pub fn status(context: &Context, id: &Id) -> Result<Response, Error> {
     let record = session.find(Some(id))?;
     let target = Target::new(&record.job, record.now());
     let is_open = target.is_open();
+    let extent = is_open.then(|| Extent::of(&target.log)).transpose();
+    let extent = extent.map_err(|error| jobs::cannot_read(&target, &error))?;
     let data = JobData {
         run: target.run,
         dir: target.dir.clone(),
@@ -306,14 +360,24 @@ pub fn status(context: &Context, id: &Id) -> Result<Response, Error> {
         log: target.log.to_string_lossy().into_owned(),
         slot: target.slot.clone(),
         job: target.job.clone(),
+        next_line: extent.map(|extent| extent.last + 1),
+        silent_ms: target.silent_ms(),
     };
     let time = match target.outcome.status {
         Status::Queued | Status::Lost => String::new(),
         _ => format!(" ({})", output::duration(data.duration_ms)),
     };
     let pid = data.pid.map_or(String::new(), |pid| format!(" pid {pid}"));
-    let mut text = format!("[ash] {}: {}{time}{pid}\n", record.title(), target.end());
+    let silence = target.silence();
+    let silence = silence.map_or(String::new(), |silence| format!(", {silence}"));
+    let end = target.end();
+    let mut text = format!("[ash] {}: {end}{time}{pid}{silence}\n", record.title());
     text += &format!("dir:     {}\ncommand: {}\n", data.dir, data.command);
     text += &format!("log:     {}\n", ash(&format!("log {}", target.run)));
+    if let Some(next) = data.next_line {
+        let lines = plural(next - 1, "line");
+        let next = ash(&format!("log {}:{next}-", target.run));
+        text += &format!("         {lines} so far; later, new ones: {next}\n");
+    }
     Ok(context.respond("status", data, text))
 }

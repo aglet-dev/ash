@@ -3,11 +3,13 @@
 
 use std::ffi::{OsStr, OsString};
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ash::cmdline::assignment;
 use ash::config::{Overrides, parse_duration, parse_limit, parse_switch};
+use ash::env_file;
+use ash::http::Url;
 use ash::jobs::Which;
 use ash::model::Error;
 use ash::session::{Id, is_name};
@@ -65,6 +67,9 @@ pub enum Subcommand {
         override_usage = "ash start [OPTIONS] NAME -- PROGRAM [ARGUMENT]...\nash start [OPTIONS] NAME 'COMMAND LINE'\nash start [OPTIONS] NAME --shell 'TEXT'"
     )]
     Start(StartArgs),
+    /// Stop a command in the background and start it again as it was
+    #[command(override_usage = "ash restart [OPTIONS] JOB")]
+    Restart(RestartArgs),
     /// Wait until commands in the background have ended
     #[command(override_usage = "ash wait [OPTIONS] JOB...")]
     Wait(WaitArgs),
@@ -114,6 +119,7 @@ impl Subcommand {
             Self::Log(_) => "log",
             Self::Use(_) => "use",
             Self::Start(_) => "start",
+            Self::Restart(_) => "restart",
             Self::Wait(_) => "wait",
             Self::Stop(_) => "stop",
             Self::Status { .. } => "status",
@@ -200,6 +206,9 @@ pub struct RunArgs {
     pub shell: Option<OsString>,
 
     #[command(flatten)]
+    pub env: EnvFileArg,
+
+    #[command(flatten)]
     pub how: HowArgs,
 }
 
@@ -231,6 +240,11 @@ pub struct HowArgs {
     /// Commands that run at the same time [env: ASH_CONCURRENCY] [default: 4]
     #[arg(short = 'j', value_name = "N", value_parser = parse_limit)]
     pub concurrency: Option<NonZeroUsize>,
+
+    /// With several directories: once a command has failed, end those that run and
+    /// do not start the others
+    #[arg(long)]
+    pub fail_fast: bool,
 
     /// Characters shown of all commands together [env: ASH_MAX_TOTAL_CHARS]
     /// [default: 24000]
@@ -269,6 +283,7 @@ impl HowArgs {
             concurrency: self.concurrency,
             detach_after,
             timeout: self.timeout,
+            fail_fast: self.fail_fast,
             ..shared.clone()
         })
     }
@@ -323,9 +338,17 @@ pub struct StartArgs {
     #[arg(long, value_name = "TEXT", conflicts_with = "command")]
     pub shell: Option<OsString>,
 
+    #[command(flatten)]
+    pub env: EnvFileArg,
+
     /// Return when this port on this machine accepts connections
     #[arg(long, value_name = "PORT", value_parser = clap::value_parser!(u16).range(1..))]
     pub wait_port: Option<u16>,
+
+    /// Return when this address on this machine answers with 2xx or 3xx, such as
+    /// http://127.0.0.1:3000/health
+    #[arg(long, value_name = "URL", value_parser = clap::value_parser!(Url))]
+    pub wait_http: Option<Url>,
 
     /// Return when a line of the output matches this regular expression
     #[arg(long, value_name = "REGEX")]
@@ -335,6 +358,13 @@ pub struct StartArgs {
     /// [default: 30s]
     #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
     pub wait_timeout: Option<Duration>,
+}
+
+#[derive(clap::Args)]
+pub struct RestartArgs {
+    /// The name or the number of the job, as in `ash restart api-srv`
+    #[arg(value_name = "JOB", value_parser = Id::parse)]
+    pub job: Option<Id>,
 }
 
 #[derive(clap::Args)]
@@ -417,14 +447,36 @@ pub struct BindArgs {
 }
 
 #[derive(clap::Args)]
+pub struct EnvFileArg {
+    /// Read variables for the command from this file at each start, can be
+    /// repeated
+    #[arg(long = "env-file", value_name = "PATH")]
+    files: Vec<PathBuf>,
+}
+
+impl EnvFileArg {
+    /// Whole paths, since commands run elsewhere.
+    pub fn paths(self, current: &Path) -> Vec<Text> {
+        let whole = |file: PathBuf| {
+            let file = current.join(file);
+            std::path::absolute(&file).unwrap_or(file).into()
+        };
+        self.files.into_iter().map(whole).collect()
+    }
+}
+
+#[derive(clap::Args)]
 pub struct EnvArgs {
     /// Set this variable for commands in the directory, can be repeated
     #[arg(long = "env", value_name = "KEY=VALUE")]
     env: Vec<OsString>,
+
+    #[command(flatten)]
+    files: EnvFileArg,
 }
 
 impl EnvArgs {
-    pub fn parse(self) -> Result<Env, Error> {
+    pub fn parse(self, current: &Path) -> Result<Env, Error> {
         let parse = |given: OsString| {
             let given = Text(given);
             assignment(&given).ok_or_else(|| {
@@ -434,7 +486,13 @@ impl EnvArgs {
                 ))
             })
         };
-        self.env.into_iter().map(parse).collect()
+        let vars = self.env.into_iter().map(parse).collect::<Result<_, _>>()?;
+        let env = Env {
+            files: self.files.paths(current),
+            vars,
+        };
+        env_file::variables(&env)?;
+        Ok(env)
     }
 }
 

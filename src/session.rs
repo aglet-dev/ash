@@ -67,6 +67,7 @@ pub struct Position {
     pub cwd: Text,
     /// The name by which it was chosen.
     pub cwd_slot: Option<String>,
+    #[serde(default, skip_serializing_if = "Env::is_empty")]
     pub env: Env,
 }
 
@@ -74,6 +75,7 @@ pub struct Position {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Slot {
     pub dir: Text,
+    #[serde(default, skip_serializing_if = "Env::is_empty")]
     pub env: Env,
 }
 
@@ -83,6 +85,8 @@ pub struct Expired {
     pub cwd: Option<Text>,
     /// Names of variables, whose values are gone.
     pub env: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_files: Vec<String>,
     pub slots: BTreeMap<String, Text>,
     /// Jobs that ran until then.
     pub stopped: Vec<String>,
@@ -151,6 +155,9 @@ impl State {
             message += &format!(", and {} was stopped", expired.stopped.join(", "));
         }
         let mut args = vec!["use".to_owned(), cwd.shown().into_owned()];
+        for file in &expired.env_files {
+            args.extend(["--env-file".to_owned(), file.clone()]);
+        }
         for name in &expired.env {
             args.extend(["--env".to_owned(), format!("{name}=VALUE")]);
         }
@@ -171,6 +178,7 @@ impl State {
                 origin: Origin::Slot,
                 dir: slot.dir.clone(),
                 env: slot.env.clone(),
+                own_env: Env::default(),
             });
         }
         let lost = self

@@ -18,6 +18,8 @@ ash @all -- git status --short         # in every directory that has a name, at 
   stays as it is, unless you add `--force`.
 - `--env` can be repeated. The value is kept as it is. Your own shell can fill it in, as in
   `--env "PATH=$PWD/api/.venv/bin:$PATH"` for a Python environment.
+- `--env-file .env` takes variables from a file, which is read at each start. Use it for secrets.
+  `ash skills run` has the forms that such a file can have.
 - `ash status` lists the names, with those of the variables but without their values.
 
 Names belong to the session and end with it. `ash unbind api` takes one away.

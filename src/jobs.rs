@@ -9,7 +9,7 @@ use crate::capture::{Mode, older_log};
 use crate::client::{Connection, Leave, Takes, own_input};
 use crate::cmdline::Script;
 use crate::config::{self, Config, Overrides};
-use crate::fold::{self, Keep};
+use crate::fold::{self, Extent, Keep};
 use crate::model::{Error, ErrorCode};
 use crate::output::{RUNNING_LINES, Target};
 use crate::process::{self, FolderId};
@@ -95,8 +95,19 @@ pub struct Started {
     folder: Option<FolderId>,
 }
 
+/// Looks into every file with variables before anything runs.
+pub fn check_variables<'a>(places: impl IntoIterator<Item = &'a Place>) -> Result<(), Error> {
+    for place in places {
+        if !place.env.files.is_empty() || !place.own_env.files.is_empty() {
+            place.variables()?;
+        }
+    }
+    Ok(())
+}
+
 /// Gives each command a number and starts them.
 pub fn start(run: Run, session: &Session, config: &Config, takes: Takes) -> Result<Started, Error> {
+    check_variables(&run.places)?;
     let count = run.places.len() as u64;
     let take = |state: &mut session::State| Ok((state.take_numbers(count), session.folder_id()));
     let (first, folder) = session.update(take)?;
@@ -121,6 +132,7 @@ pub fn start(run: Run, session: &Session, config: &Config, takes: Takes) -> Resu
         folder,
         is_locked: false,
         concurrency: config.concurrency,
+        fail_fast: config.fail_fast,
     };
     let connection = Connection::open(start, takes)?;
     Ok(Started {
@@ -264,13 +276,17 @@ pub struct Log {
     pub target: Target,
     /// `None` for the whole log, folded.
     pub part: Option<Part>,
+    pub extent: Extent,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Part {
+    /// Empty if nothing has come since the last look.
     pub lines: (usize, usize),
     pub keep: Keep,
     pub total: usize,
+    /// Whether it was asked for all that follows, whatever that is by then.
+    pub goes_on: bool,
 }
 
 pub fn log(session: &Session, which: &Which, tail: Option<usize>) -> Result<Log, Error> {
@@ -288,26 +304,44 @@ pub fn log(session: &Session, which: &Which, tail: Option<usize>) -> Result<Log,
     let run = target.run;
     let not_found = |message: String| Error::new(ErrorCode::NotFound, message);
     let tail = tail.or(status.is_open().then_some(RUNNING_LINES));
+    // The log has everything if the record had the end before.
+    let extent = Extent::of(&target.log).map_err(|error| cannot_read(&target, &error))?;
     let part = match (which.lines, tail) {
         (None, None) => None,
         (lines, tail) => {
-            let total =
-                fold::count_lines(&target.log).map_err(|error| cannot_read(&target, &error))?;
+            // Nobody knows yet what the last line will be.
+            let total = match status.is_open() {
+                true => extent.last,
+                false => extent.total(),
+            };
+            let goes_on = lines.is_some_and(|(_, end)| end == usize::MAX);
             let (lines, keep) = match (lines, tail) {
+                (Some((start, _)), _) if goes_on && start == total + 1 => {
+                    ((start, total), Keep::Start)
+                }
                 (Some((start, _)), _) if start > total => {
                     let lines = fold::plural(total, "line");
                     return Err(not_found(format!("the log of run {run} has only {lines}")));
                 }
                 (Some((start, end)), _) => ((start, end.min(total)), Keep::Start),
                 (None, tail) => {
-                    let tail = tail.unwrap_or(total);
-                    ((total.saturating_sub(tail) + 1, total), Keep::End)
+                    let start = total.saturating_sub(tail.unwrap_or(total)) + 1;
+                    ((start.max(extent.first), total), Keep::End)
                 }
             };
-            Some(Part { lines, keep, total })
+            Some(Part {
+                lines,
+                keep,
+                total,
+                goes_on,
+            })
         }
     };
-    Ok(Log { target, part })
+    Ok(Log {
+        target,
+        part,
+        extent,
+    })
 }
 
 pub fn cannot_read(target: &Target, error: &io::Error) -> Error {

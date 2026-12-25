@@ -6,12 +6,46 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::env_file;
 use crate::model::{Error, ErrorCode};
 use crate::session::State;
 use crate::text::Text;
 
-/// Variables of a directory. Their values are never printed.
-pub type Env = BTreeMap<String, Text>;
+pub type Variables = BTreeMap<String, Text>;
+
+/// Variables for commands. Their values are never printed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Env {
+    /// Whole paths of files with variables, which are read at each start.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<Text>,
+    /// These win over those in the files.
+    #[serde(skip_serializing_if = "Variables::is_empty")]
+    pub vars: Variables,
+}
+
+impl Env {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// What follows wins.
+    pub fn extend(&mut self, other: Self) {
+        self.files.extend(other.files);
+        self.vars.extend(other.vars);
+    }
+
+    /// Names only, as everywhere.
+    pub fn names(&self) -> Vec<String> {
+        self.vars.keys().cloned().collect()
+    }
+
+    pub fn paths(&self) -> Vec<String> {
+        let shown = |file: &Text| file.shown().into_owned();
+        self.files.iter().map(shown).collect()
+    }
+}
 
 /// A directory as it was asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,7 +77,12 @@ pub struct Place {
     pub slot: Option<String>,
     pub origin: Origin,
     pub dir: Text,
+    /// Of the session, or of its name.
+    #[serde(default, skip_serializing_if = "Env::is_empty")]
     pub env: Env,
+    /// Given together with the command, which wins over the others.
+    #[serde(default, skip_serializing_if = "Env::is_empty")]
+    pub own_env: Env,
 }
 
 impl Place {
@@ -54,8 +93,16 @@ impl Place {
             slot: None,
             origin: Origin::Dir,
             dir: dir.into(),
-            env: Env::new(),
+            env: Env::default(),
+            own_env: Env::default(),
         }
+    }
+
+    /// The variables for its commands, as the files have them now.
+    pub fn variables(&self) -> Result<Variables, Error> {
+        let mut all = env_file::variables(&self.env)?;
+        all.extend(env_file::variables(&self.own_env)?);
+        Ok(all)
     }
 }
 

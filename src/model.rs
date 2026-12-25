@@ -37,6 +37,8 @@ pub enum ErrorCode {
     Expired,
     /// A name for a directory that is not bound, or bound to something else.
     Slot,
+    /// A file of `--env-file` is missing, or something in it is not clear.
+    EnvFile,
     /// There is no such run or job.
     NotFound,
     /// A job with this name still runs.

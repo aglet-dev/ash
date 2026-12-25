@@ -451,6 +451,14 @@ console.log('a');
 await ash.start('srv', ['aid', 'hold', 'pids', '60000']);
 await ash.run(['aid', 'hold', 'pids', '60000']);";
         let mut command = workspace.command(&["eval", code]);
+        // A shell ignores it for what runs in its background, and so for tests.
+        // SAFETY: only makes a system call.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut command, || {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                Ok(())
+            });
+        }
         command
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -803,4 +811,27 @@ return [errors.length, moreErrors, errors[1], good.errors];
     let judge = ard::digest::recognise::judge;
     let is_error = |line: &&str| judge(line).rank == ard::digest::recognise::Rank::Error;
     assert_eq!(log.lines().filter(is_error).count(), 70);
+}
+
+/// The one that is first is the answer, and the wait for the others ends with
+/// the script.
+#[test]
+fn the_first_of_several_jobs_can_be_waited_for() {
+    let workspace = Workspace::new();
+    workspace.run(&["start", "stays", "aid hold pids 60000"]);
+    let code = "
+await ash.start('slow', ['aid', 'hold', 'pids', '60000'], { keep: true });
+await ash.start('fast', 'aid sleep 400 && aid fail 3');
+const first = await Promise.race(['stays', 'slow', 'fast'].map(name =>
+  ash.wait(name).then(result => [name, result.code])));
+const after = await ash.run(['aid', 'out', 'x']);
+return [first, after.stdout, (await ash.status('slow')).status];
+";
+    let output = script(&workspace, &["--timeout", "20"], code);
+    let expected = json!([["fast", 3], "x\n", "running"]);
+    assert_eq!(returned(&output), expected);
+    assert!(output.took < Duration::from_secs(5), "{:?}", output.took);
+    // To lose the race ends no job.
+    let jobs = workspace.noted("pids", 2);
+    assert!(jobs.iter().all(common::is_running));
 }

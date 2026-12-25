@@ -84,6 +84,7 @@ fn execute(cli: Cli, given: Option<Given>, args: &[OsString], called_at: Instant
             let call = hints::Call::new(args, given);
             commands::background::start(&context, args_of_start, has_name, &call)
         }
+        Subcommand::Restart(args) => commands::background::restart(&context, args),
         Subcommand::Wait(args) => commands::background::wait(&context, args),
         Subcommand::Stop(args) => commands::background::stop(&context, args),
         Subcommand::Status { job: None } => commands::session::status(&context),
@@ -115,11 +116,16 @@ fn explain(
         _ => {
             let message = error.to_string();
             let message = message.trim().strip_prefix("error: ").unwrap_or(&message);
+            let mut message = message.trim().to_owned();
+            if error.kind() == ErrorKind::UnknownArgument && args.iter().any(|arg| arg == "--edit")
+            {
+                message += "\n\n--edit takes one path: --edit a.rs --edit b.rs";
+            }
             let mut names = definition.get_subcommands().map(Command::get_name);
             // The definition has the name for as long as the program runs.
             let name = names.find(|name| Some(*name) == command.as_deref());
             let name = name.map(|name| &*name.to_owned().leak());
-            Response::refused(name, Error::usage(message.trim()), is_json)
+            Response::refused(name, Error::usage(message), is_json)
         }
     }
 }

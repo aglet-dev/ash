@@ -498,6 +498,7 @@ fn a_log_that_is_full_ends_the_command() {
         folder: None,
         is_locked: true,
         concurrency: 1,
+        fail_fast: false,
     };
     send(&mut to, &Request::Start(start)).unwrap();
     let mut outcomes = None;

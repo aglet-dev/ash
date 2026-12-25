@@ -37,6 +37,7 @@ impl Supervisor {
                 folder: None,
                 is_locked: true,
                 concurrency,
+                fail_fast: false,
             }),
         )
         .unwrap();

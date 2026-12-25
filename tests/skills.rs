@@ -7,9 +7,9 @@ use std::collections::BTreeSet;
 
 use common::Workspace;
 
-const COMMANDS: [&str; 12] = [
-    "run", "again", "eval", "log", "start", "wait", "stop", "use", "status", "bind", "unbind",
-    "end",
+const COMMANDS: [&str; 13] = [
+    "run", "again", "eval", "log", "start", "restart", "wait", "stop", "use", "status", "bind",
+    "unbind", "end",
 ];
 
 fn printed(args: &[&str]) -> String {
@@ -208,6 +208,7 @@ fn project() -> Workspace {
     workspace.put("src/lib.rs", "");
     workspace.put("x.rs", "fn x() {}\n");
     workspace.put("script.js", "return 1");
+    workspace.put(".env", "PORT=3000\n");
     let mut git = std::process::Command::new("git");
     git.args(["init", "-q"]).current_dir(&workspace.root);
     assert!(git.status().unwrap().success());

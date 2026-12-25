@@ -13,7 +13,7 @@ ash status 12        # one run or job, with its process number and its command
 ```text
 [ash] session=task-42 cwd=/repo/api (env: RUST_LOG)
 slots: api /repo/api | web /repo/web (env: PORT)
-jobs:  api-srv #13 running 4m02s | web-build-91c0 #15 exit=0
+jobs:  api-srv #13 running 4m02s (no output for 3m10s) | web-build-91c0 #15 exit=0
 left:  #12 api 1 process (pgid 48210)
 runs:  #16 api exit=101 cargo test | #14 web exit=0 git status --short
 ```
@@ -22,10 +22,11 @@ runs:  #16 api exit=101 cargo test | #14 web exit=0 git status --short
   is the directory in which you call `ash`.
 - `slots` are the names from `ash bind`, as in `ash @api`.
 - `jobs` are commands in the background, from `ash start` or because they took long: all that
-  run, and the last 5 that have ended.
+  run, and the last 5 that have ended. After 30 seconds without output, it says for how long: a
+  server may be idle, but a build may hang.
 - `left` are processes that a finished command has left running. `ash stop 12` ends them.
 - `runs` are the last 5 others, the latest first. `ash log 16` prints the output of one.
-- Of variables, only the names are shown. Their values may be secrets.
+- Of variables, only the names are shown, and of files with variables the path. The values may be secrets.
 - A line without content is left out. It changes nothing, and the exit code is 0.
 
 ## Arguments and options

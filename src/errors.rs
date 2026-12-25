@@ -57,9 +57,7 @@ pub fn find(log: &Path, dir: &Path) -> io::Result<(Vec<Found>, usize)> {
         waiting: Waiting::Nothing,
         asserted: Vec::new(),
     };
-    let mut number = 0;
-    fold::each_text_line(log, |text| {
-        number += 1;
+    fold::each_text_line(log, |number, text| {
         finder.take(number, text);
         ControlFlow::Continue(())
     })?;

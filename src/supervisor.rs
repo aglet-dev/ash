@@ -25,6 +25,7 @@ use crate::protocol::{
 };
 use crate::record::{Record, stop_file};
 use crate::session::{LOCK, now_ms};
+use crate::targets::Variables;
 use crate::text::Text;
 
 /// The hidden command that runs `main`.
@@ -41,6 +42,8 @@ pub const LAST_WAIT: Duration = Duration::from_secs(1);
 /// What is left in a pipe is read by then, although a process still holds it.
 const DRAIN: Duration = Duration::from_millis(100);
 const POLL: Duration = Duration::from_millis(5);
+
+const BECAUSE_OF_FAILURE: &str = "because another command of this call has failed (--fail-fast)";
 
 pub fn main() -> io::Result<()> {
     process::detach_from_terminal();
@@ -216,7 +219,7 @@ fn serve(start: &Start, mut from: File, to: File, signals: PipeReader) {
         loop {
             let index = next.fetch_add(1, Ordering::SeqCst);
             match start.jobs.get(index) {
-                Some(job) => run(index, job, &shared),
+                Some(job) => run(index, job, start.fail_fast, &shared),
                 None => return,
             }
         }
@@ -296,7 +299,7 @@ enum Event {
 }
 
 /// Runs one job, writes its record and keeps the result.
-fn run(index: usize, job: &Job, shared: &Mutex<Shared>) {
+fn run(index: usize, job: &Job, fail_fast: bool, shared: &Mutex<Shared>) {
     let (sender, events) = mpsc::channel();
     let (refused, log) = {
         let mut shared = lock(shared);
@@ -316,10 +319,32 @@ fn run(index: usize, job: &Job, shared: &Mutex<Shared>) {
         (refused, entry.files.log.clone())
     };
     let outcome = match refused {
-        Some(reason) => reason.outcome(),
+        Some(reason) => {
+            let mut outcome = reason.outcome();
+            if reason == Reason::Failure {
+                outcome
+                    .notes
+                    .push(format!("not started, {BECAUSE_OF_FAILURE}"));
+            }
+            outcome
+        }
         None => execute(index, job, &log, shared, sender, events),
     };
+    // One that somebody has stopped tells nothing about the others.
+    let has_failed = !outcome.is_ok()
+        && !matches!(
+            outcome.status,
+            Status::Stopped | Status::Interrupted | Status::Cancelled
+        );
     let mut shared = lock(shared);
+    if fail_fast && has_failed {
+        let others = shared.jobs.iter_mut().enumerate();
+        others.for_each(|(other, job)| {
+            if other != index {
+                job.stop(Reason::Failure, GRACE);
+            }
+        });
+    }
     let entry = &mut shared.jobs[index];
     entry.record.outcome = outcome;
     entry.save();
@@ -335,21 +360,27 @@ fn execute(
     events: Receiver<Event>,
 ) -> Outcome {
     let start = Instant::now();
+    let refused = |note: String| {
+        let mut outcome = Outcome::new(Status::SpawnError, Some(exit::FAILURE));
+        outcome.notes.push(note);
+        outcome
+    };
+    let variables = match job.place.variables() {
+        Ok(variables) => variables,
+        Err(error) => return refused(error.message),
+    };
     let capture = Capture::start(job.capture, log, job.log_limit, &sender, Event::Capture);
     let (writers, capture) = match capture {
         Ok(started) => started,
         Err(error) => {
-            let mut outcome = Outcome::new(Status::SpawnError, Some(exit::FAILURE));
             let log = job.log.shown();
-            outcome
-                .notes
-                .push(format!("cannot write the log {log}: {error}"));
-            return outcome;
+            return refused(format!("cannot write the log {log}: {error}"));
         }
     };
     let mut run = Run {
         index,
         job,
+        variables,
         shared,
         sender,
         events,
@@ -378,6 +409,9 @@ fn execute(
     };
     outcome.duration_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
     outcome.masked_failures = run.masked;
+    if outcome.status == Status::Cancelled {
+        run.notes.push(format!("ended, {BECAUSE_OF_FAILURE}"));
+    }
     outcome.notes = run.notes;
     outcome.left = run.left;
     outcome
@@ -435,6 +469,8 @@ enum Reason {
     Cancel,
     /// Another call has asked for it.
     Stop,
+    /// Another command of the same call has failed.
+    Failure,
     /// The log has reached its limit.
     Full,
     /// The command has ended, but something it has started has not.
@@ -448,6 +484,7 @@ impl Reason {
             Self::Timeout => (Status::Timeout, Some(exit::TIMEOUT)),
             Self::Full => (Status::OutputLimit, Some(exit::FAILURE)),
             Self::Stop => (Status::Stopped, Some(exit::STOPPED)),
+            Self::Failure => (Status::Cancelled, None),
             Self::Cancel | Self::Leftover => (Status::Interrupted, None),
         };
         Outcome::new(status, code)
@@ -464,6 +501,8 @@ struct Stopping {
 struct Run<'a> {
     index: usize,
     job: &'a Job,
+    /// Of its directory and of the call.
+    variables: Variables,
     shared: &'a Mutex<Shared>,
     sender: Sender<Event>,
     events: Receiver<Event>,
@@ -589,7 +628,7 @@ impl Run<'_> {
             // As after `cd`: some programs ask it before they ask the system.
             env.push(("PWD".to_owned(), dir.into()));
         }
-        let of_place = self.job.place.env.iter();
+        let of_place = self.variables.iter();
         env.extend(of_place.map(|(name, value)| (name.clone(), value.0.clone())));
         let given = command.env.iter();
         env.extend(given.map(|(name, value)| (name.clone(), value.0.clone())));
@@ -671,7 +710,7 @@ impl Run<'_> {
                 true => name.eq_ignore_ascii_case(wanted),
                 false => name == wanted,
             };
-            let of_place = self.job.place.env.iter();
+            let of_place = self.variables.iter();
             let given = command.env.iter().map(|(name, value)| (name, value));
             let mut all = of_place.chain(given).filter(|(name, _)| is_it(name));
             let last = all.next_back();

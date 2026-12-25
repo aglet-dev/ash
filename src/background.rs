@@ -5,6 +5,7 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::Path;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,19 +18,27 @@ use crate::client::{Connection, Input, Takes};
 use crate::cmdline::Script;
 use crate::config::{Overrides, ROTATE_AT};
 use crate::fold::clean;
+use crate::http::Url;
+use crate::jobs::check_variables;
 use crate::model::{Error, ErrorCode};
 use crate::process::{self, STOP_SOME};
 use crate::protocol::{Job, LogLimit, Start, Status};
 use crate::record::{Record, stop_file};
 use crate::session::{Id, Session};
-use crate::supervisor::LAST_WAIT;
-use crate::targets::Place;
+use crate::supervisor::{LAST_WAIT, STOP_GRACE};
+use crate::targets::{Place, directory};
 use crate::text::ash;
 
 /// A command that cannot work often ends at once. To see that is worth a moment.
 const FIRST_LOOK: Duration = Duration::from_millis(300);
 /// How often to look at the record of a job: often at first, and then less.
 const POLL: [Duration; 2] = [Duration::from_millis(5), Duration::from_millis(50)];
+/// Until an address is asked again that has not answered well.
+const ASK_AGAIN: Duration = Duration::from_millis(100);
+/// Until it is asked once more although the last question has no answer.
+const ASK_BESIDES: Duration = Duration::from_secs(5);
+/// What a port may take to become free after its job has ended.
+const FREE_PORT: Duration = Duration::from_secs(5);
 /// Longer than a server on this machine takes to accept a connection.
 const CONNECT: Duration = Duration::from_millis(200);
 
@@ -41,12 +50,22 @@ pub struct Ready {
     pub port: Option<u16>,
     /// A regular expression for a line of the output.
     pub pattern: Option<String>,
+    /// An address that has to answer with 2xx or 3xx.
+    #[serde(default)]
+    pub http: Option<Url>,
+    /// Zero stands for no limit.
     pub timeout_ms: u64,
 }
 
 impl Ready {
     pub fn has_condition(&self) -> bool {
-        self.port.is_some() || self.pattern.is_some()
+        self.port.is_some() || self.pattern.is_some() || self.http.is_some()
+    }
+
+    /// Those that nobody else may have.
+    fn ports(&self) -> impl Iterator<Item = u16> {
+        let of_url = self.http.as_ref().map(|url| url.port);
+        self.port.into_iter().chain(of_url)
     }
 }
 
@@ -74,6 +93,8 @@ pub struct Started {
     pub record: Record,
     pub beginning: Beginning,
     pub waited: Duration,
+    /// What an address has answered if that was not enough.
+    pub last_answer: Option<String>,
 }
 
 /// Starts a job that goes on until it ends by itself or is stopped, and waits
@@ -95,9 +116,8 @@ pub struct Launched {
 /// `copy` as in `Takes`
 pub fn launch(new: NewJob, session: &Session, copy: bool) -> Result<Launched, Error> {
     let watch = Watch::new(new.ready.clone())?;
-    if let Some(port) = new.ready.port
-        && accepts(port)
-    {
+    check_variables([&new.place])?;
+    if let Some(port) = new.ready.ports().find(|port| accepts(*port)) {
         let message =
             format!("port {port} is already in use, so it could not tell when this is ready");
         return Err(Error::new(
@@ -112,8 +132,9 @@ pub fn launch(new: NewJob, session: &Session, copy: bool) -> Result<Launched, Er
         let old = state.jobs.get(&new.name).and_then(|run| session.load(*run));
         if let Some(old) = old.filter(Record::is_open) {
             let message = format!(
-                "{} still runs\nto stop it: {}",
+                "{} still runs\nto start it anew: {}\nto stop it: {}",
                 old.title(),
+                ash(&format!("restart {}", new.name)),
                 ash(&format!("stop {}", new.name))
             );
             return Err(Error::new(ErrorCode::Running, message));
@@ -141,6 +162,7 @@ pub fn launch(new: NewJob, session: &Session, copy: bool) -> Result<Launched, Er
         folder: session.folder_id(),
         is_locked: true,
         concurrency: 1,
+        fail_fast: false,
     };
     let mut connection = Connection::open(
         start,
@@ -163,7 +185,7 @@ pub fn launch(new: NewJob, session: &Session, copy: bool) -> Result<Launched, Er
 fn user_of(port: u16, session: &Session) -> String {
     let is_user = |record: &Record| {
         let ready = record.job.ready.as_ref();
-        ready.is_some_and(|ready| ready.port == Some(port)) && record.is_open()
+        ready.is_some_and(|ready| ready.ports().any(|other| other == port)) && record.is_open()
     };
     match running(session).into_iter().find(is_user) {
         Some(record) => format!(
@@ -184,6 +206,13 @@ pub struct Watch {
     /// Bytes of the log that were read, and what came after the last line break.
     read: u64,
     line: Vec<u8>,
+    /// Whether the address has answered as it should.
+    has_answered: bool,
+    /// Questions that are under way, and when the next one may follow.
+    questions: Vec<Receiver<Result<u16, String>>>,
+    ask_at: Instant,
+    last_answer: Option<String>,
+    deadline: Option<Instant>,
 }
 
 impl Watch {
@@ -194,10 +223,15 @@ impl Watch {
         })?;
         Ok(Self {
             has_matched: pattern.is_none(),
+            has_answered: ready.http.is_none(),
             ready,
             pattern,
             read: 0,
             line: Vec::new(),
+            questions: Vec::new(),
+            ask_at: Instant::now(),
+            last_answer: None,
+            deadline: None,
         })
     }
 
@@ -208,11 +242,14 @@ impl Watch {
             record.ok_or_else(|| Error::io("the record of the job is gone, as after 'ash end'"))
         };
         let started_at = Instant::now();
+        let limit = Duration::from_millis(self.ready.timeout_ms);
+        self.deadline = (!limit.is_zero()).then(|| started_at + limit);
         let beginning = self.wait(job.log.as_path(), || Ok(load()?.is_open()))?;
         Ok(Started {
             record: load()?,
             beginning,
             waited: started_at.elapsed(),
+            last_answer: self.last_answer.filter(|_| !self.has_answered),
         })
     }
 
@@ -246,7 +283,48 @@ impl Watch {
 
     fn is_ready(&mut self, log: &Path) -> bool {
         self.has_matched = self.has_matched || self.read_on(log);
-        self.has_matched && self.ready.port.is_none_or(accepts)
+        self.has_matched && self.ready.port.is_none_or(accepts) && self.is_answered()
+    }
+
+    /// Whether the address has answered well by now. A server that is slow to
+    /// answer does not keep this from looking after the job.
+    fn is_answered(&mut self) -> bool {
+        let Some(url) = self.ready.http.as_ref().filter(|_| !self.has_answered) else {
+            return true;
+        };
+        let (mut has_answered, mut last) = (false, None);
+        self.questions.retain(|question| match question.try_recv() {
+            Ok(Ok(200..400)) => {
+                has_answered = true;
+                false
+            }
+            Ok(Ok(status)) => {
+                last = Some(format!("{url} has answered with {status}"));
+                false
+            }
+            Ok(Err(problem)) => {
+                last = Some(format!("{url} {problem}"));
+                false
+            }
+            Err(TryRecvError::Empty) => true,
+            Err(TryRecvError::Disconnected) => false,
+        });
+        self.has_answered = has_answered;
+        if let Some(last) = last {
+            self.last_answer = Some(last);
+            self.ask_at = self.ask_at.min(Instant::now() + ASK_AGAIN);
+        }
+        if !has_answered && Instant::now() >= self.ask_at {
+            let (sender, question) = mpsc::channel();
+            let (asked, deadline) = (url.clone(), self.deadline);
+            thread::spawn(move || sender.send(asked.ask(deadline)));
+            if self.questions.is_empty() && self.last_answer.is_none() {
+                self.last_answer = Some(format!("{url} has not answered"));
+            }
+            self.questions.push(question);
+            self.ask_at = Instant::now() + ASK_BESIDES;
+        }
+        has_answered
     }
 
     /// Whether one of the lines matches that were written since the last time.
@@ -307,6 +385,65 @@ impl Pause {
         thread::sleep(self.next);
         self.next = (self.next * 5 / 4).min(POLL[1]);
     }
+}
+
+// ----- ash restart -----
+
+/// Stops a job and starts it again as it was: the same command in the same
+/// directory, with the same variables and conditions.
+pub fn restart(record: Record, session: &Session) -> Result<(Stopped, Started), Error> {
+    let title = record.title();
+    let job = &record.job;
+    let Some(name) = job.name.clone() else {
+        let message = format!(
+            "{title} did not run in the background\nto run it again: {}",
+            ash(&format!("again {}", job.run))
+        );
+        return Err(Error::usage(message));
+    };
+    // Everything that can be wrong is looked for while the old one still runs.
+    if job.takes_stdin {
+        let message = format!("{title} has read an input, which is not kept");
+        return Err(Error::usage(message));
+    }
+    let latest = session.find(Some(&Id::Name(name.clone())))?;
+    if latest.job.run != job.run && latest.is_open() {
+        let message = format!(
+            "{name} is now #{}\nto restart that one: {}",
+            latest.job.run,
+            ash(&format!("restart {name}"))
+        );
+        return Err(Error::usage(message));
+    }
+    directory(job.place.dir.as_path(), Path::new("/"))
+        .map_err(|problem| Error::new(ErrorCode::Directory, problem))?;
+    check_variables([&job.place])?;
+    let new = NewJob {
+        name,
+        place: job.place.clone(),
+        script: job.script.clone(),
+        ready: job.ready.clone().unwrap_or_default(),
+        input: None,
+    };
+
+    let stopped = stop(vec![record], STOP_GRACE, session)?.remove(0);
+    let gone = |error: Error| {
+        let message = format!(
+            "{title} is stopped, and nothing runs in its place: {}",
+            error.message
+        );
+        Error::new(error.code, message)
+    };
+    let mut pause = Pause::default();
+    while let Some(port) = new.ready.ports().find(|port| accepts(*port)) {
+        if pause.start.elapsed() > FREE_PORT {
+            let message = format!("port {port} is still in use by another process");
+            return Err(gone(Error::new(ErrorCode::Port, message)));
+        }
+        pause.take();
+    }
+    let started = start(new, session).map_err(gone)?;
+    Ok((stopped, started))
 }
 
 // ----- ash wait -----

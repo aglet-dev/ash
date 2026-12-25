@@ -53,6 +53,8 @@ pub struct Start {
     /// records. Otherwise the supervisor has to.
     pub is_locked: bool,
     pub concurrency: usize,
+    /// Whether the first failure ends the others.
+    pub fail_fast: bool,
 }
 
 /// One command in one directory.
@@ -117,6 +119,8 @@ pub enum Status {
     Interrupted,
     /// By `ash stop` or `ash end`.
     Stopped,
+    /// Another command of the call has failed, with `--fail-fast`.
+    Cancelled,
     OutputLimit,
     /// The supervisor is gone, and nobody knows how the command has ended.
     Lost,

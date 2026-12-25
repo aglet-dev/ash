@@ -3,7 +3,7 @@
 mod common;
 
 use std::process::Stdio;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use common::{Workspace, finish};
 
@@ -176,7 +176,13 @@ fn old_logs_are_deleted() {
     let mut command = workspace.command(&["run", "--", "aid", "out", "x"]);
     command.env("ASH_SESSION", "other");
     assert_eq!(finish(command, "").exit, 0);
-    assert!(!session.join("logs/1.log").exists() && !session.join("runs/1.json").exists());
+    // Another process deletes them, and nobody waits for it.
+    let is_there = |name: &str| session.join(name).exists();
+    let start = Instant::now();
+    while is_there("logs/1.log") || is_there("runs/1.json") {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert!(session.join("logs/2.log").exists());
     // Its number is not used again.
     assert!(workspace.aid(&["out", "x"]).out.contains("] #4 "));

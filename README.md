@@ -132,6 +132,8 @@ backslash before a letter stays, so that `.\build.cmd` works.
 | `-j N` | Commands that run at the same time, 4 by default |
 | `--max-chars N` | Characters shown of one command, 8000 by default |
 | `--max-total-chars N` | Characters shown of all commands together, 24000 by default |
+| `--env-file PATH` | Read variables for the command from this file, can be repeated |
+| `--fail-fast` | End the other commands of the call as soon as one has failed |
 | `--stdin` | Let the command read the input of `ash` |
 | `--session ID` | Use this session |
 | `--full` | Show the output even if it is mostly that of the last time |
@@ -151,6 +153,20 @@ These variables take the place of options: `ASH_SESSION`, `ASH_DETACH_AFTER`,
 `ASH_JOB_TIMEOUT`, `ASH_CONCURRENCY`, `ASH_MAX_CHARS`, `ASH_MAX_TOTAL_CHARS` and `ASH_DIFF`,
 which is `on` or `off`. With `--detach-after off`, the time limit is 110 seconds or
 `ASH_TIMEOUT`, so that `ash` is faster than the 120 seconds of many hosts.
+
+### Variables from a file
+
+```sh
+ash run --env-file .env -- cargo test
+ash use ./api --env-file .env
+```
+
+Only the path is recorded, and the file is read at each start. The values are in no record and in
+no output of `ash`. But what the command itself prints is shown and logged. Of two values, that
+of `KEY=VALUE` before the command counts, then that of its `--env-file`, then `--env` of `ash use`
+and `ash bind`, their `--env-file`, and then what `ash` itself has. `ash skills run` lists the forms
+that such a file can have. What programs read in different ways, such as a `$` without quotes, is
+refused.
 
 ## Once more
 
@@ -183,6 +199,8 @@ the usual output, and never with `--json`, `--raw` or `--full`.
 ash run --detach-after 1s -- sleep 2 || ash wait 13    # exit code 75, and then that of the command
 ash start api-srv -C api --wait-port 38471 -- npm run dev -- --port 38471
 ash log api-srv --tail 30
+ash log api-srv:1-                                     # its lines from the first, and later only new ones
+ash restart api-srv                                    # after a change of the code
 ash status                                             # all jobs
 ash stop api-srv
 ```
@@ -192,8 +210,13 @@ leaves, so nothing about the command changes. In `ash run ... && NEXT`, `NEXT` d
 because exit code 75 is not 0.
 
 `ash start` is for what does not end by itself. It can wait until a port accepts connections
-(`--wait-port`) or a line of the output matches (`--wait-pattern`). `ash stop` returns once all
-processes are gone.
+(`--wait-port`), an address on this machine answers with 2xx or 3xx (`--wait-http`) or a line of
+the output matches (`--wait-pattern`). `ash stop` returns once all processes are gone, and `ash
+restart` then starts the same command with the same variables again.
+
+What `ash` prints about a job says which line its log has reached, in the form of the command that
+shows what comes later, such as `ash log 13:381-`. So nothing has to be read twice. If a command has
+printed nothing for more than 30 seconds, `ash status` and `ash wait` say for how long.
 
 Some hosts end all processes below them after each call, also those that have moved away. Then
 a job is `lost`.

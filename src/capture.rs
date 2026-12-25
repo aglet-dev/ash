@@ -9,11 +9,13 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::process;
 use crate::protocol::LogLimit;
+use crate::session::replace;
 
 /// More than a pipe holds, so that one read empties it.
 const CHUNK: usize = 128 * 1024;
@@ -49,6 +51,12 @@ struct Log {
     path: PathBuf,
     limit: LogLimit,
     room: u64,
+    /// Only counted for a log that can begin anew: the number of the first line
+    /// of the file, and of the one that is written.
+    first_line: u64,
+    line: u64,
+    /// Whether that line has begun.
+    is_in_line: bool,
     is_closed: bool,
     /// Why a part of the output is missing.
     problem: Option<io::Error>,
@@ -69,6 +77,51 @@ pub fn older_log(log: &Path) -> PathBuf {
     log.with_extension("old.log")
 }
 
+/// The numbers of the first lines of the files of a log that has begun anew.
+/// Each belongs to a file and not to its name, which another one can have by the
+/// time somebody opens it.
+type FirstLines = Vec<(process::FolderId, u64)>;
+
+fn first_lines(log: &Path) -> PathBuf {
+    log.with_extension("lines")
+}
+
+/// A part of a log, and the number of its first line.
+pub type Part = (File, u64);
+
+/// Opens a log: its older part if there is one, and then the one that is
+/// written. Nothing if there is no log yet.
+pub fn open_log(log: &Path) -> io::Result<Vec<Part>> {
+    let open = |path: &Path| match File::open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    };
+    // It can begin anew at any moment, but not often.
+    for _ in 0..100 {
+        let file = open(log)?;
+        let Ok(numbers) = std::fs::read(first_lines(log)) else {
+            return Ok(file.into_iter().map(|file| (file, 1)).collect());
+        };
+        let numbers: FirstLines = serde_json::from_slice(&numbers)?;
+        let number = |file: &File| {
+            let id = process::file_id(file)?;
+            let known = numbers.iter().find(|(other, _)| *other == id)?;
+            Some(known.1)
+        };
+        if let Some(file) = file
+            && let Some(first) = number(&file)
+        {
+            let older = open(&older_log(log))?;
+            let older = older.and_then(|older| number(&older).map(|first| (older, first)));
+            let older = older.filter(|(_, before)| *before < first);
+            return Ok(older.into_iter().chain([(file, first)]).collect());
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    Err(io::Error::other("the log is changing all the time"))
+}
+
 impl Capture {
     /// Reads in threads of its own until every writer is closed. `limit` is for
     /// each file.
@@ -85,6 +138,9 @@ impl Capture {
                 path: path.to_owned(),
                 limit,
                 room: limit.bytes(),
+                first_line: 1,
+                line: 1,
+                is_in_line: false,
                 is_closed: false,
                 problem: None,
             })))
@@ -160,16 +216,28 @@ fn write(log: &Mutex<Log>, bytes: &[u8]) -> bool {
     if log.is_closed {
         return false;
     }
-    let rotates = matches!(log.limit, LogLimit::Rotate(_));
-    if rotates && bytes.len() as u64 > log.room {
-        // What was read as one piece stays in one file. If there cannot be a new
-        // one, the old one goes on.
-        if std::fs::rename(&log.path, older_log(&log.path)).is_ok()
-            && let Ok(file) = process::private_file(&log.path)
-        {
-            log.file = file;
+    if matches!(log.limit, LogLimit::Rotate(_)) {
+        let mut rest = bytes;
+        if rest.len() as u64 > log.room {
+            // The line that is written stays in one file, unless it has no end.
+            let end = match log.is_in_line {
+                true => rest
+                    .iter()
+                    .position(|byte| *byte == b'\n')
+                    .map(|end| end + 1),
+                false => Some(0),
+            };
+            let overrun = MAX_LINE as u64 * 16;
+            let is_endless = end.is_none() && log.room == 0 && log.written_over(overrun);
+            if let Some(end) = end.or(is_endless.then_some(0)) {
+                log.append(&rest[..end]);
+                rest = &rest[end..];
+                // If there cannot be a new file, the old one goes on.
+                let _ = log.begin_anew();
+            }
         }
-        log.room = log.limit.bytes();
+        log.append(rest);
+        return false;
     }
     if log.room == 0 {
         return false;
@@ -183,7 +251,44 @@ fn write(log: &Mutex<Log>, bytes: &[u8]) -> bool {
         return false;
     }
     log.room -= length as u64;
-    log.room == 0 && !rotates
+    log.room == 0
+}
+
+impl Log {
+    /// Writes to a log that can begin anew.
+    fn append(&mut self, bytes: &[u8]) {
+        let Some(last) = bytes.last() else {
+            return;
+        };
+        if let Err(error) = self.file.write_all(bytes) {
+            self.problem.get_or_insert(error);
+            return;
+        }
+        self.room = self.room.saturating_sub(bytes.len() as u64);
+        self.line += bytes.iter().filter(|byte| **byte == b'\n').count() as u64;
+        self.is_in_line = *last != b'\n';
+    }
+
+    fn written_over(&self, bytes: u64) -> bool {
+        let size = self.file.metadata().map_or(0, |file| file.len());
+        size > self.limit.bytes() + bytes
+    }
+
+    fn begin_anew(&mut self) -> io::Result<()> {
+        self.room = self.limit.bytes();
+        let path = self.path.with_extension("new.log");
+        let file = process::private_file(&path)?;
+        let id = |file: &File| process::file_id(file).ok_or(io::ErrorKind::Unsupported);
+        // Before the files change their names, so that whoever opens one of them
+        // finds its number.
+        let numbers: FirstLines = vec![(id(&self.file)?, self.first_line), (id(&file)?, self.line)];
+        replace(&first_lines(&self.path), &serde_json::to_vec(&numbers)?)?;
+        std::fs::rename(&self.path, older_log(&self.path))?;
+        std::fs::rename(&path, &self.path)?;
+        self.file = file;
+        self.first_line = self.line;
+        Ok(())
+    }
 }
 
 fn copy<E>(
@@ -266,6 +371,9 @@ mod tests {
             path,
             limit: LogLimit::End(100),
             room: 100,
+            first_line: 1,
+            line: 1,
+            is_in_line: false,
             is_closed: false,
             problem: None,
         };
@@ -400,6 +508,50 @@ mod tests {
             (&*read(&older_log(&log)), &*read(&log)),
             ("line 3\n", "line 4\n")
         );
+        let parts = open_log(&log).unwrap();
+        let firsts: Vec<u64> = parts.iter().map(|(_, first)| *first).collect();
+        assert_eq!(firsts, [4, 5]);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// Criterion 42: whatever the pieces are, each line has its number.
+    #[test]
+    fn numbers_of_lines_stay_when_a_log_begins_anew() {
+        let folder = folder("numbers");
+        let path = folder.join("1.log");
+        let limit = LogLimit::Rotate(50);
+        let mut log = Log {
+            file: process::private_file(&path).unwrap(),
+            path: path.clone(),
+            limit,
+            room: limit.bytes(),
+            first_line: 1,
+            line: 1,
+            is_in_line: false,
+            is_closed: false,
+            problem: None,
+        };
+        log.room = 50;
+        let log = Mutex::new(log);
+        let text: String = (1..=500).map(|n| format!("line {n}\n")).collect();
+        let (mut rest, mut size) = (text.as_bytes(), 1);
+        while !rest.is_empty() {
+            size = size * 7 % 41 + 1;
+            let (piece, after) = rest.split_at(size.min(rest.len()));
+            assert!(!write(&log, piece));
+            rest = after;
+            let mut seen = 0;
+            for (mut file, first) in open_log(&path).unwrap() {
+                let mut text = String::new();
+                file.read_to_string(&mut text).unwrap();
+                for (n, line) in (first..).zip(text.split_inclusive('\n')) {
+                    let whole = format!("line {n}\n");
+                    assert!(whole.starts_with(line), "{n}: {line}");
+                    assert!(seen == 0 || n == seen + 1);
+                    seen = n;
+                }
+            }
+        }
         std::fs::remove_dir_all(folder).unwrap();
     }
 }

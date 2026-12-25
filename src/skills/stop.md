@@ -17,6 +17,7 @@ ash stop --all                 # everything in the background of this session
 - To stop what has already ended is no error. If a finished command has left processes behind,
   they are ended.
 - Without a job, it stops nothing. It fails with 125 and lists those that run.
+- To start a job anew, use `ash restart`, which waits until its port is free.
 - The logs stay. `ash end` stops everything and deletes them as well.
 - It ends nothing that only has the same process number by chance.
 

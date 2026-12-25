@@ -46,6 +46,8 @@ pub struct Overrides {
     /// Zero stands for no limit.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout: Option<Duration>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fail_fast: bool,
 }
 
 impl Overrides {
@@ -57,6 +59,7 @@ impl Overrides {
             concurrency: self.concurrency.or(others.concurrency),
             detach_after: self.detach_after.or(others.detach_after),
             timeout: self.timeout.or(others.timeout),
+            fail_fast: self.fail_fast || others.fail_fast,
         }
     }
 
@@ -76,6 +79,8 @@ pub struct Config {
     pub detach_after: Option<Duration>,
     /// `None` if a command may take as long as it likes.
     pub timeout: Option<Duration>,
+    /// Whether the first failure ends the other commands of the call.
+    pub fail_fast: bool,
 }
 
 impl Config {
@@ -114,6 +119,7 @@ impl Config {
             concurrency: number(given.concurrency, "ASH_CONCURRENCY", DEFAULT_CONCURRENCY)?,
             detach_after,
             timeout: Some(timeout).filter(is_set),
+            fail_fast: given.fail_fast,
         })
     }
 }

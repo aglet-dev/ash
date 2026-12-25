@@ -33,13 +33,14 @@ struct UseData {
     cwd_slot: Option<String>,
     /// Names only, as everywhere.
     env: Vec<String>,
+    env_files: Vec<String>,
 }
 
 pub fn choose(context: &Context, args: UseArgs) -> Result<Response, Error> {
     let Some(given) = args.dir else {
         return status(context);
     };
-    let env = args.env.parse()?;
+    let env = args.env.parse(&context.current)?;
     let session = context.session()?;
     let position = session.update(|state| {
         let position = find(context, state, &given.into(), env)?;
@@ -49,7 +50,7 @@ pub fn choose(context: &Context, args: UseArgs) -> Result<Response, Error> {
             Some(Position {
                 cwd: dir.into(),
                 cwd_slot: None,
-                env: Env::new(),
+                env: Env::default(),
             })
         });
         // Going to the same directory again does not forget the one before.
@@ -64,16 +65,18 @@ pub fn choose(context: &Context, args: UseArgs) -> Result<Response, Error> {
     let text = format!(
         "[ash] session={} cwd={dir}{}\n",
         session.id,
-        match position.env.len() {
-            0 => String::new(),
-            count => format!(" (env: +{count})"),
+        match (position.env.vars.len(), position.env.files.is_empty()) {
+            (0, true) => String::new(),
+            (count, true) => format!(" (env: +{count})"),
+            _ => shown(&position.env),
         }
     );
     let data = UseData {
         session: session.id,
         cwd: dir,
         cwd_slot: position.cwd_slot,
-        env: position.env.into_keys().collect(),
+        env: position.env.names(),
+        env_files: position.env.paths(),
     };
     Ok(context.respond("use", data, text))
 }
@@ -125,6 +128,7 @@ struct SlotData {
     name: String,
     dir: String,
     env: Vec<String>,
+    env_files: Vec<String>,
 }
 
 impl SlotData {
@@ -132,20 +136,27 @@ impl SlotData {
         Self {
             name: name.to_owned(),
             dir: slot.dir.shown().into_owned(),
-            env: slot.env.keys().cloned().collect(),
+            env: slot.env.names(),
+            env_files: slot.env.paths(),
         }
-    }
-
-    /// `api /workspace/api (env: PORT)`
-    fn text(&self) -> String {
-        format!("{} {}{}", self.name, self.dir, names_of(&self.env))
     }
 }
 
-fn names_of(env: &[String]) -> String {
-    match env.is_empty() {
+/// `api /workspace/api (env: PORT)`
+fn slot_text(name: &str, slot: &Slot) -> String {
+    format!("{name} {}{}", slot.dir.shown(), shown(&slot.env))
+}
+
+/// ` (env: PORT; env file: /workspace/.env.local)`
+fn shown(env: &Env) -> String {
+    let part = |what: &str, items: Vec<String>| {
+        (!items.is_empty()).then(|| format!("{what}: {}", items.join(", ")))
+    };
+    let parts = [part("env", env.names()), part("env file", env.paths())];
+    let parts: Vec<_> = parts.into_iter().flatten().collect();
+    match parts.is_empty() {
         true => String::new(),
-        false => format!(" (env: {})", env.join(", ")),
+        false => format!(" ({})", parts.join("; ")),
     }
 }
 
@@ -156,7 +167,7 @@ pub fn bind(context: &Context, args: BindArgs) -> Result<Response, Error> {
         env,
         force,
     } = args;
-    let env = env.parse()?;
+    let env = env.parse(&context.current)?;
     let session = context.session()?;
     let (slot, note) = session.update(|state| {
         let dir = directory(&dir, &context.current)
@@ -169,7 +180,7 @@ pub fn bind(context: &Context, args: BindArgs) -> Result<Response, Error> {
         if let Some(old) = old
             && !force
         {
-            let old = SlotData::new(&name, old).text();
+            let old = slot_text(&name, old);
             let message = format!("the name is taken: {old}\nto replace it, add --force");
             return Err(Error::new(ErrorCode::Slot, message));
         }
@@ -189,7 +200,7 @@ pub fn bind(context: &Context, args: BindArgs) -> Result<Response, Error> {
         Ok((slot, note))
     })?;
     let data = SlotData::new(&name, &slot);
-    let text = format!("[ash] bound {}\n{note}", data.text());
+    let text = format!("[ash] bound {}\n{note}", slot_text(&name, &slot));
     Ok(context.respond("bind", data, text))
 }
 
@@ -203,7 +214,7 @@ pub fn unbind(context: &Context, name: &str) -> Result<Response, Error> {
     }
     let slot = session.update(|state| state.slots.remove(name).ok_or_else(missing))?;
     let data = SlotData::new(name, &slot);
-    let text = format!("[ash] unbound {}\n", data.text());
+    let text = format!("[ash] unbound {}\n", slot_text(name, &slot));
     Ok(context.respond("unbind", data, text))
 }
 
@@ -256,6 +267,7 @@ struct StatusData {
     cwd: Option<String>,
     cwd_slot: Option<String>,
     env: Vec<String>,
+    env_files: Vec<String>,
     slots: Vec<SlotData>,
     /// All that run, and the last ones that have ended.
     jobs: Vec<RunData>,
@@ -285,6 +297,8 @@ struct RunData {
     status: Status,
     exit_code: Option<i32>,
     duration_ms: u64,
+    /// How long one that runs has printed nothing.
+    silent_ms: Option<u64>,
 }
 
 pub fn status(context: &Context) -> Result<Response, Error> {
@@ -306,7 +320,8 @@ pub fn status(context: &Context) -> Result<Response, Error> {
     let data = StatusData {
         cwd: place.as_ref().map(|place| place.dir.shown().into_owned()),
         cwd_slot: place.as_ref().and_then(|place| place.slot.clone()),
-        env: place.map_or(Vec::new(), |place| place.env.into_keys().collect()),
+        env: place.as_ref().map_or(Vec::new(), |place| place.env.names()),
+        env_files: place.map_or(Vec::new(), |place| place.env.paths()),
         slots: slots(&state),
         left: left.collect(),
         jobs: jobs(&records).map(run_data).collect(),
@@ -353,6 +368,7 @@ fn run_data(record: &Record) -> RunData {
         status: outcome.status,
         exit_code: outcome.exit_code,
         duration_ms: outcome.duration_ms,
+        silent_ms: Target::new(job, outcome).silent_ms(),
     }
 }
 
@@ -364,13 +380,18 @@ fn status_text(session: &Session, state: &State, records: &[Record], max: usize)
             None => " expired\n".to_owned(),
         },
         (_, Some(position)) => {
-            let env: Vec<String> = position.env.keys().cloned().collect();
             let is_there = position.cwd.as_path().is_dir();
             let gone = if is_there { "" } else { " (gone)" };
-            format!(" cwd={}{gone}{}\n", position.cwd.shown(), names_of(&env))
+            format!(
+                " cwd={}{gone}{}\n",
+                position.cwd.shown(),
+                shown(&position.env)
+            )
         }
         (None, None) => " cwd: the current directory, until 'ash use DIR'\n".to_owned(),
     };
+    let named = state.slots.iter();
+    let named = named.map(|(name, slot)| slot_text(name, slot));
     let lost = state.expired.iter().flat_map(|expired| &expired.slots);
     let lost = lost.map(|(name, dir)| format!("{name} {}", dir.shown()));
     let left = records.iter().flat_map(|record| {
@@ -384,14 +405,19 @@ fn status_text(session: &Session, state: &State, records: &[Record], max: usize)
         let target = Target::new(&record.job, record.now());
         let time = output::duration(target.outcome.duration_ms);
         match target.outcome.status {
-            Status::Running => format!("{} running {time}", record.title()),
+            Status::Running => {
+                let silence = target.silence();
+                let silence = silence.map_or(String::new(), |time| format!(" ({time})"));
+                format!("{} running {time}{silence}", record.title())
+            }
             _ => format!("{} {}", record.title(), target.end()),
         }
     });
     let runs = runs(records).map(|record| {
         let target = Target::new(&record.job, record.now());
         let command = record.job.script.source().replace('\n', " ");
-        let command = ard::budget::clip_line(&command, COMMAND).text.to_owned();
+        // The end tells apart those that begin in the same way.
+        let command = ard::budget::elide_middle(&command, COMMAND);
         format!(
             "#{} {} {} {command}",
             target.run,
@@ -400,7 +426,7 @@ fn status_text(session: &Session, state: &State, records: &[Record], max: usize)
         )
     });
     for (name, items) in [
-        ("slots", slots(state).iter().map(SlotData::text).collect()),
+        ("slots", named.collect()),
         ("unbound", lost.collect::<Vec<_>>()),
         ("jobs", jobs.collect()),
         ("left", left.collect()),

@@ -62,15 +62,18 @@ fn a_failure_is_found_and_fixed_in_two_calls() {
             example("ash eval - <<'EOF'\nconst test =")
         ),
     ));
-    assert_eq!(found["code"], 101);
     assert_eq!(found["file"], "src/lib.rs");
-    assert!(found["error"].as_str().unwrap().contains("panicked"));
+    let errors = found["errors"].as_array().unwrap();
+    let is_panic = |error: &Value| error.as_str().unwrap().contains("panicked");
+    assert!(errors.iter().any(is_panic), "{found}");
     let lines = found["lines"].as_array().unwrap();
     assert!(lines.iter().any(|line| line == "    n > max"), "{found}");
 
     let fix = example("ash eval --edit src/lib.rs - <<'EOF'\n");
     let done = returned(&script(&workspace, &["--edit", "src/lib.rs"], &fix));
-    assert_eq!(done, json!({ "code": 0, "errors": [] }));
+    assert_eq!((&done["code"], &done["errors"]), (&json!(0), &json!([])));
+    let diff = done["diffs"][0].as_str().unwrap();
+    assert!(diff.contains("\n+    n >= max"), "{diff}");
     assert!(workspace.text("src/lib.rs").contains("n >= max"));
 }
 
@@ -230,4 +233,13 @@ return [see, link, made].map(({ files }) => files[0].outcome);
     assert_eq!(returned(&output), json!(["planned", "written", "written"]));
     assert_eq!(workspace.text("other.txt"), "x\n");
     assert_eq!(workspace.text("c/new.txt"), "new\n");
+}
+
+#[test]
+fn several_paths_need_an_option_each() {
+    let workspace = Workspace::new();
+    let output = workspace.run(&["eval", "--edit", "a.rs", "b.rs", "return 1"]);
+    assert_eq!(output.exit, 125);
+    let hint = "--edit takes one path: --edit a.rs --edit b.rs";
+    assert!(output.error.contains(hint), "{}", output.error);
 }

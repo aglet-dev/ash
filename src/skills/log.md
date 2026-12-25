@@ -9,6 +9,7 @@ description: Prints the output of a command that ash run has executed, as a whol
 ash log 12:22-240        # these lines of run 12
 ash log 12 --tail 50     # its last 50 lines
 ash log 12               # all of it, cut in the same way as by ash run
+ash log 12:241-          # what has come after line 240, as of a job that runs
 ash log                  # the latest run
 ```
 
@@ -19,6 +20,13 @@ The number is that after `#` in the first line of `ash run`. The numbers of line
 in `[ash: lines 22-240 left out]`. Every run of the last 7 days has its log, also those that
 have succeeded, and one that still runs.
 
+- To follow a job, use the command that `ash start`, `ash wait` and `ash log` print, such as `ash
+  log 12:241-`: it has the number of the next line. It shows what is new, and prints the next such
+  command. If nothing is new, it says so, with exit code 0.
+- A last line without an end, such as a question, is shown apart. It comes again once it is
+  complete.
+- The numbers count from the start of the job. If its log has become longer than 100 MB, the oldest
+  lines are gone, and `ash` says which.
 - Lines are shown without colours, and of a progress bar only the last state.
 - `ash log 12:22-` goes on to the end. If the lines do not fit in `--max-chars`, the last
   line has the command that continues.
