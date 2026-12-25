@@ -68,8 +68,8 @@ ash run --shell 'sleep 1 > server.log 2>&1 &'
 ```
 
 `ash` then names its process group, but it does not end it later. That is up to you. On
-Windows this does not work, and such a process is ended too. A
-process that moves to a session of its own, as daemons do, cannot be ended by `ash` either.
+Windows this does not work, and such a process is ended too. A process that moves to a session
+of its own, as daemons do, cannot be ended by `ash` either.
 
 ## Arguments and options
 
