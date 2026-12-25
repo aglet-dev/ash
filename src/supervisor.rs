@@ -692,7 +692,7 @@ impl Run<'_> {
         if self.stop.is_none() {
             self.groups.iter_mut().for_each(Group::reap);
             for group in &self.groups {
-                if group.is_alive()
+                if !ends_soon(group)
                     && let Some(identity) = group.identity()
                 {
                     let pid = identity.pid;
@@ -733,6 +733,18 @@ impl Run<'_> {
             self.notes.push(note.to_owned());
         }
     }
+}
+
+/// The last processes of a group may be about to end.
+fn ends_soon(group: &Group) -> bool {
+    let until = Instant::now() + DRAIN;
+    while group.is_alive() {
+        if Instant::now() > until {
+            return false;
+        }
+        thread::sleep(POLL);
+    }
+    true
 }
 
 struct Streams {

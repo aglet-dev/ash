@@ -299,8 +299,12 @@ fn what_still_holds_the_output_is_ended() {
 #[test]
 fn what_was_put_in_the_background_goes_on() {
     let workspace = Workspace::new();
-    let output = workspace.aid(&["leave", "pids", "3000", "quiet"]);
-    assert_eq!((output.exit, &*output.body()), (0, "left\n"), "{output:?}");
+    let text = match cfg!(windows) {
+        true => "start /b aid hold pids 3000 > hold.log 2>&1",
+        false => "aid hold pids 3000 > hold.log 2>&1 &",
+    };
+    let output = workspace.run(&["run", "--shell", text]);
+    assert_eq!(output.exit, 0, "{output:?}");
     assert!(
         output.out.contains("still run (process group "),
         "{}",
@@ -310,6 +314,7 @@ fn what_was_put_in_the_background_goes_on() {
     let processes = workspace.noted("pids", 1);
     assert!(processes.iter().all(is_running));
     assert!(all_gone(&processes, Duration::from_secs(10)));
+    assert_eq!(workspace.text("hold.log"), "holding\n");
 }
 
 /// A process that has left its group cannot be ended, but nobody waits for it.
