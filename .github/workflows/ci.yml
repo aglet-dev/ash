@@ -50,6 +50,7 @@ jobs:
           END
           pwd >> "$GITHUB_PATH"
       - run: cargo fmt --check
+      - run: python3 tools/notices.py --check
       - if: success() || failure()
         run: cargo test --locked --no-fail-fast --target "$TARGET"
       # Also if a test has failed, to see all there is to see at once.
@@ -64,7 +65,7 @@ jobs:
           echo "VERSION=$version" >> "$GITHUB_ENV"
           echo "NAME=$name" >> "$GITHUB_ENV"
           mkdir -p "dist/$name"
-          cp README.md "target/$TARGET/release/ash" "dist/$name/"
+          cp README.md LICENSE THIRD-PARTY-LICENSES "target/$TARGET/release/ash" "dist/$name/"
           cd dist
           # Keeps macOS from adding files of its own.
           COPYFILE_DISABLE=1 tar -czf "$name.tar.gz" "$name"
@@ -74,7 +75,7 @@ jobs:
           mkdir try
           cd try
           tar -xzf "../dist/$NAME.tar.gz"
-          test "$(tar -tzf "../dist/$NAME.tar.gz" | LC_ALL=C sort | xargs)" = "$NAME/ $NAME/README.md $NAME/ash"
+          test "$(tar -tzf "../dist/$NAME.tar.gz" | LC_ALL=C sort | xargs)" = "$NAME/ $NAME/LICENSE $NAME/README.md $NAME/THIRD-PARTY-LICENSES $NAME/ash"
           ash=$PWD/$NAME/ash
           test "$("$ash" --version)" = "ash $VERSION"
           test "$(lipo -archs "$ash")" = arm64

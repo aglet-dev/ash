@@ -108,6 +108,13 @@ This one leads to the others, so they do not have to be saved.
 | `ash skills run`, `ash run --help`, `ash help run` | All about one command |
 | `ash skills run --json` | The same, in the field `text` of `data` |
 
+## Installing
+
+`ash` runs on macOS on Apple silicon. Download `ash-VERSION-aarch64-apple-darwin.tar.gz` from the
+[releases](https://github.com/aglet-dev/ash/releases), unpack it and put the program `ash` on your
+`PATH`. It is not signed or notarized. After a download with a browser, macOS refuses to open it
+until you remove the mark: `xattr -d com.apple.quarantine ash`.
+
 ## Running
 
 ```sh
@@ -355,3 +362,10 @@ cargo test --release --test performance -- --ignored --nocapture
 
 A log is read with the code in `vendor/ard`, a submodule. After an update of it, run the tests
 again: `tests/output.rs` compares the errors that both find.
+
+After a change of `Cargo.lock`, run `tools/notices.py`, which writes `THIRD-PARTY-LICENSES`.
+
+## License
+
+[MIT](LICENSE). [THIRD-PARTY-LICENSES](THIRD-PARTY-LICENSES) has the licenses of the code by others
+that the program contains.
