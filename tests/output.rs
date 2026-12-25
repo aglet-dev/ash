@@ -1,0 +1,528 @@
+//! What is shown of an output, in text and in JSON.
+
+mod common;
+
+use std::path::Path;
+use std::process::Command;
+
+use ard::config::{Config, OnInvalid, Overrides};
+use common::{Workspace, finish};
+use serde_json::{Value, json};
+
+/// Characters, not bytes
+fn length(text: &str) -> usize {
+    text.chars().count()
+}
+
+/// About 50,000 characters with colours and a progress bar.
+fn noisy() -> String {
+    let mut text = String::new();
+    for n in 0..900 {
+        text += &format!("\u{1b}[32m   Compiling\u{1b}[0m crate-{n} v1.0.{n} (漢字)\r\n");
+        for percent in [10, 50, 100] {
+            text += &format!("\r\u{1b}[2K{percent}%");
+        }
+        text += "\n";
+    }
+    text
+}
+
+/// Criterion 9
+#[test]
+fn a_long_noisy_output_is_cut_and_its_log_is_whole() {
+    let workspace = Workspace::new();
+    let text = noisy();
+    assert!(length(&text) > 50_000);
+    let file = workspace.put("noise", &text);
+    for (run, code) in [(1, "0"), (2, "1")] {
+        let output = workspace.aid(&["print", &file, code]);
+        assert_eq!(output.exit.to_string(), code);
+        assert!(length(&output.out) <= 8000, "{}", length(&output.out));
+        assert!(
+            !output.out.contains(['\u{1b}', '\r', '\u{FFFD}']),
+            "{}",
+            output.out
+        );
+        assert!(!output.out.contains("10%") && output.out.contains("\n100%\n"));
+        assert!(output.out.contains("[ash] No error line") == (code == "1"));
+        assert!(
+            output.out.contains(&format!("Full log: ash log {run}:")),
+            "{}",
+            output.out
+        );
+        assert_eq!(workspace.log(run), text.as_bytes());
+    }
+    // The limit is for the whole output, however small it is.
+    for max in [60, 200, 500, 1000] {
+        for code in ["0", "1"] {
+            let max_chars = max.to_string();
+            let args = [
+                "run",
+                "--max-chars",
+                &max_chars,
+                "--",
+                "aid",
+                "print",
+                &file,
+                code,
+            ];
+            let output = workspace.run(&args);
+            assert!(length(&output.out) <= max, "{max}: {}", output.out);
+            assert!(output.out.starts_with('['), "{}", output.out);
+        }
+        let mut command = workspace.command(&["run", "--", "aid", "print", &file]);
+        command.env("ASH_MAX_CHARS", max.to_string());
+        assert!(length(&finish(command, "").out) <= max);
+    }
+}
+
+/// Criterion 9
+#[cfg(unix)]
+#[test]
+fn a_command_cannot_empty_its_own_log() {
+    let workspace = Workspace::new();
+    let text = "echo before; echo again > /dev/stderr; echo more > /dev/stdout; echo after";
+    let output = workspace.run(&["run", "--shell", text]);
+    assert_eq!(output.body(), "before\nagain\nmore\nafter\n", "{output:?}");
+    assert_eq!(workspace.log(1), b"before\nagain\nmore\nafter\n");
+}
+
+const ERROR: &str = "error[E0308]: mismatched types\n  --> src/a.rs:3:5\n   |\n3  |     x\n   |     ^ expected `u8`, found `&str`\n";
+
+fn with_error_in_the_middle() -> String {
+    let steps = |from, to| -> String {
+        (from..to)
+            .map(|n| format!("step {n} is done, and so is the next\n"))
+            .collect()
+    };
+    steps(0, 1500) + ERROR + "\n" + &steps(1500, 3000)
+}
+
+/// Criterion 10
+#[test]
+fn the_only_error_is_found_in_the_middle() {
+    let workspace = Workspace::new();
+    let file = workspace.put("log", with_error_in_the_middle());
+    let output = workspace.aid(&["print", &file, "1"]);
+    assert_eq!(output.exit, 1);
+    assert!(output.out.contains(ERROR), "{}", output.out);
+    assert!(output.out.contains("\nstep 0 is done") && output.out.contains("\nstep 2999 is done"));
+    assert!(
+        output
+            .out
+            .contains("[ash] 1 error line recognised, all shown. Full log: ash log 1:")
+    );
+}
+
+/// Criterion 11
+#[test]
+fn errors_are_the_same_as_those_of_ard() {
+    let workspace = Workspace::new();
+    let mut text = with_error_in_the_middle();
+    for n in 0..200 {
+        text += &format!(
+            "step {n}\ntest case_{n} ... FAILED\nthread 'case_{n}' panicked at src/x.rs:{n}:1:\nleft: {n}\n"
+        );
+    }
+    text += "make: *** [all] Error 2\nrequest rejected\n";
+    let file = workspace.put("log", &text);
+    for max in [2000, 8000, 40_000] {
+        let max_chars = max.to_string();
+        let args = [
+            "run",
+            "--json",
+            "--max-chars",
+            &max_chars,
+            "--max-total-chars",
+            "99999",
+        ];
+        let args = [&args[..], &["--", "aid", "print", &file, "1"]].concat();
+        let json = workspace.run(&args).json();
+        let result = &json["data"]["results"][0];
+
+        // As `ard read FILE --log --max-chars N` does, without line numbers
+        let limits = Overrides {
+            max_chars: Some(max.try_into().unwrap()),
+            no_line_numbers: true,
+            ..Overrides::default()
+        };
+        let config = Config::resolve(&limits, OnInvalid::Reject, |_| None).unwrap();
+        let digest = ard::digest::read_file(Path::new(&file), &config).unwrap();
+        let ard: Value = serde_json::to_value(digest.to_envelope(None, &limits)).unwrap();
+        assert_eq!(result["error_lines"], ard["data"]["error_lines"]);
+        let is_error = |line: &&Value| line["error"] == true;
+        let errors: Vec<&str> = ard["data"]["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(is_error)
+            .map(|line| line["text"].as_str().unwrap())
+            .collect();
+        let shown = result["output"].as_str().unwrap();
+        // The marks of `ash` are a little longer, which can cost a line.
+        let missing = errors
+            .iter()
+            .filter(|error| !shown.contains(**error))
+            .count();
+        assert!(
+            errors.len() > 10 && missing <= 2,
+            "{max}: {missing} of {}",
+            errors.len()
+        );
+        let count = result["error_lines_shown"].as_u64().unwrap() as usize;
+        assert!(
+            count + 2 >= errors.len() && count <= errors.len(),
+            "{count}"
+        );
+    }
+}
+
+/// Criterion 11
+#[test]
+fn a_failure_without_errors_does_not_look_like_a_success() {
+    let workspace = Workspace::new();
+    let text: String = (0..3000).map(|n| format!("step {n} is done\n")).collect();
+    let file = workspace.put("log", text);
+    let output = workspace.aid(&["print", &file, "1"]);
+    let hint = "[ash] No error line recognised, which does not prove success. Full log: ash log 1:";
+    assert!(output.out.contains(hint), "{}", output.out);
+    assert!(
+        (7500..=8000).contains(&length(&output.out)),
+        "{}",
+        length(&output.out)
+    );
+}
+
+#[test]
+fn a_success_shows_its_end_and_counts_errors() {
+    let workspace = Workspace::new();
+    let file = workspace.put("log", with_error_in_the_middle());
+    let output = workspace.aid(&["print", &file, "0"]);
+    assert_eq!(output.out.lines().count(), 23, "{}", output.out);
+    let hint = "[ash] 1 error line recognised although it has succeeded, 0 shown. Full log: ash log 1:1-2986\n";
+    assert!(output.out.ends_with(hint), "{}", output.out);
+    // Asked for everything, it shows everything.
+    let output = workspace.run(&["run", "--raw", "--", "aid", "print", &file]);
+    assert_eq!(output.out, with_error_in_the_middle());
+    assert_eq!(output.error, "");
+}
+
+/// Criterion 12
+#[test]
+fn ten_directories_share_one_limit() {
+    let workspace = Workspace::new();
+    let mut args = vec!["run".to_owned()];
+    for n in 0..10 {
+        let name = format!("project-{n}");
+        std::fs::create_dir(workspace.path(&name)).unwrap();
+        let text = with_error_in_the_middle();
+        assert!(length(&text) > 50_000);
+        workspace.put(&format!("{name}/log"), &text);
+        args.extend(["-C".to_owned(), name]);
+    }
+    // One of them does not have this file, and fails after its output.
+    for n in (0..10).filter(|n| *n != 6) {
+        std::fs::write(workspace.path(&format!("project-{n}/good")), "").unwrap();
+    }
+    args.push("aid print log && aid cat < good".to_owned());
+    let output = workspace.run(&args);
+    assert_eq!(output.exit, 1);
+    assert!(length(&output.out) <= 24_000, "{}", length(&output.out));
+    for n in 0..10 {
+        let dir = workspace.path(&format!("project-{n}"));
+        let end = if n == 6 { "exit=1" } else { "exit=0" };
+        let header = format!(" {} {end} ", dir.display());
+        assert!(output.out.contains(&header), "{header}");
+    }
+    let failed = output.out.split("[project-6]").nth(1).unwrap();
+    let failed = failed.split("[project-7]").next().unwrap();
+    assert!(failed.contains(ERROR), "{failed}");
+    // It gets as much as if it were alone.
+    let alone = workspace.run(&["run", "-C", "project-6", "aid print log && aid cat < good"]);
+    let body = |text: &str| {
+        text.split_once('\n')
+            .unwrap()
+            .1
+            .split("Full log")
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(body(failed), body(&alone.out));
+    assert!(
+        output
+            .out
+            .contains("\n[ash] 10 targets: 9 ok, 1 failed (project-6)\n")
+    );
+
+    // With hardly any room, the failure comes first.
+    for max in [100, 300, 700, 2000, 5000] {
+        let max_total = max.to_string();
+        let args = [
+            &["run", "--max-total-chars", &max_total].map(str::to_owned),
+            &args[1..],
+        ]
+        .concat();
+        let output = workspace.run(&args);
+        assert!(length(&output.out) <= max, "{max}: {}", length(&output.out));
+        if max >= 700 {
+            assert!(
+                output.out.contains("[project-6] #"),
+                "{max}: {}",
+                output.out
+            );
+        }
+        let is_whole = (0..10).all(|n| output.out.contains(&format!("[project-{n}] #")));
+        assert!(
+            is_whole || output.out.contains(" not listed\n") || max <= 300,
+            "{}",
+            output.out
+        );
+
+        let mut json_args = args.clone();
+        json_args.insert(1, "--json".to_owned());
+        let json = workspace.run(&json_args).json();
+        let results = json["data"]["results"].as_array().unwrap();
+        assert_eq!(results.len(), 10);
+        let outputs = results
+            .iter()
+            .map(|result| length(result["output"].as_str().unwrap()));
+        assert!(outputs.sum::<usize>() <= max);
+    }
+}
+
+#[test]
+fn raw_output_of_several_directories_keeps_its_groups() {
+    let workspace = Workspace::new();
+    workspace.put("x", "\u{1b}[31mred\u{1b}[0m\rno end");
+    let output = workspace.run(&[
+        "run", "--raw", "-C", "a", "-C", "b", "--", "aid", "print", "../x",
+    ]);
+    let groups: Vec<&str> = output.out.split("\n\n").collect();
+    assert_eq!(groups.len(), 3, "{}", output.out);
+    for (group, name) in groups.iter().zip(["a", "b"]) {
+        assert!(group.starts_with(&format!("[{name}] #")), "{group}");
+        assert!(
+            group.ends_with("\n\u{1b}[31mred\u{1b}[0m\rno end"),
+            "{group}"
+        );
+    }
+    assert_eq!(groups[2], "[ash] 2 targets: 2 ok\n");
+    let output = workspace.run(&["run", "--raw", "--json", "--", "aid", "out", "x"]);
+    assert_eq!(output.exit, 125);
+}
+
+/// The whole object, so that a change of any field shows.
+#[test]
+fn json_of_a_run() {
+    let workspace = Workspace::new();
+    let output = workspace.run(&["run", "--json", "-C", "a", "--", "aid", "fail", "3", "x"]);
+    let mut json = output.json();
+    let result = &mut json["data"]["results"][0];
+    assert!(result["duration_ms"].take().as_u64().is_some());
+    let log = workspace.session().join("logs").join("1.log");
+    assert_eq!(
+        json,
+        json!({
+            "schema": 1,
+            "ok": false,
+            "command": "run",
+            "data": {
+                "exit_code": 3,
+                "results": [{
+                    "run": 1,
+                    "job": null,
+                    "slot": null,
+                    "dir": workspace.path("a").to_str().unwrap(),
+                    "status": "exited",
+                    "exit_code": 3,
+                    "signal": null,
+                    "duration_ms": null,
+                    "output": "x\n",
+                    "truncated": false,
+                    "omitted_lines": 0,
+                    "error_lines": 0,
+                    "error_lines_shown": 0,
+                    "log": log.to_str().unwrap(),
+                }],
+            },
+            "truncated": false,
+            "next": null,
+            "error": null,
+        })
+    );
+}
+
+/// Criterion 15
+#[test]
+fn every_answer_has_the_same_outer_fields() {
+    let workspace = Workspace::new();
+    let long = workspace.put("long", with_error_in_the_middle());
+    for (args, exit, command) in [
+        (
+            &["run", "--json", "--", "aid", "out", "x"][..],
+            0,
+            json!("run"),
+        ),
+        (
+            &["run", "--json", "--", "aid", "fail", "3"],
+            3,
+            json!("run"),
+        ),
+        (
+            &[
+                "run",
+                "--json",
+                "--timeout",
+                "100ms",
+                "--",
+                "aid",
+                "sleep",
+                "9000",
+            ],
+            124,
+            json!("run"),
+        ),
+        (
+            &["run", "--json", "--", "aid", "print", &long, "1"],
+            1,
+            json!("run"),
+        ),
+        (
+            &["run", "--json", "-C", "missing", "--", "aid"],
+            125,
+            json!("run"),
+        ),
+        (&["run", "--json", "aid out $x"], 125, json!("run")),
+        (&["run", "--json"], 125, json!("run")),
+        (&["run", "--json", "--nope"], 125, json!("run")),
+        (
+            &["--json", "run", "-j", "0", "--", "aid"],
+            125,
+            json!("run"),
+        ),
+        (&["log", "--json"], 0, json!("log")),
+        (&["log", "--json", "2"], 0, json!("log")),
+        (&["log", "--json", "99"], 125, json!("log")),
+        (&["log", "--json", "x"], 125, json!("log")),
+        (&["skills", "--json"], 0, json!("skills")),
+        (&["skills", "--json", "run"], 0, json!("skills")),
+        (&["skills", "--json", "rnu"], 125, json!("skills")),
+        (&["--json", "nope"], 125, json!(null)),
+        (&["--json", "cd", "a"], 125, json!(null)),
+    ] {
+        let output = workspace.run(args);
+        assert_eq!(output.exit, exit, "{args:?}: {output:?}");
+        let json = output.json();
+        let fields: Vec<&String> = json.as_object().unwrap().keys().collect();
+        let mut expected = [
+            "schema",
+            "ok",
+            "command",
+            "data",
+            "truncated",
+            "next",
+            "error",
+        ];
+        expected.sort_unstable();
+        let mut fields: Vec<&str> = fields.into_iter().map(String::as_str).collect();
+        fields.sort_unstable();
+        assert_eq!(fields, expected, "{args:?}");
+        assert_eq!(
+            (&json["schema"], &json["command"]),
+            (&json!(1), &command),
+            "{args:?}"
+        );
+        assert_eq!(json["ok"], exit == 0, "{args:?}");
+        assert_eq!(json["error"].is_null(), exit != 125, "{args:?}");
+        assert_eq!(json["data"].is_null(), exit == 125, "{args:?}");
+        assert_eq!(json["truncated"], !json["next"].is_null(), "{args:?}");
+    }
+    let json = workspace.run(&["run", "--json", "aid out $x"]).json();
+    assert_eq!(json["error"]["code"], "unsupported_syntax");
+    let json = workspace
+        .run(&["run", "--json", "-C", "x", "--", "aid"])
+        .json();
+    assert_eq!(json["error"]["code"], "directory");
+}
+
+/// What `next` says works, and leads through the whole log.
+#[test]
+fn the_next_command_continues() {
+    let workspace = Workspace::new();
+    let text = with_error_in_the_middle();
+    let file = workspace.put("log", &text);
+    let mut json = workspace
+        .run(&["run", "--json", "--", "aid", "print", &file, "0"])
+        .json();
+    let mut read = String::new();
+    let last = json["data"]["results"][0]["output"].as_str().unwrap();
+    let last = last.split_once("left out]\n").unwrap().1.to_owned();
+    while let Some(next) = json["next"].as_array() {
+        let next: Vec<&str> = next.iter().map(|arg| arg.as_str().unwrap()).collect();
+        assert_eq!(next[0], "ash");
+        json = workspace
+            .run(&[&next[1..], &["--json", "--max-chars", "40000"]].concat())
+            .json();
+        read += json["data"]["output"].as_str().unwrap();
+    }
+    assert_eq!(read + &last, text);
+}
+
+/// A log with the limit of a gigabyte would take long, so this one calls the
+/// supervisor itself.
+#[test]
+fn a_log_that_is_full_ends_the_command() {
+    use ash::capture::Mode;
+    use ash::cmdline::Script;
+    use ash::protocol::{Job, Reply, Request, Start, Status, receive, send};
+
+    let workspace = Workspace::new();
+    let path = |name: &str| workspace.path(name).into_os_string();
+    let job = Job {
+        run: 1,
+        label: "a".to_owned(),
+        dir: path("a").into(),
+        script: Script::parse(&format!(
+            "'{}' flood; aid touch after",
+            common::aid().display()
+        ))
+        .unwrap(),
+        timeout_ms: Some(20_000),
+        capture: Mode::Merged,
+        takes_stdin: false,
+        log: path("1.log").into(),
+        record: path("1.json").into(),
+        log_limit: 100_000,
+    };
+    let mut supervisor = Command::new(env!("CARGO_BIN_EXE_ash"))
+        .arg(ash::supervisor::COMMAND)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut to = supervisor.stdin.take().unwrap();
+    let mut from = supervisor.stdout.take().unwrap();
+    let start = Start {
+        jobs: vec![job],
+        concurrency: 1,
+    };
+    send(&mut to, &Request::Start(start)).unwrap();
+    let mut outcomes = None;
+    while let Some(reply) = receive::<Reply>(&mut from).unwrap() {
+        if let Reply::Done { outcomes: done } = reply {
+            outcomes = Some(done);
+        }
+    }
+    let outcome = &outcomes.unwrap()[0];
+    assert_eq!(
+        (outcome.status, outcome.exit_code),
+        (Status::OutputLimit, Some(125))
+    );
+    assert_eq!(
+        std::fs::metadata(workspace.path("1.log")).unwrap().len(),
+        100_000
+    );
+    assert!(!workspace.path("a/after").exists());
+    supervisor.wait().unwrap();
+}

@@ -52,5 +52,5 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: cargo clippy --all-targets --locked --target ${{ matrix.target }} -- -D warnings
       - run: cargo test --locked --no-fail-fast --target ${{ matrix.target }}
-      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }} --bin ash
       - run: cargo test --release --locked --target ${{ matrix.target }} --test performance -- --ignored --nocapture --test-threads=1

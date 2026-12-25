@@ -584,7 +584,7 @@ impl Run<'_> {
                     Redirect::Copy { .. } => "a stream".into(),
                 };
                 self.notes.push(format!("cannot open {path}: {error}"));
-                return Err(End::NotStarted(1));
+                return Err(End::Exit(Exit::Code(1)));
             }
         }
         Ok(())

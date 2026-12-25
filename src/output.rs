@@ -250,20 +250,21 @@ pub fn text(targets: &[Target], budget: Budget) -> io::Result<String> {
         .collect();
     let is_ok = |index: &usize| targets[*index].outcome.is_ok();
     let (ok, failed): (Vec<usize>, Vec<usize>) = (0..targets.len()).partition(is_ok);
-    let mut left = room;
+    // First a place for each, and then the output of those that have failed. If
+    // there are too many, there has to be room to say so.
+    let unlisted = |count| format!("[ash] {} not listed\n\n", plural(count, "target"));
+    let is_too_much = least.iter().sum::<usize>() + targets.len() > room;
+    let reserved = if is_too_much {
+        unlisted(targets.len()).len()
+    } else {
+        0
+    };
+    let mut left = room.saturating_sub(reserved);
     let mut shares = vec![0; targets.len()];
-    // First a place for each, and then the output of those that have failed.
     for index in failed.iter().chain(&ok) {
-        let cost = least[*index] + 1;
-        if let Some(rest) = left.checked_sub(cost) {
+        if let Some(rest) = left.checked_sub(least[*index] + 1) {
             (left, shares[*index]) = (rest, least[*index]);
         }
-    }
-    let unlisted = shares.iter().filter(|share| **share == 0).count();
-    if unlisted > 0 {
-        // Room to say so.
-        let note = format!("[ash] {} not listed\n\n", plural(unlisted, "target")).len();
-        left = left.saturating_sub(note);
     }
     for group in [&failed, &ok] {
         let listed: Vec<usize> = group
@@ -286,11 +287,9 @@ pub fn text(targets: &[Target], budget: Budget) -> io::Result<String> {
         };
         out.push('\n');
     }
-    if unlisted > 0 {
-        let note = format!("[ash] {} not listed\n\n", plural(unlisted, "target"));
-        if out.chars().count() + note.len() <= room {
-            out += &note;
-        }
+    let count = shares.iter().filter(|share| **share == 0).count();
+    if count > 0 && out.chars().count() + unlisted(count).len() <= room {
+        out += &unlisted(count);
     }
     Ok(out + &summary)
 }
