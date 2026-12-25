@@ -25,7 +25,7 @@ pub const NOTE: &str = "*** stands for a value from --env-file; the log has it a
 /// place of too much.
 const MIN_CHARS: usize = 8;
 /// The same goes for these.
-const COMMON: [&str; 7] = [
+const COMMON: [&str; 10] = [
     "localhost",
     "127.0.0.1",
     "development",
@@ -33,6 +33,9 @@ const COMMON: [&str; 7] = [
     "disabled",
     "critical",
     "information",
+    "password",
+    "postgres",
+    "username",
 ];
 /// Bytes that the search may take. The values of a file have at most 1 MB.
 const MAX_SEARCH: usize = 1 << 28;
@@ -236,12 +239,10 @@ fn parts(value: &str) -> Vec<String> {
     parts.map(str::to_owned).collect()
 }
 
-/// `http://localhost:3000/api`: where a server on this machine is, which has to
-/// be seen. With a login or a query, it may hold more than that.
+/// `http://localhost:3000/api` or `localhost:3000`: where a server on this machine
+/// is, which has to be seen. With a login or a query, it may hold more than that.
 fn is_own_address(value: &str) -> bool {
-    let Some((scheme, rest)) = value.split_once("://") else {
-        return false;
-    };
+    let (scheme, rest) = value.split_once("://").unwrap_or(("", value));
     let host = rest.split('/').next().unwrap_or_default();
     let host = match host.rsplit_once(':') {
         Some((host, port)) if port.bytes().all(|byte| byte.is_ascii_digit()) => host,
@@ -355,6 +356,8 @@ mod tests {
             "Production",
             "http://localhost:3000/api",
             "redis://127.0.0.1:6379",
+            "localhost:5432",
+            "password",
             here.to_str().unwrap(),
         ] {
             assert!(secrets(&[value]).is_empty(), "{value}");
@@ -363,6 +366,7 @@ mod tests {
             "http://localhost:3000/?key=abc",
             "http://me:pw@localhost:3000",
             "http://localhost.example.com",
+            "localhost:secret",
             "/no/such/path/at/all",
         ] {
             assert!(!secrets(&[value]).is_empty(), "{value}");
