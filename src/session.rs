@@ -17,9 +17,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::cleanup;
 use crate::client::Input;
-use crate::config::{DEFAULT_SESSION_TTL, session_ttl};
+use crate::config::{DEFAULT_SESSION_TTL, session_ttl, variable};
 use crate::model::{Error, ErrorCode};
-use crate::process::{self, FolderId};
+use crate::process::{self, FileId};
 use crate::protocol::Job;
 use crate::record::Record;
 use crate::targets::{Env, Origin, Place};
@@ -302,22 +302,19 @@ pub struct Session {
 
 impl Session {
     /// Finds the session of this call. It only comes into being with something
-    /// to keep. `given` is the ID from the command line, `env` looks up a
-    /// variable, and `dir` is where `ash` was called.
-    pub fn open(
-        given: Option<&str>,
-        env: impl Fn(&str) -> Option<OsString>,
-        dir: &Path,
-    ) -> Result<Self, Error> {
-        let id = id(given, &env, dir)?;
+    /// to keep. `given` is the ID from the command line, and `dir` is where `ash`
+    /// was called.
+    pub fn open(given: Option<&str>, dir: &Path) -> Result<Self, Error> {
+        let id = id(given, variable, dir)?;
         let root = root()?;
         private_folder(&root)?;
         let folder = root.join(&id);
         let session = Self { id, root, folder };
         if session.exists() {
             private_folder(&session.folder)?;
-            if session.is_expired(session_ttl(&env)?) {
-                cleanup::expire(&session)?;
+            let ttl = session_ttl(variable)?;
+            if session.is_expired(ttl) {
+                cleanup::expire(&session, ttl)?;
             }
             session.touch();
         }
@@ -330,7 +327,7 @@ impl Session {
     }
 
     /// Another one stands for a session that has begun anew.
-    pub fn folder_id(&self) -> Option<FolderId> {
+    pub fn folder_id(&self) -> Option<FileId> {
         process::folder_id(&self.folder)
     }
 
@@ -415,7 +412,7 @@ impl Session {
         let mut state = self.state()?;
         let result = change(&mut state)?;
         // The last one that was asked for stays.
-        if let Some(ttl) = session_ttl(crate::jobs::variable)? {
+        if let Some(ttl) = session_ttl(variable)? {
             state.ttl_ms = ttl.as_millis() as u64;
         }
         self.write(&state)?;
@@ -474,6 +471,11 @@ impl Session {
         let mut runs: Vec<u64> = entries.filter_map(number).collect();
         runs.sort_unstable_by(|a, b| b.cmp(a));
         runs
+    }
+
+    /// Every record, the latest first. Each is read once it is asked for.
+    pub fn records(&self) -> impl Iterator<Item = Record> {
+        self.runs().into_iter().filter_map(|run| self.load(run))
     }
 
     pub fn load(&self, run: u64) -> Option<Record> {
@@ -551,8 +553,7 @@ impl Session {
         }
         // A call that still waits for its command uses it.
         let is_waited_for = |record: Record| record.job.name.is_none() && record.is_open();
-        let mut records = self.runs().into_iter().filter_map(|run| self.load(run));
-        !records.any(is_waited_for)
+        !self.records().any(is_waited_for)
     }
 }
 

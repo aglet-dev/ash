@@ -72,6 +72,12 @@ impl Record {
         self.outcome.status.is_open()
     }
 
+    /// The process that the job is known by, while it runs.
+    pub fn pid(&self) -> Option<u32> {
+        let leader = self.groups.last().filter(|_| self.is_open());
+        leader.map(|leader| leader.pid)
+    }
+
     /// Whether it has ended by itself or at its limit, and not well.
     pub fn has_failed(&self) -> bool {
         let status = self.outcome.status;

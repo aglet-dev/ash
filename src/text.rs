@@ -1,4 +1,5 @@
-//! Arguments of the system, which need not be Unicode, in JSON.
+//! Arguments of the system, which need not be Unicode: in JSON, and in the
+//! commands that `ash` prints.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};

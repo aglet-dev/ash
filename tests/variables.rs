@@ -119,6 +119,19 @@ fn look_through(folder: &Path, look: &impl Fn(&Path, &str)) {
 
 /// Criterion 44
 #[test]
+fn a_directory_on_path_is_a_value_too() {
+    let workspace = Workspace::new();
+    let folder = workspace.path("a");
+    workspace.put("a/tool", "no program");
+    workspace.put("vars", format!("PATH={}\n", folder.display()));
+    let output = workspace.run(&["run", "--env-file", "vars", "--", "tool"]);
+    assert_eq!(output.exit, 126, "{output:?}");
+    let expected = "[ash] cannot run tool: what is found on PATH is not executable\n";
+    assert!(output.out.contains(expected), "{}", output.out);
+}
+
+/// Criterion 44
+#[test]
 fn a_file_that_is_not_clear_stops_everything() {
     let workspace = Workspace::new();
     workspace.put("good", "A=1\n");

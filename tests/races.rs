@@ -242,3 +242,24 @@ fn a_signal_while_a_command_goes_to_the_background() {
     assert!(text.contains(" interrupted ("), "{text}");
     assert!(all_gone(&processes, Duration::ZERO));
 }
+
+/// The one that comes too late must not say that nothing runs.
+#[test]
+fn two_calls_start_a_job_anew() {
+    let workspace = Workspace::new();
+    workspace.run(&["start", "srv", "aid hold pids 60000"]);
+    for _ in 0..5 {
+        let restart = || workspace.run(&["restart", "srv"]);
+        let outputs = thread::scope(|scope| {
+            [scope.spawn(restart), scope.spawn(restart)].map(|call| call.join().unwrap())
+        });
+        assert!(outputs.iter().any(|output| output.exit == 0), "{outputs:?}");
+        for output in outputs.iter().filter(|output| output.exit != 0) {
+            // The other one was first, or has stopped the one of this call.
+            assert!([125, 143].contains(&output.exit), "{output:?}");
+            assert!(!output.error.contains("nothing runs"), "{output:?}");
+        }
+        let status = workspace.run(&["status", "srv"]).out;
+        assert!(status.contains(": running ("), "{status}");
+    }
+}

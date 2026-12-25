@@ -1,6 +1,5 @@
 //! `ash run` and `ash log`, apart from the command line and what is printed.
 
-use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -12,7 +11,7 @@ use crate::config::{self, Config, Overrides};
 use crate::fold::{self, Extent, Keep};
 use crate::model::{Error, ErrorCode};
 use crate::output::{RUNNING_LINES, Target};
-use crate::process::{self, FolderId};
+use crate::process::{self, FileId};
 use crate::protocol::{Job, LogLimit, Outcome, Start, State, Status};
 use crate::record::Record;
 use crate::session::{self, Id, Session};
@@ -35,7 +34,7 @@ pub struct Call {
     /// The signal that told `ash` to stop.
     pub signal: Option<i32>,
     /// The folder of the session when it has begun.
-    pub folder: Option<FolderId>,
+    pub folder: Option<FileId>,
 }
 
 impl Call {
@@ -92,15 +91,13 @@ pub struct Started {
     pub connection: Connection,
     pub jobs: Vec<Job>,
     /// The folder of the session when they were started.
-    folder: Option<FolderId>,
+    folder: Option<FileId>,
 }
 
 /// Looks into every file with variables before anything runs.
 pub fn check_variables<'a>(places: impl IntoIterator<Item = &'a Place>) -> Result<(), Error> {
     for place in places {
-        if !place.env.files.is_empty() || !place.own_env.files.is_empty() {
-            place.variables()?;
-        }
+        place.variables()?;
     }
     Ok(())
 }
@@ -125,6 +122,7 @@ pub fn start(run: Run, session: &Session, config: &Config, takes: Takes) -> Resu
         record: session.record(number).into(),
         log_limit: LogLimit::End(config::LOG_LIMIT),
         ready: None,
+        inherited: Vec::new(),
     };
     let jobs: Vec<Job> = (first..).zip(run.places).map(job).collect();
     let start = Start {
@@ -277,6 +275,8 @@ pub struct Log {
     /// `None` for the whole log, folded.
     pub part: Option<Part>,
     pub extent: Extent,
+    /// The files of the log, which can begin anew at any moment.
+    pub files: Vec<crate::capture::Part>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -305,7 +305,9 @@ pub fn log(session: &Session, which: &Which, tail: Option<usize>) -> Result<Log,
     let not_found = |message: String| Error::new(ErrorCode::NotFound, message);
     let tail = tail.or(status.is_open().then_some(RUNNING_LINES));
     // The log has everything if the record had the end before.
-    let extent = Extent::of(&target.log).map_err(|error| cannot_read(&target, &error))?;
+    let (files, extent) = target
+        .extent()
+        .map_err(|error| cannot_read(&target, &error))?;
     let part = match (which.lines, tail) {
         (None, None) => None,
         (lines, tail) => {
@@ -341,17 +343,13 @@ pub fn log(session: &Session, which: &Which, tail: Option<usize>) -> Result<Log,
         target,
         part,
         extent,
+        files,
     })
 }
 
 pub fn cannot_read(target: &Target, error: &io::Error) -> Error {
     let log = target.log.display();
     Error::io(format!("cannot read the log {log}: {error}"))
-}
-
-/// Looks up a variable, for `Config::resolve` and `Session::open`.
-pub fn variable(name: &str) -> Option<OsString> {
-    std::env::var_os(name)
 }
 
 #[cfg(test)]

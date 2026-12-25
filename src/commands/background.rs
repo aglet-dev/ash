@@ -1,13 +1,14 @@
-//! `ash start`, `wait`, `stop`, and `ash status` of one job
+//! `ash start`, `restart`, `wait`, `stop`, and `ash status` of one job
 
 use std::io;
 
 use ash::background::{self, Beginning, NewJob, Ready, Started, Stopped};
+use ash::config::variable;
 use ash::config::{self, Config, DEFAULT_READY_WAIT, DEFAULT_WAIT, Overrides};
-use ash::fold::{Extent, plural};
-use ash::jobs::{self, variable};
+use ash::fold::plural;
+use ash::jobs;
 use ash::model::{Envelope, Error, exit};
-use ash::output::{self, Budget, RunResult, Target};
+use ash::output::{self, RunResult, Target};
 use ash::protocol::Status;
 use ash::record::Record;
 use ash::rerun;
@@ -147,12 +148,8 @@ fn report(
             ..Response::said(text)
         });
     }
-    let budget = Budget {
-        target: config.max_chars,
-        total: config.max_total_chars,
-    };
     let targets = std::slice::from_ref(&target);
-    let (data, truncated, next) = output::json(targets, budget, None).map_err(failed)?;
+    let (data, truncated, next) = output::json(targets, config, None).map_err(failed)?;
     let data = StartData {
         pid,
         ready: has_condition.then_some(started.beginning == Beginning::Runs),
@@ -178,7 +175,11 @@ pub fn restart(context: &Context, args: RestartArgs) -> Result<Response, Error> 
     };
     let record = session.find(Some(&id))?;
     let command = record.job.script.source();
-    let (stopped, started) = background::restart(record, &session)?;
+    let background::Restarted {
+        stopped,
+        started,
+        missing,
+    } = background::restart(record, &session)?;
     report(
         context,
         "restart",
@@ -187,6 +188,18 @@ pub fn restart(context: &Context, args: RestartArgs) -> Result<Response, Error> 
         &config,
         |target| {
             target.command = Some(command);
+            if !missing.is_empty() {
+                let restart = ash(&format!(
+                    "restart {}",
+                    target.job.as_deref().unwrap_or_default()
+                ));
+                target.outcome.notes.push(format!(
+                    "whoever started it had {}, which is not set now; if the job needs it: \
+                     {}=VALUE {restart}",
+                    missing.join(", "),
+                    missing.join("=VALUE "),
+                ));
+            }
         },
     )
 }
@@ -264,12 +277,10 @@ pub fn stop(context: &Context, args: StopArgs) -> Result<Response, Error> {
     let session = context.session()?;
     let records = match (args.all, args.jobs.is_empty()) {
         (true, _) => {
-            let runs = session.runs().into_iter();
-            let records = runs.filter_map(|run| session.load(run));
             let is_job = |record: &Record| {
                 record.job.name.is_some() && record.is_open() || !record.left().is_empty()
             };
-            records.filter(is_job).collect()
+            session.records().filter(is_job).collect()
         }
         (false, true) => return Err(which("stop", &session)),
         (false, false) => background::find(&args.jobs, &session)?,
@@ -342,7 +353,7 @@ pub fn status(context: &Context, id: &Id) -> Result<Response, Error> {
     let record = session.find(Some(id))?;
     let target = Target::new(&record.job, record.now());
     let is_open = target.is_open();
-    let extent = is_open.then(|| Extent::of(&target.log)).transpose();
+    let extent = is_open.then(|| target.extent()).transpose();
     let extent = extent.map_err(|error| jobs::cannot_read(&target, &error))?;
     let data = JobData {
         run: target.run,
@@ -351,16 +362,12 @@ pub fn status(context: &Context, id: &Id) -> Result<Response, Error> {
         status: target.outcome.status,
         exit_code: target.outcome.exit_code,
         signal: target.outcome.signal.clone(),
-        pid: record
-            .groups
-            .last()
-            .filter(|_| is_open)
-            .map(|leader| leader.pid),
+        pid: record.pid(),
         duration_ms: target.outcome.duration_ms,
         log: target.log.to_string_lossy().into_owned(),
         slot: target.slot.clone(),
         job: target.job.clone(),
-        next_line: extent.map(|extent| extent.last + 1),
+        next_line: extent.as_ref().map(|(_, extent)| extent.last + 1),
         silent_ms: target.silent_ms(),
     };
     let time = match target.outcome.status {
@@ -374,10 +381,9 @@ pub fn status(context: &Context, id: &Id) -> Result<Response, Error> {
     let mut text = format!("[ash] {}: {end}{time}{pid}{silence}\n", record.title());
     text += &format!("dir:     {}\ncommand: {}\n", data.dir, data.command);
     text += &format!("log:     {}\n", ash(&format!("log {}", target.run)));
-    if let Some(next) = data.next_line {
-        let lines = plural(next - 1, "line");
-        let next = ash(&format!("log {}:{next}-", target.run));
-        text += &format!("         {lines} so far; later, new ones: {next}\n");
+    if let Some((_, extent)) = extent {
+        let lines = plural(extent.last, "line");
+        text += &format!("         {lines} so far\n{}", target.later(&extent));
     }
     Ok(context.respond("status", data, text))
 }

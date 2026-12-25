@@ -126,8 +126,7 @@ fn rename(session: &Session, prefix: &str) -> Result<PathBuf, Error> {
 
 /// Puts a note in the place of a session that was unused for too long. The slow
 /// part is left to another process.
-pub fn expire(session: &Session) -> Result<(), Error> {
-    let ttl = crate::config::session_ttl(crate::jobs::variable)?;
+pub fn expire(session: &Session, ttl: Option<Duration>) -> Result<(), Error> {
     if replace_with_note(session, ttl)?.is_some() {
         start_sweeper();
     }
@@ -236,7 +235,7 @@ pub fn end_left(record: &Record, grace: Duration) {
 }
 
 /// Returns false if the process is still there after so much time.
-pub fn wait_for_end(process: Identity, limit: Duration) -> bool {
+fn wait_for_end(process: Identity, limit: Duration) -> bool {
     let start = Instant::now();
     while process::is_running(process) {
         if start.elapsed() > limit {

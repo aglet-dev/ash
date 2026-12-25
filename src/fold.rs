@@ -57,7 +57,7 @@ pub enum Kind {
 
 /// The whole log, if it is text of at most `max` characters.
 pub fn whole(log: &Path, max: usize) -> io::Result<Option<Body>> {
-    if is_binary(log)? {
+    if is_binary(log)? || first_line(log)? > 1 {
         return Ok(None);
     }
     let mut body = Body::default();
@@ -168,9 +168,7 @@ pub fn plain_end(log: &Path, max: u64) -> io::Result<(String, bool)> {
         ControlFlow::Continue(())
     };
     let _ = splitter.push(&bytes, &mut push);
-    if splitter.is_open {
-        let _ = splitter.end_line(&mut push);
-    }
+    splitter.finish(&mut push);
     if !ends_line {
         text.pop();
     }
@@ -264,7 +262,19 @@ fn lay_out(data: ChosenData, before: usize) -> Body {
         error_lines_shown: data.error_lines_shown,
         ..Body::default()
     };
-    let mut gaps = data.left_out.into_iter().peekable();
+    let mut left_out = data.left_out;
+    if before > 0 {
+        // Lines that `ard` has not seen, together with those that follow.
+        match left_out.first_mut().filter(|gap| gap.start == 1) {
+            Some(gap) => {
+                let (end, errors) = (before + gap.end, gap.errors);
+                push_gap(&mut body, 1, end, errors);
+                left_out.remove(0);
+            }
+            None => push_gap(&mut body, 1, before, 0),
+        }
+    }
+    let mut gaps = left_out.into_iter().peekable();
     for line in data.lines {
         while let Some(gap) = gaps.next_if(|gap| gap.start < line.n) {
             push_gap(&mut body, before + gap.start, before + gap.end, gap.errors);
@@ -324,12 +334,13 @@ pub fn plural(count: usize, noun: &str) -> String {
 /// The lines at both ends of a log. The beginning takes at most `head`
 /// characters, and the end what is left, but no more than `max_tail` lines.
 fn ends(log: &Path, max: usize, head: usize, max_tail: usize) -> io::Result<Body> {
-    let room = max.saturating_sub(MARK);
+    let before = first_line(log)? - 1;
+    let marks = if before > 0 { 2 * MARK } else { MARK };
+    let room = max.saturating_sub(marks);
     let width = MAX_LINE_CHARS.min(room.saturating_sub(MARK) / 2);
     let mut start = Vec::new();
     let mut end: VecDeque<Shown> = VecDeque::new();
     let (mut start_cost, mut end_cost) = (0, 0);
-    let before = first_line(log)? - 1;
     let mut total = before;
     each_line(log, |number, line| {
         total = number;
@@ -352,6 +363,14 @@ fn ends(log: &Path, max: usize, head: usize, max_tail: usize) -> io::Result<Body
     };
     let shown = before + start.len() + end.len();
     let gap = (shown < total).then(|| (before + start.len() + 1, total - end.len()));
+    let gap = match gap {
+        Some((_, last)) if start.is_empty() => Some((1, last)),
+        _ if before > 0 => {
+            push_gap(&mut body, 1, before, 0);
+            gap
+        }
+        _ => gap,
+    };
     for line in &start {
         line.push(&mut body);
     }
@@ -412,7 +431,12 @@ pub enum Keep {
 
 /// Lines `start` to `end`, or as many of them as fit. Nothing is marked in the
 /// text: `gaps` tells what is missing.
-pub fn part(log: &Path, (start, end): (usize, usize), keep: Keep, max: usize) -> io::Result<Body> {
+pub fn part(
+    parts: &mut [Part],
+    (start, end): (usize, usize),
+    keep: Keep,
+    max: usize,
+) -> io::Result<Body> {
     let mut lines: VecDeque<Shown> = VecDeque::new();
     let (mut cost, mut first) = (0, start);
     let (mut total, mut errors, mut is_full) = (0, 0, false);
@@ -445,7 +469,6 @@ pub fn part(log: &Path, (start, end): (usize, usize), keep: Keep, max: usize) ->
         }
         ControlFlow::Continue(())
     };
-    let parts = open_log(log)?;
     for part in parts {
         read_lines(part, &mut take)?;
     }
@@ -476,7 +499,7 @@ struct Line<'a> {
 }
 
 /// A command that has not started may have no log. That counts as empty.
-fn open(log: &Path) -> io::Result<Option<File>> {
+pub fn open(log: &Path) -> io::Result<Option<File>> {
     match File::open(log) {
         Ok(file) => Ok(Some(file)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -496,45 +519,32 @@ pub struct Extent {
 }
 
 impl Extent {
-    pub fn of(log: &Path) -> io::Result<Self> {
-        let parts = open_log(log)?;
+    pub fn of(parts: &mut [Part]) -> io::Result<Self> {
         let first = parts.first().map_or(1, |(_, first)| *first as usize);
-        let Some((mut file, begin)) = parts.into_iter().next_back() else {
+        let Some((file, begin)) = parts.last_mut() else {
             return Ok(Self {
                 first,
                 ..Self::default()
             });
         };
-        let mut last = begin as usize - 1;
-        let mut open = Vec::new();
-        let mut buffer = vec![0; 64 * 1024];
-        loop {
-            let bytes = match file.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(length) => &buffer[..length],
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
-            };
-            let ends = bytes.iter().filter(|byte| **byte == b'\n').count();
-            if ends > 0 {
-                last += ends;
-                open.clear();
-            }
-            let after = bytes.iter().rposition(|byte| *byte == b'\n');
-            let after = &bytes[after.map_or(0, |end| end + 1)..];
-            let room = MAX_LINE_BYTES - open.len();
-            open.extend_from_slice(&after[..after.len().min(room)]);
-        }
+        let mut last = *begin as usize - 1;
         let mut unfinished = None;
-        let mut splitter = Splitter::default();
         let mut sink = |line: Line| {
             unfinished = Some(line.text.into_owned());
             ControlFlow::Continue(())
         };
-        let _ = splitter.push(&open, &mut sink);
-        if splitter.is_open {
-            let _ = splitter.end_line(&mut sink);
-        }
+        let mut splitter = Splitter::default();
+        file.rewind()?;
+        read_pieces(file, |bytes| {
+            let mut after = bytes;
+            if let Some(end) = bytes.iter().rposition(|byte| *byte == b'\n') {
+                last += bytes.iter().filter(|byte| **byte == b'\n').count();
+                splitter = Splitter::default();
+                after = &bytes[end + 1..];
+            }
+            splitter.push(after, &mut sink)
+        })?;
+        splitter.finish(&mut sink);
         Ok(Self {
             first,
             last,
@@ -551,7 +561,7 @@ impl Extent {
 /// Reads the part of a log that is written, with the numbers of the lines.
 fn each_line(log: &Path, sink: impl FnMut(usize, Line) -> ControlFlow<()>) -> io::Result<()> {
     match open_log(log)?.pop() {
-        Some(part) => read_lines(part, sink),
+        Some(mut part) => read_lines(&mut part, sink),
         None => Ok(()),
     }
 }
@@ -561,33 +571,36 @@ fn first_line(log: &Path) -> io::Result<usize> {
     Ok(open_log(log)?.pop().map_or(1, |(_, first)| first as usize))
 }
 
-/// Reads piece by piece, so the length does not matter.
+/// Reads piece by piece from the beginning, so the length does not matter.
 fn read_lines(
-    (mut file, first): Part,
+    (file, first): &mut Part,
     mut sink: impl FnMut(usize, Line) -> ControlFlow<()>,
 ) -> io::Result<()> {
-    let mut number = first as usize - 1;
+    let mut number = *first as usize - 1;
     let mut sink = |line: Line| {
         number += 1;
         sink(number, line)
     };
     let mut splitter = Splitter::default();
+    file.rewind()?;
+    read_pieces(file, |piece| splitter.push(piece, &mut sink))?;
+    splitter.finish(&mut sink);
+    Ok(())
+}
+
+/// Hands on what a file has, until its end or until `sink` has enough.
+pub fn read_pieces(
+    from: &mut File,
+    mut sink: impl FnMut(&[u8]) -> ControlFlow<()>,
+) -> io::Result<()> {
     let mut buffer = vec![0; 64 * 1024];
     loop {
-        let length = match file.read(&mut buffer) {
-            Ok(length) => length,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+        match from.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(length) if sink(&buffer[..length]).is_break() => return Ok(()),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
-        };
-        if length == 0 {
-            if splitter.is_open {
-                // The last line has no end.
-                let _ = splitter.end_line(&mut sink);
-            }
-            return Ok(());
-        }
-        if splitter.push(&buffer[..length], &mut sink).is_break() {
-            return Ok(());
         }
     }
 }
@@ -639,6 +652,13 @@ impl Splitter {
         self.line.extend_from_slice(kept);
         let starts_char = |byte: &&u8| (**byte as i8) >= -0x40;
         self.dropped_chars += dropped.iter().filter(starts_char).count();
+    }
+
+    /// For a last line that has no end.
+    fn finish(&mut self, sink: &mut impl FnMut(Line) -> ControlFlow<()>) {
+        if self.is_open {
+            let _ = self.end_line(sink);
+        }
     }
 
     fn end_line(&mut self, sink: &mut impl FnMut(Line) -> ControlFlow<()>) -> ControlFlow<()> {
@@ -849,7 +869,8 @@ mod tests {
     #[test]
     fn a_part_starts_and_ends_where_it_was_asked_to() {
         let log = TestLog::new("part", numbered(1..=100));
-        let part = |lines, keep, max| part(&log.0, lines, keep, max).unwrap();
+        let part =
+            |lines, keep, max| part(&mut open_log(&log.0).unwrap(), lines, keep, max).unwrap();
         let body = part((5, 7), Keep::Start, 1000);
         assert_eq!((body.text, body.gaps), (numbered(5..=7), vec![]));
         // Three lines of 15 characters
@@ -859,7 +880,10 @@ mod tests {
         assert_eq!((body.text, body.gaps), (numbered(7..=9), vec![(5, 6)]));
         let body = part((99, 200), Keep::Start, 1000);
         assert_eq!((body.text, body.gaps), (numbered(99..=100), vec![]));
-        assert_eq!(Extent::of(&log.0).unwrap().total(), 100);
+        assert_eq!(
+            Extent::of(&mut open_log(&log.0).unwrap()).unwrap().total(),
+            100
+        );
     }
 
     #[test]

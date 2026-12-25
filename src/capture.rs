@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::fold;
 use crate::process;
 use crate::protocol::LogLimit;
 use crate::session::replace;
@@ -67,6 +68,9 @@ pub struct Capture {
     logs: Vec<Arc<Mutex<Log>>>,
 }
 
+/// The names of both streams.
+pub const STREAMS: [&str; 2] = ["out", "err"];
+
 /// The file of one stream in the `Split` mode, next to the merged log.
 pub fn stream_log(log: &Path, stream: &str) -> PathBuf {
     log.with_extension(format!("{stream}.log"))
@@ -80,7 +84,7 @@ pub fn older_log(log: &Path) -> PathBuf {
 /// The numbers of the first lines of the files of a log that has begun anew.
 /// Each belongs to a file and not to its name, which another one can have by the
 /// time somebody opens it.
-type FirstLines = Vec<(process::FolderId, u64)>;
+type FirstLines = Vec<(process::FileId, u64)>;
 
 fn first_lines(log: &Path) -> PathBuf {
     log.with_extension("lines")
@@ -92,14 +96,9 @@ pub type Part = (File, u64);
 /// Opens a log: its older part if there is one, and then the one that is
 /// written. Nothing if there is no log yet.
 pub fn open_log(log: &Path) -> io::Result<Vec<Part>> {
-    let open = |path: &Path| match File::open(path) {
-        Ok(file) => Ok(Some(file)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    };
     // It can begin anew at any moment, but not often.
     for _ in 0..100 {
-        let file = open(log)?;
+        let file = fold::open(log)?;
         let Ok(numbers) = std::fs::read(first_lines(log)) else {
             return Ok(file.into_iter().map(|file| (file, 1)).collect());
         };
@@ -112,7 +111,7 @@ pub fn open_log(log: &Path) -> io::Result<Vec<Part>> {
         if let Some(file) = file
             && let Some(first) = number(&file)
         {
-            let older = open(&older_log(log))?;
+            let older = fold::open(&older_log(log))?;
             let older = older.and_then(|older| number(&older).map(|first| (older, first)));
             let older = older.filter(|(_, before)| *before < first);
             return Ok(older.into_iter().chain([(file, first)]).collect());
@@ -133,17 +132,11 @@ impl Capture {
         event: fn(Event) -> E,
     ) -> io::Result<(Writers, Self)> {
         let create = |path: &Path| -> io::Result<Arc<Mutex<Log>>> {
-            Ok(Arc::new(Mutex::new(Log {
-                file: process::private_file(path)?,
-                path: path.to_owned(),
+            Ok(Arc::new(Mutex::new(Log::new(
+                process::private_file(path)?,
+                path.to_owned(),
                 limit,
-                room: limit.bytes(),
-                first_line: 1,
-                line: 1,
-                is_in_line: false,
-                is_closed: false,
-                problem: None,
-            })))
+            ))))
         };
         let merged = create(log)?;
         match mode {
@@ -245,22 +238,32 @@ fn write(log: &Mutex<Log>, bytes: &[u8]) -> bool {
     let length = bytes
         .len()
         .min(usize::try_from(log.room).unwrap_or(usize::MAX));
-    if let Err(error) = log.file.write_all(&bytes[..length]) {
-        // Such as a full disk. The command can go on without its log.
-        log.problem.get_or_insert(error);
-        return false;
-    }
-    log.room -= length as u64;
+    log.append(&bytes[..length]);
     log.room == 0
 }
 
 impl Log {
+    fn new(file: File, path: PathBuf, limit: LogLimit) -> Self {
+        Self {
+            file,
+            path,
+            limit,
+            room: limit.bytes(),
+            first_line: 1,
+            line: 1,
+            is_in_line: false,
+            is_closed: false,
+            problem: None,
+        }
+    }
+
     /// Writes to a log that can begin anew.
     fn append(&mut self, bytes: &[u8]) {
         let Some(last) = bytes.last() else {
             return;
         };
         if let Err(error) = self.file.write_all(bytes) {
+            // Such as a full disk. The command can go on without its log.
             self.problem.get_or_insert(error);
             return;
         }
@@ -281,12 +284,16 @@ impl Log {
         let id = |file: &File| process::file_id(file).ok_or(io::ErrorKind::Unsupported);
         // Before the files change their names, so that whoever opens one of them
         // finds its number.
-        let numbers: FirstLines = vec![(id(&self.file)?, self.first_line), (id(&file)?, self.line)];
+        // A line that is cut goes on as another one.
+        let line = self.line + u64::from(self.is_in_line);
+        let numbers: FirstLines = vec![(id(&self.file)?, self.first_line), (id(&file)?, line)];
         replace(&first_lines(&self.path), &serde_json::to_vec(&numbers)?)?;
         std::fs::rename(&self.path, older_log(&self.path))?;
         std::fs::rename(&path, &self.path)?;
         self.file = file;
-        self.first_line = self.line;
+        self.line = line;
+        self.first_line = line;
+        self.is_in_line = false;
         Ok(())
     }
 }
@@ -520,18 +527,7 @@ mod tests {
         let folder = folder("numbers");
         let path = folder.join("1.log");
         let limit = LogLimit::Rotate(50);
-        let mut log = Log {
-            file: process::private_file(&path).unwrap(),
-            path: path.clone(),
-            limit,
-            room: limit.bytes(),
-            first_line: 1,
-            line: 1,
-            is_in_line: false,
-            is_closed: false,
-            problem: None,
-        };
-        log.room = 50;
+        let log = Log::new(process::private_file(&path).unwrap(), path.clone(), limit);
         let log = Mutex::new(log);
         let text: String = (1..=500).map(|n| format!("line {n}\n")).collect();
         let (mut rest, mut size) = (text.as_bytes(), 1);

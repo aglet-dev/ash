@@ -2,16 +2,19 @@
 
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use ash::capture::Mode;
 use ash::cmdline::Script;
+use ash::config::variable;
 use ash::config::{self, Config};
-use ash::jobs::{self, variable};
+use ash::fold;
+use ash::jobs;
 use ash::model::{Envelope, Error, ErrorCode};
-use ash::output::{self, Budget, Target};
+use ash::output::{self, Target};
 use ash::protocol::Status;
 use ash::rerun;
 use ash::session::{Session, State};
@@ -109,16 +112,12 @@ fn answer(
 ) -> Result<Response, Error> {
     let targets = &call.targets[..];
     let exit = output::exit_code(targets, call.signal);
-    let budget = Budget {
-        target: config.max_chars,
-        total: config.max_total_chars,
-    };
     let failed = |error: io::Error| Error::io(format!("cannot read a log: {error}"));
     if is_raw {
         return print_raw(targets, exit).map_err(failed);
     }
     if context.is_json {
-        let (data, truncated, next) = output::json(targets, budget, call.signal).map_err(failed)?;
+        let (data, truncated, next) = output::json(targets, config, call.signal).map_err(failed)?;
         let envelope = Envelope {
             truncated,
             next,
@@ -126,7 +125,7 @@ fn answer(
         };
         return Ok(Response::json(&envelope, exit));
     }
-    let text = output::text(targets, budget).map_err(failed)?;
+    let text = output::text(targets, config).map_err(failed)?;
     Ok(Response {
         exit,
         ..Response::said(text)
@@ -229,21 +228,16 @@ fn print_raw(targets: &[Target], exit: i32) -> io::Result<Response> {
 }
 
 pub fn copy_log(target: &Target, sink: impl FnMut(&[u8])) -> io::Result<()> {
-    match File::open(&target.log) {
+    match fold::open(&target.log)? {
+        Some(file) => copy(file, sink),
         // The command has not started.
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        file => copy(file?, sink),
+        None => Ok(()),
     }
 }
 
 pub fn copy(mut file: File, mut sink: impl FnMut(&[u8])) -> io::Result<()> {
-    let mut buffer = vec![0; 64 * 1024];
-    loop {
-        match file.read(&mut buffer) {
-            Ok(0) => return Ok(()),
-            Ok(length) => sink(&buffer[..length]),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
-    }
+    fold::read_pieces(&mut file, |piece| {
+        sink(piece);
+        ControlFlow::Continue(())
+    })
 }

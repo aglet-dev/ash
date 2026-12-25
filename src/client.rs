@@ -1,6 +1,6 @@
 //! Starts a supervisor and speaks with it.
 
-use std::io::{self, PipeReader, PipeWriter, Read};
+use std::io::{self, PipeReader, PipeWriter};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -118,7 +118,7 @@ impl Connection {
         });
         if let Some(signals) = signals {
             let remote = remote.clone();
-            thread::spawn(move || cancel_on_signal(signals, &remote));
+            process::on_first_signal(signals, move |signal| remote.cancel(Some(signal)));
         }
         Ok(Self {
             supervisor,
@@ -180,17 +180,7 @@ impl Connection {
                 (None, Some(leave)) => Some(leave.at),
                 (None, None) => None,
             };
-            let message = match due {
-                None => self
-                    .messages
-                    .recv()
-                    .map_err(|_| RecvTimeoutError::Disconnected),
-                Some(due) => {
-                    let left = due.saturating_duration_since(Instant::now());
-                    self.messages.recv_timeout(left)
-                }
-            };
-            match message {
+            match receive_until(&self.messages, due) {
                 Ok(Message::Reply(reply)) => self.take(reply),
                 Ok(Message::Cancelled(by)) => {
                     signal = signal.or(by);
@@ -252,16 +242,14 @@ impl Connection {
     }
 }
 
-/// The second signal ends this process at once.
-fn cancel_on_signal(mut signals: PipeReader, remote: &Remote) {
-    let mut signal = [0];
-    let mut is_first = true;
-    while signals.read_exact(&mut signal).is_ok() {
-        let signal = i32::from(signal[0]);
-        if !std::mem::take(&mut is_first) {
-            std::process::exit(crate::model::exit::SIGNAL_BASE + signal);
-        }
-        remote.cancel(Some(signal));
+/// The next message, or none if the time is over before that.
+pub fn receive_until<T>(
+    messages: &Receiver<T>,
+    until: Option<Instant>,
+) -> Result<T, RecvTimeoutError> {
+    match until {
+        None => Ok(messages.recv()?),
+        Some(until) => messages.recv_timeout(until.saturating_duration_since(Instant::now())),
     }
 }
 

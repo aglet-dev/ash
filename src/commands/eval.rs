@@ -5,10 +5,10 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use ash::config::variable;
 use ash::config::{self, Config, Overrides};
 use ash::eval::{self, Command, End, Script};
 use ash::fold::{cut, plural};
-use ash::jobs::variable;
 use ash::model::{Envelope, Error};
 use ash::session::Session;
 use ash::targets;

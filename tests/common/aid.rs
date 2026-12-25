@@ -71,12 +71,7 @@ fn main() {
         ["sleep", millis] => sleep(millis),
         // Adds a line to a file
         ["note", file, text] => {
-            let mut to = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(file)
-                .unwrap();
-            to.write_all(format!("{text}\n").as_bytes()).unwrap();
+            append(file, &format!("{text}\n"));
         }
         // Leaves its process number, so that a test can look for it
         ["hold", file, millis] => {
@@ -155,13 +150,7 @@ fn main() {
                 );
             }
         }
-        ["touch", file] => drop(
-            OpenOptions::new()
-                .append(true)
-                .create(true)
-                .open(file)
-                .unwrap(),
-        ),
+        ["touch", file] => append(file, ""),
         // Bytes of a file, slowly enough to be written in pieces
         ["print", file] => {
             for piece in std::fs::read(file).unwrap().chunks(10_000) {
@@ -186,12 +175,12 @@ fn sleep(millis: &str) {
 }
 
 fn note(file: &str) {
-    let mut file = OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(file)
-        .unwrap();
-    // One write, so that two processes do not mix.
-    file.write_all(format!("{}\n", std::process::id()).as_bytes())
-        .unwrap();
+    append(file, &format!("{}\n", std::process::id()));
+}
+
+/// One write, so that two processes do not mix.
+fn append(file: &str, text: &str) {
+    let mut options = OpenOptions::new();
+    let mut file = options.append(true).create(true).open(file).unwrap();
+    file.write_all(text.as_bytes()).unwrap();
 }

@@ -12,7 +12,7 @@ use crate::background::Ready;
 use crate::capture::Mode;
 use crate::cmdline::Script;
 use crate::config::Overrides;
-use crate::process::{self, FolderId, Identity};
+use crate::process::{self, FileId, Identity};
 use crate::targets::Place;
 use crate::text::Text;
 
@@ -48,7 +48,7 @@ pub struct Start {
     pub jobs: Vec<Job>,
     /// The folder of the session. If another one is there by now, that session
     /// has ended, and nothing runs.
-    pub folder: Option<FolderId>,
+    pub folder: Option<FileId>,
     /// Whether `ash` keeps other calls from using the session until there are
     /// records. Otherwise the supervisor has to.
     pub is_locked: bool,
@@ -81,6 +81,9 @@ pub struct Job {
     /// Only for `ash start`: when it is ready.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready: Option<Ready>,
+    /// Only for `ash start`: the names of the variables of its caller.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inherited: Vec<String>,
 }
 
 /// What happens when the log has so many bytes.

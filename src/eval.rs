@@ -9,13 +9,11 @@ mod tools;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, LazyLock};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use regex::{Captures, Regex};
@@ -25,6 +23,7 @@ use rquickjs::{
     Context, Ctx, Exception, Function, Object, Persistent, Promise, Runtime, Type, Value,
 };
 
+use crate::client::receive_until;
 use crate::config::Config;
 use crate::model::{Error, ErrorCode, exit};
 use crate::process::{self, STOP_SIGNALS};
@@ -118,20 +117,13 @@ pub fn run(script: &Script, session: Session, config: &Config) -> Result<Outcome
     let scope = Scope::new(&script.edits, &script.current)?;
     let (sender, messages) = mpsc::channel();
     let signal = Arc::new(AtomicI32::new(0));
-    let mut signals = process::watch_signals(&STOP_SIGNALS, true)
+    let signals = process::watch_signals(&STOP_SIGNALS, true)
         .map_err(|error| Error::io(format!("cannot watch for signals: {error}")))?;
-    thread::spawn({
+    process::on_first_signal(signals, {
         let (signal, sender) = (Arc::clone(&signal), sender.clone());
-        move || {
-            let mut byte = [0];
-            while signals.read_exact(&mut byte).is_ok() {
-                let number = i32::from(byte[0]);
-                // The second one ends this process at once.
-                if signal.swap(number, Ordering::SeqCst) != 0 {
-                    std::process::exit(exit::SIGNAL_BASE + number);
-                }
-                let _ = sender.send(Message::Signal);
-            }
+        move |number| {
+            signal.store(number, Ordering::SeqCst);
+            let _ = sender.send(Message::Signal);
         }
     });
 
@@ -288,16 +280,7 @@ impl<'js> Engine<'_, 'js> {
                                and a promise is not settled";
                 return End::Failed(Error::new(ErrorCode::ScriptException, message));
             }
-            let message = match self.limits.deadline {
-                None => self
-                    .messages
-                    .recv()
-                    .map_err(|_| RecvTimeoutError::Disconnected),
-                Some(deadline) => {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    self.messages.recv_timeout(left)
-                }
-            };
+            let message = receive_until(self.messages, self.limits.deadline);
             // Without one, the time is over, which the next round finds out.
             if let Ok(Message::Done(op, result)) = message
                 && let Err(error) = self.settle(op, result)

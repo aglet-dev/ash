@@ -455,13 +455,8 @@ pub struct EnvFileArg {
 }
 
 impl EnvFileArg {
-    /// Whole paths, since commands run elsewhere.
     pub fn paths(self, current: &Path) -> Vec<Text> {
-        let whole = |file: PathBuf| {
-            let file = current.join(file);
-            std::path::absolute(&file).unwrap_or(file).into()
-        };
-        self.files.into_iter().map(whole).collect()
+        env_file::paths(self.files, current)
     }
 }
 

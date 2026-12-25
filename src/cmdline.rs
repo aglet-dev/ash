@@ -35,7 +35,7 @@ pub enum Link {
     IfFailed,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Simple {
     pub env: Vec<(String, Text)>,
     /// The program and its arguments. Never empty.
@@ -83,8 +83,7 @@ impl Script {
                 commands: vec![Simple {
                     env,
                     argv,
-                    shell: None,
-                    redirects: Vec::new(),
+                    ..Simple::default()
                 }],
             }],
         })
@@ -97,10 +96,8 @@ impl Script {
                 link: Link::Always,
                 source: text.shown().into_owned(),
                 commands: vec![Simple {
-                    env: Vec::new(),
-                    argv: Vec::new(),
                     shell: Some(text.clone()),
-                    redirects: Vec::new(),
+                    ..Simple::default()
                 }],
             }],
         }
@@ -407,12 +404,7 @@ impl<'a> Parser<'a> {
     }
 
     fn simple(&mut self, first: Spot) -> Parsed<(Simple, Spot)> {
-        let mut command = Simple {
-            env: Vec::new(),
-            argv: Vec::new(),
-            shell: None,
-            redirects: Vec::new(),
-        };
+        let mut command = Simple::default();
         let start = first.start;
         let mut spot = first;
         loop {

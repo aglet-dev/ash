@@ -88,22 +88,17 @@ impl FromStr for Url {
 }
 
 impl Url {
-    /// The status of the answer, or what the server does instead. Takes no longer than
-    /// until `deadline`, whatever the server does.
-    pub fn ask(&self, deadline: Option<Instant>) -> Result<u16, String> {
+    /// The status of the answer, or what the server does instead. Calls `accepted`
+    /// once somebody listens. Takes no longer than until `deadline`, whatever the
+    /// server does.
+    pub fn ask(&self, deadline: Option<Instant>, accepted: impl FnOnce()) -> Result<u16, String> {
         let hosts: &[IpAddr] = match &*self.host {
-            "127.0.0.1" => &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
-            "[::1]" => &[IpAddr::V6(Ipv6Addr::LOCALHOST)],
-            _ => &[
-                IpAddr::V4(Ipv4Addr::LOCALHOST),
-                IpAddr::V6(Ipv6Addr::LOCALHOST),
-            ],
+            "127.0.0.1" => &LOCAL[..1],
+            "[::1]" => &LOCAL[1..],
+            _ => &LOCAL,
         };
-        let connect = |host: &IpAddr| {
-            TcpStream::connect_timeout(&SocketAddr::new(*host, self.port), CONNECT).ok()
-        };
-        let connection = hosts.iter().find_map(connect);
-        let mut connection = connection.ok_or("does not listen yet")?;
+        let mut connection = connect(hosts, self.port).ok_or("does not listen yet")?;
+        accepted();
         let request = format!(
             "GET {} HTTP/1.1\r\nHost: {}:{}\r\nUser-Agent: ash\r\nAccept: */*\r\n\
              Connection: close\r\n\r\n",
@@ -129,6 +124,19 @@ impl Url {
         }
         status(&answer).ok_or_else(|| "does not answer with HTTP".to_owned())
     }
+}
+
+/// The addresses that `localhost` can stand for.
+pub const LOCAL: [IpAddr; 2] = [
+    IpAddr::V4(Ipv4Addr::LOCALHOST),
+    IpAddr::V6(Ipv6Addr::LOCALHOST),
+];
+
+/// A connection to the first of these that accepts one.
+pub fn connect(hosts: &[IpAddr], port: u16) -> Option<TcpStream> {
+    let connect =
+        |host: &IpAddr| TcpStream::connect_timeout(&SocketAddr::new(*host, port), CONNECT);
+    hosts.iter().find_map(|host| connect(host).ok())
 }
 
 fn is_over(error: &std::io::Error) -> bool {

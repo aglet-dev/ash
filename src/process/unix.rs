@@ -298,18 +298,18 @@ pub fn unnamed_file(path: &Path, content: &[u8]) -> io::Result<File> {
 
 /// Tells a folder from a later one with the same name. That can also get the
 /// number of the first one, but not its time.
-pub type FolderId = (u64, u64, u64);
+pub type FileId = (u64, u64, u64);
 
-pub fn folder_id(path: &Path) -> Option<FolderId> {
+pub fn folder_id(path: &Path) -> Option<FileId> {
     id_of(&path.metadata().ok()?)
 }
 
 /// The same for a file that is open.
-pub fn file_id(file: &File) -> Option<FolderId> {
+pub fn file_id(file: &File) -> Option<FileId> {
     id_of(&file.metadata().ok()?)
 }
 
-fn id_of(metadata: &std::fs::Metadata) -> Option<FolderId> {
+fn id_of(metadata: &std::fs::Metadata) -> Option<FileId> {
     use std::os::unix::fs::MetadataExt;
 
     // Not every file system knows it.
@@ -321,13 +321,7 @@ fn id_of(metadata: &std::fs::Metadata) -> Option<FolderId> {
 
 /// Whether the path still leads to the open file.
 pub fn is_same_file(file: &File, path: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-
-    let place = |metadata: std::fs::Metadata| (metadata.dev(), metadata.ino());
-    match (file.metadata(), path.metadata()) {
-        (Ok(file), Ok(path)) => place(file) == place(path),
-        _ => false,
-    }
+    file_id(file).is_some_and(|id| folder_id(path) == Some(id))
 }
 
 pub fn null_device() -> &'static Path {

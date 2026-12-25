@@ -13,7 +13,6 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use ash::config::Overrides;
-use ash::jobs::variable;
 use ash::model::{Envelope, Error, ErrorCode, exit};
 use ash::session::Session;
 use serde::Serialize;
@@ -30,7 +29,7 @@ pub struct Context {
 
 impl Context {
     pub fn session(&self) -> Result<Session, Error> {
-        Session::open(self.session.as_deref(), variable, &self.current)
+        Session::open(self.session.as_deref(), &self.current)
     }
 
     /// The answer of a command that prints either one or the other.

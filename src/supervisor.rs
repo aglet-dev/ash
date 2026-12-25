@@ -10,12 +10,13 @@ use std::io::{self, PipeReader, PipeWriter, Read};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use std::{env, thread};
 
 use crate::capture::{self, Capture, Writers};
+use crate::client::receive_until;
 use crate::cmdline::{Link, Redirect, Simple, Step, Stream};
 use crate::model::exit;
 use crate::process::{self, Args, Exit, Force, Group, Identity, Launch, STOP_ALL, STOP_SOME};
@@ -734,7 +735,14 @@ impl Run<'_> {
                     true => "a directory",
                     false => "not executable",
                 };
-                let note = format!("cannot run {shown}: {} is {what}", path.display());
+                // Not where, if that comes from a variable whose value nobody
+                // may see.
+                let is_secret =
+                    !program::has_folder(name) && variable("PATH") != env::var_os("PATH");
+                let note = match is_secret {
+                    true => format!("cannot run {shown}: what is found on PATH is {what}"),
+                    false => format!("cannot run {shown}: {} is {what}", path.display()),
+                };
                 (note, exit::NOT_EXECUTABLE)
             }
         };
@@ -841,17 +849,7 @@ impl Run<'_> {
             Some(stop) => Some(stop.kill_at),
         };
         let until = due.into_iter().chain(limit).min();
-        let event = match until {
-            None => self
-                .events
-                .recv()
-                .map_err(|_| RecvTimeoutError::Disconnected),
-            Some(until) => {
-                let left = until.saturating_duration_since(Instant::now());
-                self.events.recv_timeout(left)
-            }
-        };
-        match event {
+        match receive_until(&self.events, until) {
             Ok(event) => self.take(event),
             Err(_) if due.is_none_or(|due| Instant::now() < due) => {}
             Err(_) => match &mut self.stop {

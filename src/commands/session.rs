@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use ash::cleanup;
 use ash::config::Config;
+use ash::config::variable;
 use ash::fold::plural;
-use ash::jobs::variable;
 use ash::model::{Error, ErrorCode};
 use ash::output::{self, Target};
 use ash::protocol::Status;
@@ -106,12 +106,15 @@ fn find(context: &Context, state: &State, given: &Text, env: Env) -> Result<Posi
         });
     }
     let path = given.as_path();
-    let dir = directory(path, &context.current).map_err(|problem| {
+    let dir = directory(path, &context.current).map_err(|error| {
         let near = match state.slots.contains_key(&*text) {
             true => format!("\nthe name needs an @: {}", ash(&format!("use @{text}"))),
             false => state.nearby(path),
         };
-        Error::new(ErrorCode::Directory, problem + &near)
+        Error {
+            message: error.message + &near,
+            ..error
+        }
     })?;
     Ok(Position {
         cwd: dir.into(),
@@ -170,8 +173,10 @@ pub fn bind(context: &Context, args: BindArgs) -> Result<Response, Error> {
     let env = env.parse(&context.current)?;
     let session = context.session()?;
     let (slot, note) = session.update(|state| {
-        let dir = directory(&dir, &context.current)
-            .map_err(|problem| Error::new(ErrorCode::Directory, problem + &state.nearby(&dir)))?;
+        let dir = directory(&dir, &context.current).map_err(|error| Error {
+            message: error.message + &state.nearby(&dir),
+            ..error
+        })?;
         let slot = Slot {
             dir: dir.into(),
             env,
@@ -305,8 +310,7 @@ pub fn status(context: &Context) -> Result<Response, Error> {
     let config = Config::resolve(&context.limits, variable)?;
     let session = context.session()?;
     let state = session.state()?;
-    let records = session.runs().into_iter();
-    let records: Vec<Record> = records.filter_map(|run| session.load(run)).collect();
+    let records: Vec<Record> = session.records().collect();
     let text = status_text(&session, &state, &records, config.max_chars);
     let place = state.place(&context.current).ok();
     let left = records.iter().flat_map(|record| {

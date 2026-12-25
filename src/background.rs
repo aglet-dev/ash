@@ -1,9 +1,9 @@
 //! Jobs that go on without `ash`: to start them, to wait for them and to stop
 //! them.
 
+use std::env;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
@@ -18,7 +18,7 @@ use crate::client::{Connection, Input, Takes};
 use crate::cmdline::Script;
 use crate::config::{Overrides, ROTATE_AT};
 use crate::fold::clean;
-use crate::http::Url;
+use crate::http::{self, Url};
 use crate::jobs::check_variables;
 use crate::model::{Error, ErrorCode};
 use crate::process::{self, STOP_SOME};
@@ -39,8 +39,6 @@ const ASK_AGAIN: Duration = Duration::from_millis(100);
 const ASK_BESIDES: Duration = Duration::from_secs(5);
 /// What a port may take to become free after its job has ended.
 const FREE_PORT: Duration = Duration::from_secs(5);
-/// Longer than a server on this machine takes to accept a connection.
-const CONNECT: Duration = Duration::from_millis(200);
 
 // ----- ash start -----
 
@@ -155,6 +153,7 @@ pub fn launch(new: NewJob, session: &Session, copy: bool) -> Result<Launched, Er
             record: session.record(run).into(),
             log_limit: LogLimit::Rotate(ROTATE_AT),
             ready: Some(new.ready),
+            inherited: inherited(),
         })
     })?;
     let start = Start {
@@ -197,6 +196,12 @@ fn user_of(port: u16, session: &Session) -> String {
     }
 }
 
+/// What a server has done so far.
+enum Answer {
+    Accepted,
+    Status(u16),
+}
+
 /// Looks whether a job is ready.
 pub struct Watch {
     ready: Ready,
@@ -206,10 +211,11 @@ pub struct Watch {
     /// Bytes of the log that were read, and what came after the last line break.
     read: u64,
     line: Vec<u8>,
-    /// Whether the address has answered as it should.
+    /// Whether the address has accepted a question, and has answered as it should.
+    has_listened: bool,
     has_answered: bool,
     /// Questions that are under way, and when the next one may follow.
-    questions: Vec<Receiver<Result<u16, String>>>,
+    questions: Vec<Receiver<Result<Answer, String>>>,
     ask_at: Instant,
     last_answer: Option<String>,
     deadline: Option<Instant>,
@@ -228,6 +234,7 @@ impl Watch {
             pattern,
             read: 0,
             line: Vec::new(),
+            has_listened: false,
             questions: Vec::new(),
             ask_at: Instant::now(),
             last_answer: None,
@@ -292,13 +299,17 @@ impl Watch {
         let Some(url) = self.ready.http.as_ref().filter(|_| !self.has_answered) else {
             return true;
         };
-        let (mut has_answered, mut last) = (false, None);
+        let (mut has_answered, mut has_listened, mut last) = (false, false, None);
         self.questions.retain(|question| match question.try_recv() {
-            Ok(Ok(200..400)) => {
+            Ok(Ok(Answer::Accepted)) => {
+                has_listened = true;
+                true
+            }
+            Ok(Ok(Answer::Status(200..400))) => {
                 has_answered = true;
                 false
             }
-            Ok(Ok(status)) => {
+            Ok(Ok(Answer::Status(status))) => {
                 last = Some(format!("{url} has answered with {status}"));
                 false
             }
@@ -310,6 +321,9 @@ impl Watch {
             Err(TryRecvError::Disconnected) => false,
         });
         self.has_answered = has_answered;
+        if has_listened && !std::mem::replace(&mut self.has_listened, true) {
+            self.last_answer = Some(format!("{url} has not answered"));
+        }
         if let Some(last) = last {
             self.last_answer = Some(last);
             self.ask_at = self.ask_at.min(Instant::now() + ASK_AGAIN);
@@ -317,7 +331,11 @@ impl Watch {
         if !has_answered && Instant::now() >= self.ask_at {
             let (sender, question) = mpsc::channel();
             let (asked, deadline) = (url.clone(), self.deadline);
-            thread::spawn(move || sender.send(asked.ask(deadline)));
+            thread::spawn(move || {
+                let accepted = || drop(sender.send(Ok(Answer::Accepted)));
+                let status = asked.ask(deadline, accepted);
+                let _ = sender.send(status.map(Answer::Status));
+            });
             if self.questions.is_empty() && self.last_answer.is_none() {
                 self.last_answer = Some(format!("{url} has not answered"));
             }
@@ -357,12 +375,7 @@ impl Watch {
 
 /// Whether somebody on this machine listens on the port.
 fn accepts(port: u16) -> bool {
-    let hosts = [
-        IpAddr::V4(Ipv4Addr::LOCALHOST),
-        IpAddr::V6(Ipv6Addr::LOCALHOST),
-    ];
-    let mut hosts = hosts.into_iter();
-    hosts.any(|host| TcpStream::connect_timeout(&SocketAddr::new(host, port), CONNECT).is_ok())
+    http::connect(&http::LOCAL, port).is_some()
 }
 
 /// Time between two looks, which grows.
@@ -389,9 +402,27 @@ impl Pause {
 
 // ----- ash restart -----
 
+pub struct Restarted {
+    pub stopped: Stopped,
+    pub started: Started,
+    /// Variables that whoever had started the job had, and that are not there
+    /// now. Their values are not kept, so nobody else can tell.
+    pub missing: Vec<String>,
+}
+
+/// Names of the variables that a job gets from its caller, without those that a
+/// shell sets by itself.
+fn inherited() -> Vec<String> {
+    let names = env::vars_os().filter_map(|(name, _)| name.into_string().ok());
+    let is_own = |name: &String| matches!(&**name, "_" | "PWD" | "OLDPWD" | "SHLVL");
+    let mut names: Vec<String> = names.filter(|name| !is_own(name)).collect();
+    names.sort_unstable();
+    names
+}
+
 /// Stops a job and starts it again as it was: the same command in the same
 /// directory, with the same variables and conditions.
-pub fn restart(record: Record, session: &Session) -> Result<(Stopped, Started), Error> {
+pub fn restart(record: Record, session: &Session) -> Result<Restarted, Error> {
     let title = record.title();
     let job = &record.job;
     let Some(name) = job.name.clone() else {
@@ -415,9 +446,12 @@ pub fn restart(record: Record, session: &Session) -> Result<(Stopped, Started), 
         );
         return Err(Error::usage(message));
     }
-    directory(job.place.dir.as_path(), Path::new("/"))
-        .map_err(|problem| Error::new(ErrorCode::Directory, problem))?;
-    check_variables([&job.place])?;
+    directory(job.place.dir.as_path(), Path::new("/"))?;
+    let variables = job.place.variables()?;
+    let is_missing =
+        |name: &String| env::var_os(name).is_none() && !variables.contains_key(&**name);
+    let missing = job.inherited.iter().filter(|name| is_missing(name));
+    let missing = missing.cloned().collect();
     let new = NewJob {
         name,
         place: job.place.clone(),
@@ -428,6 +462,13 @@ pub fn restart(record: Record, session: &Session) -> Result<(Stopped, Started), 
 
     let stopped = stop(vec![record], STOP_GRACE, session)?.remove(0);
     let gone = |error: Error| {
+        if error.code == ErrorCode::Running {
+            let message = format!(
+                "another call has started it in the meantime: {}",
+                error.message
+            );
+            return Error::new(error.code, message);
+        }
         let message = format!(
             "{title} is stopped, and nothing runs in its place: {}",
             error.message
@@ -443,7 +484,11 @@ pub fn restart(record: Record, session: &Session) -> Result<(Stopped, Started), 
         pause.take();
     }
     let started = start(new, session).map_err(gone)?;
-    Ok((stopped, started))
+    Ok(Restarted {
+        stopped,
+        started,
+        missing,
+    })
 }
 
 // ----- ash wait -----
@@ -463,9 +508,7 @@ pub fn find(ids: &[Id], session: &Session) -> Result<Vec<Record>, Error> {
 
 /// Every run that has not ended, the latest first.
 pub fn running(session: &Session) -> Vec<Record> {
-    let records = session.runs().into_iter();
-    let records = records.filter_map(|run| session.load(run));
-    records.filter(Record::is_open).collect()
+    session.records().filter(Record::is_open).collect()
 }
 
 /// Waits until all have ended, or until the limit, and returns how they stand.

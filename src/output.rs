@@ -1,10 +1,12 @@
 //! What a call prints: text for people and agents, or one JSON object.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+use crate::capture::{Part, STREAMS, open_log, stream_log};
+use crate::config::Config;
 use crate::fold::{self, Body, Extent, Keep, Kind, plural};
 use crate::model::exit;
 use crate::protocol::{Job, Masked, Outcome, Status};
@@ -21,7 +23,7 @@ const MAX_UNFINISHED: usize = 200;
 /// Failed targets that the summary names.
 const MAX_NAMED: usize = 20;
 
-/// One target of a call, once its command has ended.
+/// One target of a call, as its command stands.
 #[derive(Debug, Clone)]
 pub struct Target {
     pub run: u64,
@@ -43,12 +45,6 @@ pub struct Target {
     /// What has changed since the last time, to show in place of the output if
     /// that is shorter.
     pub changes: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Budget {
-    pub target: usize,
-    pub total: usize,
 }
 
 /// The exit code of the call: that of the first target in the order of the
@@ -257,13 +253,13 @@ impl Target {
 
     /// The same for a command that still runs: its last lines. Without
     /// `has_hints`, somebody else says how to go on.
-    pub fn render_open(&self, max: usize, has_hints: bool) -> io::Result<String> {
+    fn render_open(&self, max: usize, has_hints: bool) -> io::Result<String> {
         let mut head = self.head();
         for note in self.notes() {
             head += &format!("[ash] {note}\n");
         }
         // Before the output, so that nothing gets lost between both.
-        let extent = Extent::of(&self.log)?;
+        let (mut parts, extent) = self.extent()?;
         let hints = match has_hints {
             true => unfinished(&extent) + &self.open_hints(Some(&extent)),
             false if self.outcome.status == Status::Queued => String::new(),
@@ -273,7 +269,7 @@ impl Target {
         if used > max {
             return Ok(self.smallest(max));
         }
-        let body = self.last_lines(max - used, &extent)?;
+        let body = last_lines(&mut parts, max - used, &extent)?;
         Ok(head + &body.text + &hints)
     }
 
@@ -284,11 +280,28 @@ impl Target {
         format!("{}[ash] New lines later: {next}\n", unfinished(extent))
     }
 
+    /// The log, and the lines that it has so far.
+    pub fn extent(&self) -> io::Result<(Vec<Part>, Extent)> {
+        let mut parts = open_log(&self.log)?;
+        let mut extent = Extent::of(&mut parts)?;
+        if self.is_open() && extent.unfinished.is_none() {
+            // The merged log only has a line once it has an end.
+            for stream in STREAMS {
+                let stream = open_log(&stream_log(&self.log, stream))?;
+                let mut end = Extent::of(&mut stream.into_iter().collect::<Vec<_>>())?;
+                extent.unfinished = extent.unfinished.or(end.unfinished.take());
+            }
+        }
+        Ok((parts, extent))
+    }
+
     /// Milliseconds since a command that runs has printed something.
     pub fn silent_ms(&self) -> Option<u64> {
         let runs = matches!(self.outcome.status, Status::Running | Status::Detached);
-        let written = self.log.metadata().and_then(|log| log.modified());
-        let time = written.ok().filter(|_| runs)?.elapsed().ok()?;
+        let written = |log: &Path| log.metadata().and_then(|log| log.modified()).ok();
+        let streams = STREAMS.map(|stream| written(&stream_log(&self.log, stream)));
+        let last = streams.into_iter().chain([written(&self.log)]).flatten();
+        let time = last.max().filter(|_| runs)?.elapsed().ok()?;
         u64::try_from(time.as_millis()).ok()
     }
 
@@ -296,21 +309,6 @@ impl Target {
     pub fn silence(&self) -> Option<String> {
         let silent = self.silent_ms().filter(|time| *time >= SILENT_MS)?;
         Some(format!("no output for {}", duration(silent)))
-    }
-
-    /// The last lines of a log that still grows.
-    fn last_lines(&self, max: usize, extent: &Extent) -> io::Result<Body> {
-        let total = extent.last;
-        let start = (total.saturating_sub(RUNNING_LINES) + 1).max(extent.first);
-        let mut body = fold::part(&self.log, (start, total), Keep::End, max)?;
-        body.total_lines = total;
-        match body.gaps.first_mut() {
-            Some(gap) => gap.0 = 1,
-            None if start > 1 => body.gaps.push((1, start - 1)),
-            None => {}
-        }
-        body.is_truncated |= !body.gaps.is_empty();
-        Ok(body)
     }
 
     /// How to go on with a command that still runs.
@@ -410,8 +408,23 @@ impl Hint {
     }
 }
 
+/// The last lines of a log that still grows.
+fn last_lines(parts: &mut [Part], max: usize, extent: &Extent) -> io::Result<Body> {
+    let total = extent.last;
+    let start = (total.saturating_sub(RUNNING_LINES) + 1).max(extent.first);
+    let mut body = fold::part(parts, (start, total), Keep::End, max)?;
+    body.total_lines = total;
+    match body.gaps.first_mut() {
+        Some(gap) => gap.0 = 1,
+        None if start > 1 => body.gaps.push((1, start - 1)),
+        None => {}
+    }
+    body.is_truncated |= !body.gaps.is_empty();
+    Ok(body)
+}
+
 /// The last line if it has no end, such as a question.
-fn unfinished(extent: &Extent) -> String {
+pub fn unfinished(extent: &Extent) -> String {
     let Some(text) = &extent.unfinished else {
         return String::new();
     };
@@ -425,13 +438,15 @@ fn chars_of(text: &str) -> usize {
 }
 
 /// The text of a whole call.
-pub fn text(targets: &[Target], budget: Budget) -> io::Result<String> {
+pub fn text(targets: &[Target], config: &Config) -> io::Result<String> {
     if let [target] = targets {
-        return target.render(budget.target.min(budget.total));
+        return target.render(config.max_chars.min(config.max_total_chars));
     }
-    let summary = summary(targets, budget.total);
+    let summary = summary(targets, config.max_total_chars);
     // An empty line follows each target.
-    let room = budget.total.saturating_sub(summary.chars().count());
+    let room = config
+        .max_total_chars
+        .saturating_sub(summary.chars().count());
     // The summary says how to go on with those that still run.
     let render = |target: &Target, max| match target.is_open() {
         true => target.render_open(max, false),
@@ -439,7 +454,7 @@ pub fn text(targets: &[Target], budget: Budget) -> io::Result<String> {
     };
     let wanted: Vec<String> = targets
         .iter()
-        .map(|target| render(target, budget.target))
+        .map(|target| render(target, config.max_chars))
         .collect::<io::Result<_>>()?;
     let chars: Vec<usize> = wanted.iter().map(|text| chars_of(text)).collect();
     if chars.iter().sum::<usize>() + targets.len() <= room {
@@ -450,7 +465,7 @@ pub fn text(targets: &[Target], budget: Budget) -> io::Result<String> {
     let least: Vec<usize> = targets
         .iter()
         .zip(&chars)
-        .map(|(target, chars)| chars_of(&target.smallest(budget.target)).min(*chars))
+        .map(|(target, chars)| chars_of(&target.smallest(config.max_chars)).min(*chars))
         .collect();
     let groups = by_standing(targets);
     // First a place for each, and then the output of those that have failed. If
@@ -670,31 +685,28 @@ pub struct RunResult {
 /// that is not whole.
 pub fn json(
     targets: &[Target],
-    budget: Budget,
+    config: &Config,
     signal: Option<i32>,
 ) -> io::Result<(RunData, bool, Option<Vec<String>>)> {
-    let extent = |target: &Target| {
-        let is_open = target.is_open();
-        is_open.then(|| Extent::of(&target.log)).transpose()
-    };
-    let extents: Vec<_> = targets.iter().map(extent).collect::<io::Result<_>>()?;
-    let render = |index: usize, max| {
+    let extent = |target: &Target| target.is_open().then(|| target.extent()).transpose();
+    let mut extents: Vec<_> = targets.iter().map(extent).collect::<io::Result<_>>()?;
+    let mut render = |index: usize, max| {
         let target: &Target = &targets[index];
-        match &extents[index] {
-            Some(extent) => target.last_lines(max, extent),
+        match &mut extents[index] {
+            Some((parts, extent)) => last_lines(parts, max, extent),
             None => fold::fold(&target.log, target.kind(), max),
         }
     };
     let mut bodies = Vec::new();
     for index in 0..targets.len() {
-        bodies.push(render(index, budget.target)?);
+        bodies.push(render(index, config.max_chars)?);
     }
     let wanted: Vec<usize> = bodies
         .iter()
         .map(|body| body.text.chars().count())
         .collect();
-    if wanted.iter().sum::<usize>() > budget.total {
-        let (mut shares, mut left) = (vec![0; targets.len()], budget.total);
+    if wanted.iter().sum::<usize>() > config.max_total_chars {
+        let (mut shares, mut left) = (vec![0; targets.len()], config.max_total_chars);
         for group in by_standing(targets) {
             share_out(&group, &wanted, &mut shares, &mut left);
         }
@@ -715,7 +727,7 @@ pub fn json(
     };
     let results = targets.iter().zip(bodies).zip(extents);
     let results = results.map(|((target, body), extent)| RunResult {
-        next_line: extent.map(|extent| extent.last + 1),
+        next_line: extent.map(|(_, extent)| extent.last + 1),
         silent_ms: target.silent_ms(),
         run: target.run,
         job: target.job.clone(),

@@ -12,7 +12,8 @@ default-run = "ash"
 exclude = ["vendor"]
 
 [dependencies]
-# Only the folding of logs is used, which needs no grammar and no PDF.
+# Only what needs no grammar and no PDF: how it folds logs, cuts lines, writes
+# commands and finds similar names.
 ard = { path = "vendor/ard", default-features = false }
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
 # The same as in ard.

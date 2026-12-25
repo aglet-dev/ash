@@ -1,17 +1,20 @@
 //! Starts processes so that they can be ended together with all they start.
 
 use std::ffi::OsString;
+use std::io::{PipeReader, Read};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
+use crate::model::exit;
+
 #[cfg(unix)]
 #[path = "unix.rs"]
 mod sys;
 #[cfg(unix)]
-pub use sys::{Copy, FolderId, copy, file_id, folder_id, is_from, unnamed_file};
+pub use sys::{Copy, FileId, copy, file_id, folder_id, is_from, unnamed_file};
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod sys;
@@ -74,6 +77,19 @@ pub enum Args {
     List(Vec<OsString>),
     /// `cmd` takes its command line as it is, and has quotes of its own.
     Raw(OsString),
+}
+
+/// Calls `first` with the first signal. The second one ends this process at once.
+pub fn on_first_signal(mut signals: PipeReader, first: impl FnOnce(i32) + Send + 'static) {
+    std::thread::spawn(move || {
+        let mut signal = [0];
+        if signals.read_exact(&mut signal).is_ok() {
+            first(i32::from(signal[0]));
+        }
+        if signals.read_exact(&mut signal).is_ok() {
+            std::process::exit(exit::SIGNAL_BASE + i32::from(signal[0]));
+        }
+    });
 }
 
 /// Held while pipes are made and processes start. Not every system can create a

@@ -130,15 +130,16 @@ fn plain(path: PathBuf) -> PathBuf {
 
 /// The whole path of a directory that was given relative to `current`, or why it
 /// cannot be used.
-pub fn directory(given: &Path, current: &Path) -> Result<PathBuf, String> {
+pub fn directory(given: &Path, current: &Path) -> Result<PathBuf, Error> {
     let shown = given.display();
+    let failed = |problem: String| Err(Error::new(ErrorCode::Directory, problem));
     match whole_path(&current.join(given)) {
         Ok(dir) if dir.is_dir() => Ok(dir),
-        Ok(_) => Err(format!("not a directory: {shown}")),
+        Ok(_) => failed(format!("not a directory: {shown}")),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            Err(format!("no such directory: {shown}"))
+            failed(format!("no such directory: {shown}"))
         }
-        Err(error) => Err(format!("cannot use the directory {shown}: {error}")),
+        Err(error) => failed(format!("cannot use the directory {shown}: {error}")),
     }
 }
 
@@ -156,8 +157,8 @@ pub fn resolve(aims: &[Aim], state: &State, current: &Path) -> Result<Vec<Place>
         let found = match aim {
             Aim::Dir(dir) => match directory(dir, current) {
                 Ok(dir) => vec![Place::new(dir)],
-                Err(problem) => {
-                    problems.push(problem + &state.nearby(dir));
+                Err(error) => {
+                    problems.push(error.message + &state.nearby(dir));
                     continue;
                 }
             },

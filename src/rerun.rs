@@ -104,14 +104,9 @@ pub fn chosen(id: Option<&Id>, session: &Session) -> Result<Vec<Record>, Error> 
 /// Where a command runs again: in the same directory, with the variables that
 /// its name or the session has now.
 pub fn place(job: &Job, state: &State) -> Result<Place, Error> {
-    let own_env = job.place.own_env.clone();
-    current_place(job, state).map(|place| Place { own_env, ..place })
-}
-
-fn current_place(job: &Job, state: &State) -> Result<Place, Error> {
     let place = &job.place;
     let is_here = |current: &Position| current.cwd == place.dir;
-    match (place.origin, &place.slot) {
+    let now = match (place.origin, &place.slot) {
         (Origin::Slot, Some(name)) => {
             let shown = place.dir.shown();
             let why = |now: &str| {
@@ -140,11 +135,10 @@ fn current_place(job: &Job, state: &State) -> Result<Place, Error> {
         (Origin::Session, _) if state.current.as_ref().is_some_and(is_here) => {
             state.place(place.dir.as_path())
         }
-        _ => match directory(place.dir.as_path(), Path::new("/")) {
-            Ok(_) => Ok(place.clone()),
-            Err(problem) => Err(Error::new(ErrorCode::Directory, problem)),
-        },
-    }
+        _ => directory(place.dir.as_path(), Path::new("/")).map(|_| place.clone()),
+    }?;
+    let own_env = place.own_env.clone();
+    Ok(Place { own_env, ..now })
 }
 
 // ----- What has changed -----

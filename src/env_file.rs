@@ -10,6 +10,7 @@ use std::path::Path;
 use crate::cmdline::is_variable;
 use crate::model::{Error, ErrorCode};
 use crate::targets::{Env, Variables};
+use crate::text::Text;
 
 /// Larger than any list of variables.
 const MAX_BYTES: u64 = 1 << 20;
@@ -24,7 +25,16 @@ pub fn variables(env: &Env) -> Result<Variables, Error> {
     Ok(all)
 }
 
-pub fn read(path: &Path) -> Result<Variables, Error> {
+/// Whole paths, since commands run elsewhere.
+pub fn paths(files: Vec<impl AsRef<Path>>, current: &Path) -> Vec<Text> {
+    let whole = |file: &_| {
+        let file = current.join(file);
+        std::path::absolute(&file).unwrap_or(file).into()
+    };
+    files.iter().map(whole).collect()
+}
+
+fn read(path: &Path) -> Result<Variables, Error> {
     let shown = path.display();
     let failed = |problem: String| Error::new(ErrorCode::EnvFile, problem);
     let cannot = |error| failed(format!("cannot read --env-file {shown}: {error}"));

@@ -17,6 +17,7 @@ use crate::capture::{Mode, stream_log};
 use crate::client::{Connection, Remote, Takes};
 use crate::cmdline::{Kind, Problem, Script};
 use crate::config::{Config, DEFAULT_READY_WAIT, Overrides};
+use crate::env_file;
 use crate::errors::{self, Found};
 use crate::fold;
 use crate::http::Url;
@@ -434,11 +435,7 @@ impl Host {
         let mut place = match (slot, cwd) {
             (Some(_), Some(_)) => return Err(args.wrong("give either slot or cwd")),
             (Some(slot), None) => self.session.state()?.slot(&slot)?,
-            (None, Some(cwd)) => {
-                let dir = directory(Path::new(&cwd), &self.current);
-                let failed = |problem| Error::new(ErrorCode::Directory, problem);
-                Place::new(dir.map_err(failed)?)
-            }
+            (None, Some(cwd)) => Place::new(directory(Path::new(&cwd), &self.current)?),
             (None, None) => self.place.clone(),
         };
         for (name, value) in env.unwrap_or_default() {
@@ -450,11 +447,7 @@ impl Host {
             Paths::One(file) => vec![file],
             Paths::Several(files) => files,
         });
-        let whole = |file: String| {
-            let file = self.current.join(file);
-            std::path::absolute(&file).unwrap_or(file).into()
-        };
-        place.own_env.files = files.into_iter().map(whole).collect();
+        place.own_env.files = env_file::paths(files, &self.current);
         Ok(place)
     }
 
@@ -718,8 +711,7 @@ impl Host {
 
     fn status(&mut self, args: &mut Args) -> Result<Answer, Failure> {
         if args.values.iter().all(Value::is_null) {
-            let runs = self.session.runs().into_iter();
-            let records = runs.filter_map(|run| self.session.load(run));
+            let records = self.session.records();
             let jobs = records.filter(|record| record.job.name.is_some() || record.is_open());
             let jobs: Vec<_> = jobs.map(|record| job_value(&record)).collect();
             return Ok(Answer::Now(json(&jobs)));
@@ -858,11 +850,10 @@ fn run_value(target: &Target, place: &Place, mode: Mode) -> RunValue {
 fn job_value(record: &Record) -> JobValue {
     let target = Target::new(&record.job, record.now());
     let is_open = target.is_open();
-    let leader = record.groups.last().filter(|_| is_open);
     JobValue {
         name: target.job,
         run: target.run,
-        pid: leader.map(|leader| leader.pid),
+        pid: record.pid(),
         status: target.outcome.status,
         code: target.outcome.exit_code.filter(|_| !is_open),
         slot: target.slot,

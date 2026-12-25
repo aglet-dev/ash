@@ -123,6 +123,69 @@ fn numbers_of_lines_stay_when_the_log_begins_anew() {
         "{text}"
     );
     assert!(!text.contains("nothing new"), "{text}");
+    let raw = workspace.run(&["log", "1:100-105", "--raw"]);
+    assert_eq!((raw.exit, &*raw.out), (0, ""));
+    assert!(raw.error.contains("lines 100-105 are gone"), "{raw:?}");
+    let json = workspace.run(&["log", "1:100-105", "--json"]).json();
+    let data = &json["data"];
+    assert_eq!(
+        (&data["start"], &data["output"]),
+        (&Value::Null, &json!(""))
+    );
+    let first = data["first_line"].as_u64().unwrap();
+    assert!((1_000..60_000).contains(&first), "{json}");
+    // All of it as it came is all that is still there.
+    let raw = workspace.run(&["log", "1", "--raw"]);
+    assert_eq!(raw.out.lines().count() as u64, 120_001 - first);
+    assert!(raw.out.starts_with(&format!("{first} xxx")));
+}
+
+/// What stands in the older part is missing in the result, which has to say so.
+#[test]
+fn a_result_tells_what_is_in_the_older_part_of_the_log() {
+    let workspace = Workspace::new();
+    for (name, exit) in [("fails", 4), ("works", 0)] {
+        let code = format!("yes 'error: boom' | head -c 52428800; echo; echo last; exit {exit}");
+        workspace.run(&["start", name, "--shell", &code]);
+        let output = workspace.run(&["wait", name]);
+        assert_eq!(output.exit, exit, "{output:?}");
+        let body = output.out.lines().skip(1);
+        let body: Vec<&str> = body
+            .filter(|line| !line.starts_with("[ash] Command"))
+            .collect();
+        assert!(body[0].starts_with("[ash: lines 1-"), "{}", output.out);
+        assert!(body.contains(&"last"), "{}", output.out);
+        assert!(output.out.contains("Full log: ash log "), "{}", output.out);
+        let json = workspace.run(&["wait", name, "--json"]).json();
+        assert_eq!(json["data"]["results"][0]["truncated"], true, "{name}");
+    }
+}
+
+/// `ash.run` keeps both streams apart, and the log only gets whole lines.
+#[test]
+fn a_command_of_a_script_that_goes_on_is_followed_as_well() {
+    let workspace = Workspace::new();
+    let code = "const r = await ash.run({ shell: 'echo a; printf Name:; sleep 600' }, \
+                { detachAfterMs: 1000 }); return r.jobId;";
+    let output = workspace.run(&["eval", code]);
+    assert_eq!(output.exit, 0, "{output:?}");
+    for args in [&["log", "1"][..], &["status", "1"]] {
+        let output = workspace.run(args);
+        let expected = "[ash] line 2 has no end yet: Name:\n";
+        assert!(output.out.contains(expected), "{args:?}: {}", output.out);
+    }
+    let logs = workspace.session().join("logs");
+    let age = |name: &str, seconds: u64| {
+        let file = std::fs::File::options().append(true).open(logs.join(name));
+        let time = SystemTime::now() - Duration::from_secs(seconds);
+        file.unwrap().set_modified(time).unwrap();
+    };
+    age("1.log", 95);
+    age("1.err.log", 95);
+    assert!(!workspace.run(&["status"]).out.contains("no output"));
+    age("1.out.log", 40);
+    let status = workspace.run(&["status"]).out;
+    assert!(status.contains("(no output for 40."), "{status}");
 }
 
 // ----- ash restart -----
@@ -163,6 +226,25 @@ fn a_server_starts_anew_as_it_was() {
     let data = &output.json()["data"];
     assert_eq!((&data["run"], &data["stopped_run"]), (&json!(3), &json!(2)));
     assert_eq!(data["ready"], true);
+}
+
+/// The variables of the shell are not kept, so somebody has to give them again.
+#[test]
+fn a_variable_of_the_caller_that_is_missing_is_named() {
+    let workspace = Workspace::new();
+    let mut command = workspace.command(&["start", "srv", "aid hold pids 60000"]);
+    command.env("PORT", "a-value");
+    assert_eq!(finish(command, "").exit, 0);
+    let output = workspace.run(&["restart", "srv"]);
+    assert_eq!(output.exit, 0, "{output:?}");
+    let expected = "[ash] whoever started it had PORT, which is not set now; if the job needs it: \
+                    PORT=VALUE ash restart srv\n";
+    assert!(output.out.contains(expected), "{}", output.out);
+    assert!(!output.out.contains("a-value"));
+    let record = std::fs::read_to_string(workspace.session().join("runs/1.json")).unwrap();
+    assert!(record.contains("PORT") && !record.contains("a-value"));
+    let output = workspace.run(&["restart", "srv"]);
+    assert!(!output.out.contains("PORT"), "{}", output.out);
 }
 
 /// Criterion 43

@@ -4,26 +4,21 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use ard::resume::command_line;
 use ard::similar;
 use ash::cmdline::{Kind, Problem};
-use ash::jobs::variable;
+use ash::config::variable;
 use ash::model::exit;
 use ash::output::Target;
 use ash::program;
-use ash::text::Text;
+use ash::text::{Text, command_line};
 use clap::Command;
 
 use crate::cli::Given;
 
-fn shown(args: &[OsString]) -> String {
-    command_line(args).unwrap_or_default()
-}
-
 fn ash(args: &[&str], rest: &[OsString]) -> String {
     let args = ["ash"].iter().chain(args).map(OsString::from);
     let args: Vec<OsString> = args.chain(rest.iter().cloned()).collect();
-    shown(&args)
+    command_line(&args)
 }
 
 // ----- Commands that do not exist -----

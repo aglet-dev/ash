@@ -1,19 +1,20 @@
 //! `ash log`
 
-use std::io::{self, Write};
+use std::io::{self, Seek, Write};
 use std::num::NonZeroUsize;
 
-use ash::capture::open_log;
+use ash::capture::Part;
 use ash::config::Config;
-use ash::fold::{self, Keep, plural};
-use ash::jobs::{self, variable};
+use ash::config::variable;
+use ash::fold::{self, Extent, Keep, plural};
+use ash::jobs;
 use ash::model::{Envelope, Error};
 use ash::output::{self, Target};
 use ash::protocol::Status;
 use ash::text::ash;
 use serde::Serialize;
 
-use super::run::{copy, copy_log};
+use super::run::copy;
 use super::{Context, Response};
 use crate::cli::LogArgs;
 
@@ -29,10 +30,16 @@ struct LogData {
     exit_code: Option<i32>,
     signal: Option<String>,
     duration_ms: u64,
-    /// First and last line that is shown. `null` if the whole log is, or a
-    /// choice of its lines.
+    /// First and last line that is shown. `null` if none is, or the whole log or
+    /// a choice of its lines.
     start: Option<usize>,
     end: Option<usize>,
+    /// Those before are gone, because the log has begun anew.
+    first_line: usize,
+    /// Where `ash log RUN:N-` goes on with a command that still runs.
+    next_line: Option<usize>,
+    /// What stands after the last line that has an end, as in `total_lines`.
+    unfinished: Option<String>,
     /// Those that have an end, as long as the command runs.
     total_lines: usize,
     output: String,
@@ -51,61 +58,47 @@ pub fn log(context: &Context, args: LogArgs) -> Result<Response, Error> {
     if which.lines.is_some() && tail.is_some() {
         return Err(Error::usage("give either a range of lines or --tail"));
     }
-    if args.raw && which.lines.is_none() && tail.is_none() {
-        let log = jobs::log(&session, &which, None)?;
-        let mut out = io::stdout().lock();
-        copy_log(&log.target, |bytes| drop(out.write_all(bytes)))
-            .map_err(|error| jobs::cannot_read(&log.target, &error))?;
-        return Ok(Response::said(String::new()));
-    }
-    let log = jobs::log(&session, &which, tail)?;
+    let is_whole = which.lines.is_none() && tail.is_none();
+    let mut log = jobs::log(&session, &which, tail)?;
     let target = &log.target;
     let failed = |error: io::Error| jobs::cannot_read(target, &error);
+    let first = log.extent.first;
+    let gone = |(start, end): (usize, usize)| match start < first {
+        true => format!(
+            "[ash] lines {start}-{} are gone, because the log has begun anew\n",
+            end.min(first - 1)
+        ),
+        false => String::new(),
+    };
+    if args.raw {
+        let lines = log.part.filter(|_| !is_whole);
+        let lines = lines.map_or((1, usize::MAX), |part| part.lines);
+        print_raw(log.files, lines).map_err(failed)?;
+        return Ok(Response {
+            error: gone(lines),
+            ..Response::said(String::new())
+        });
+    }
     let Some(part) = log.part else {
         if context.is_json {
             let body = fold::fold(&target.log, target.kind(), config.max_chars).map_err(failed)?;
-            return Ok(log_json(target, &body, None));
+            return Ok(log_json(target, &body, None, &log.extent));
         }
         let text = target.render(config.max_chars).map_err(failed)?;
         return Ok(Response::said(text));
     };
-    if args.raw {
-        let mut out = io::stdout().lock();
-        let (start, end) = part.lines;
-        for (file, first) in open_log(&target.log).map_err(failed)? {
-            let mut line = first as usize;
-            copy(file, |bytes| {
-                for piece in bytes.split_inclusive(|byte| *byte == b'\n') {
-                    if (start..=end).contains(&line) {
-                        let _ = out.write_all(piece);
-                    }
-                    line += usize::from(piece.ends_with(b"\n"));
-                }
-            })
-            .map_err(failed)?;
-        }
-        return Ok(Response::said(String::new()));
-    }
+    let lines = (part.lines.0.max(first), part.lines.1);
     if context.is_json {
-        let lines = (part.lines.0.max(log.extent.first), part.lines.1);
-        let body = fold::part(&target.log, lines, part.keep, config.max_chars);
+        let body = fold::part(&mut log.files, lines, part.keep, config.max_chars);
         let mut body = body.map_err(failed)?;
         body.total_lines = part.total;
-        return Ok(log_json(target, &body, Some(jobs::Part { lines, ..part })));
+        return Ok(log_json(target, &body, Some(lines), &log.extent));
     }
 
     let mut head = target.head();
     let widest = ash("log 99999999:99999999-99999999");
     let more = format!("[ash] More: {widest} (99999999 error lines)\n");
-    let first = log.extent.first;
-    let gone = match part.lines.0 < first {
-        true => format!(
-            "[ash] lines {}-{} are gone, because the log has begun anew\n",
-            part.lines.0,
-            part.lines.1.min(first - 1)
-        ),
-        false => String::new(),
-    };
+    let gone = gone(part.lines);
     let is_open = target.is_open();
     let later = match is_open {
         true => target.later(&log.extent),
@@ -114,8 +107,7 @@ pub fn log(context: &Context, args: LogArgs) -> Result<Response, Error> {
     let used = "[ash] Lines 99999999-99999999 of 99999999\n".len() + more.len();
     let used = used + (head.clone() + &gone + &later).chars().count();
     let room = config.max_chars.saturating_sub(used);
-    let lines = (part.lines.0.max(first), part.lines.1);
-    let body = fold::part(&target.log, lines, part.keep, room).map_err(failed)?;
+    let body = fold::part(&mut log.files, lines, part.keep, room).map_err(failed)?;
     head += &gone;
     if lines.0 > lines.1 {
         if gone.is_empty() {
@@ -158,6 +150,23 @@ pub fn log(context: &Context, args: LogArgs) -> Result<Response, Error> {
     Ok(Response::said(text))
 }
 
+fn print_raw(files: Vec<Part>, (start, end): (usize, usize)) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    for (mut file, first) in files {
+        let mut line = first as usize;
+        file.rewind()?;
+        copy(file, |bytes| {
+            for piece in bytes.split_inclusive(|byte| *byte == b'\n') {
+                if (start..=end).contains(&line) {
+                    let _ = out.write_all(piece);
+                }
+                line += usize::from(piece.ends_with(b"\n"));
+            }
+        })?;
+    }
+    Ok(())
+}
+
 /// First and last line that is in the text.
 fn shown_lines(body: &fold::Body, (mut start, mut end): (usize, usize)) -> (usize, usize) {
     for (first, last) in &body.gaps {
@@ -170,8 +179,15 @@ fn shown_lines(body: &fold::Body, (mut start, mut end): (usize, usize)) -> (usiz
     (start, end)
 }
 
-fn log_json(target: &Target, body: &fold::Body, part: Option<jobs::Part>) -> Response {
-    let lines = part.map(|part| shown_lines(body, part.lines));
+fn log_json(
+    target: &Target,
+    body: &fold::Body,
+    part: Option<(usize, usize)>,
+    extent: &Extent,
+) -> Response {
+    let lines = part.map(|part| shown_lines(body, part));
+    let lines = lines.filter(|(start, end)| start <= end);
+    let is_open = target.is_open();
     let data = LogData {
         run: target.run,
         job: target.job.clone(),
@@ -184,6 +200,9 @@ fn log_json(target: &Target, body: &fold::Body, part: Option<jobs::Part>) -> Res
         duration_ms: target.outcome.duration_ms,
         start: lines.map(|(start, _)| start),
         end: lines.map(|(_, end)| end),
+        first_line: extent.first,
+        next_line: is_open.then_some(extent.last + 1),
+        unfinished: extent.unfinished.clone().filter(|_| is_open),
         total_lines: body.total_lines,
         output: body.text.clone(),
         truncated: body.is_truncated,

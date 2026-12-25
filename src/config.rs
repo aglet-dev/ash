@@ -8,21 +8,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::Error;
 
-pub const DEFAULT_MAX_CHARS: usize = 8000;
-pub const DEFAULT_MAX_TOTAL_CHARS: usize = 24_000;
-pub const DEFAULT_CONCURRENCY: usize = 4;
+const DEFAULT_MAX_CHARS: usize = 8000;
+const DEFAULT_MAX_TOTAL_CHARS: usize = 24_000;
+const DEFAULT_CONCURRENCY: usize = 4;
 /// A command that takes longer goes on in the background.
-pub const DEFAULT_DETACH_AFTER: Duration = Duration::from_secs(15);
+const DEFAULT_DETACH_AFTER: Duration = Duration::from_secs(15);
 /// For a command that can go on in the background.
-pub const DEFAULT_JOB_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const DEFAULT_JOB_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// For one that cannot. Below the 120 seconds after which some hosts stop a
 /// command, so that `ash` is first, says so and shows the output.
-pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(110);
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(110);
 /// How long `ash wait` waits, for the same reason.
 pub const DEFAULT_WAIT: Duration = Duration::from_secs(110);
 /// How long `ash start` waits until a job is ready.
 pub const DEFAULT_READY_WAIT: Duration = Duration::from_secs(30);
-pub const DEFAULT_SCRIPT_MEMORY_MB: usize = 64;
+const DEFAULT_SCRIPT_MEMORY_MB: usize = 64;
 /// The log of a job without an end begins anew after so many bytes.
 pub const ROTATE_AT: u64 = 50 << 20;
 /// Without any call for so long, a session ends.
@@ -83,8 +83,13 @@ pub struct Config {
     pub fail_fast: bool,
 }
 
+/// Looks up a variable of `ash` itself.
+pub fn variable(name: &str) -> Option<OsString> {
+    std::env::var_os(name)
+}
+
 impl Config {
-    /// `env` looks up a variable; pass `|name| std::env::var_os(name)`.
+    /// `env` looks up a variable, as `variable` does.
     ///
     /// A variable that an override replaces is not read, so an option also
     /// works around an invalid variable.

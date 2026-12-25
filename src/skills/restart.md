@@ -23,6 +23,8 @@ ash restart 13             # the same by the number of its run
 - If the job has ended already, it only starts.
 - The variables are those that the job was started with, whatever `ash use` or `ash bind` say now.
   Only files with variables are read anew.
+- Variables of your shell, as in `PORT=3000 ash start web ...`, are not kept, since they may be
+  secret. If one is missing now, a line at the end names it: `PORT=3000 ash restart web` gives it again.
 - The job has a new number and a new log. `ash log 13` still has the old one.
 - A command of `ash run` that went to the background can be started anew as well. It then is a job
   without a time limit, as if `ash start` had started it. For one that has printed its result,
