@@ -1,6 +1,6 @@
 ---
 name: ash-eval
-description: Runs a short JavaScript that starts commands, looks at their results and returns only what matters, with ash eval. Use it when you would otherwise need several calls and read long outputs in between, such as to run something in many projects and list the failures, to start a server, test against it and stop it, or to do one step only if another has failed.
+description: Runs a short JavaScript that starts commands, looks at their results and returns only what matters, with ash eval. Use it when you would otherwise need several calls and read long outputs in between, such as to run something in many projects and list the failures, to start a server, test against it and stop it, or to do one step only if another has failed. A script can also find the code of an error with ard, change files with aed and run the tests again.
 ---
 
 # ash eval
@@ -19,17 +19,19 @@ return results.map(r => [r.dir, r.code, r.code === 0 ? null : r.stderr.slice(-50
 EOF
 ```
 
-What the script returns is printed as JSON. If it returns nothing, that is what it has written
-with `console.log`. `await` works everywhere in it. There is no `require`, `import`, `fetch` or
-`setTimeout`, only JavaScript itself and the object `ash`.
+What the script returns is printed as JSON, or else what it has written with `console.log`.
+`await` works everywhere. There is no `require`, `import`, `fetch` or `setTimeout`, only JavaScript
+itself and the object `ash`.
 
 ## Functions
 
-- `await ash.run(command, { cwd, slot, env, timeoutMs, detachAfterMs })` runs a command and
-  returns `{ code, stdout, stderr, status, signal, durationMs, truncated, dir, slot, run, jobId,
-  logPath, notes }`.
-- `await ash.start(name, command, { cwd, slot, env, waitPort, waitPattern, waitTimeoutMs, keep })`
-  starts a server or the like and returns `{ name, run, pid, status, code, dir, slot, command,
+- `await ash.run(command, { input, cwd, slot, env, timeoutMs, detachAfterMs })` runs a command
+  and returns `{ code, stdout, stderr, errors, moreErrors, status, signal, durationMs, truncated,
+  dir, slot, run, jobId, logPath, notes }`.
+- `await ash.ard(args, { input, cwd, slot, timeoutMs })` and `await ash.aed(args, ...)` run these
+  programs and return the `data` of their answer. See below.
+- `await ash.start(name, command, { input, cwd, slot, env, waitPort, waitPattern, waitTimeoutMs,
+  keep })` starts a server or the like and returns `{ name, run, pid, status, code, dir, slot, command,
   durationMs, logPath }`, with a condition as soon as it is ready.
 - `await ash.wait(job, { timeoutMs })` waits for a job and returns the same as `ash.run`. After
   that time, `status` is `'running'` and `code` is `null`.
@@ -53,15 +55,64 @@ with `console.log`. `await` works everywhere in it. There is no `require`, `impo
   `ash.start` that ends or is not ready in time. The error has a `code` and often a `logPath`.
 - `stdout` and `stderr` are the last megabyte of each, without colours. `ash log RUN` has all of
   it. For a job of `ash.start`, both are in `stdout`.
+- `errors` has the lines that look like errors, 50 at most, as `{ text, logLine, file, line,
+  column }`. `moreErrors` counts the others. `file` and the numbers are `null` unless the form is
+  clear and the file is there, so look for one with `errors.find(e => e.file)`. No errors do not
+  mean success: only `code` tells that. `logLine` is for `ash log RUN:LINE`.
+- `input` is a string that the command reads. Without it, there is nothing to read. It is not
+  kept, so it can hold a secret, but what the command prints is in the log.
 - With `detachAfterMs`, a command that takes longer goes on in the background, also after the
   script: `status` is `'detached'` and `jobId` its name.
 - 4 commands run at the same time, or as many as `-j` says. The others wait.
 
+## Find, change, test
+
+`ash` runs commands and finds errors, `ard` reads the code, `aed` changes files. Most often, that
+takes two calls, since you have to see the code before you know what to change:
+
+```text
+ash eval - <<'EOF'
+const test = await ash.run(['cargo', 'test']);
+const at = test.errors.find(e => e.file);
+if (!at) return { code: test.code, errors: test.errors, log: test.logPath };
+const code = await ash.ard(['read', `${at.file}:${Math.max(1, at.line - 15)}-${at.line + 15}`]);
+return { code: test.code, error: at.text, file: at.file, lines: code.lines.map(l => l.text) };
+EOF
+```
+
+```text
+ash eval --edit src/lib.rs - <<'EOF'
+await ash.aed(['apply', 'src/lib.rs'], { input: String.raw`
+@@ replace
+n > max
+@@ with
+n >= max
+` });
+const test = await ash.run(['cargo', 'test']);
+return { code: test.code, errors: test.errors };
+EOF
+```
+
+If you know the change already, such as a new name, the second one is enough. For more edits, more
+files or whole functions, the text is that of `aed apply`: see `aed skills apply`.
+
+- The array has what stands after `ard` or `aed` on a command line, with their options, as in
+  `ash.ard(['symbol', 'src/a.rs', 'open_file'])` or `ash.aed(['replace', 'old', 'new', 'a.rs'])`.
+- `--edit` names each file or directory that `ash.aed` may change, once for each: `--edit a.rs
+  --edit docs`. Paths count from where you call `ash`. It shows whoever approves the command what
+  will change. It is no protection: `ash.run` can still change any file.
+- What a tool reports as an error is thrown, with its `code` and `data`. After `aed` has failed,
+  nothing was written, `error.data.problems` has every edit that did not fit, and
+  `ash.aed(error.data.retry, { input })` takes only the correction.
+- If an answer was cut short, it has `truncated: true` and `next`: `ash.ard(data.next)` has more.
+- `String.raw` keeps every backslash. A backtick or a `$` before `{` still ends the text: write
+  such an edit to `aed apply` itself, with a heredoc.
+- Changes stay if the script fails later. `aed undo` takes them back.
+
 ## A server for a test
 
 ```js
-await ash.start('test-srv', ['python3', '-m', 'http.server', '38472', '--bind', '127.0.0.1'],
-  { waitPort: 38472 });
+await ash.start('test-srv', 'npm run dev -- --port 38472', { waitPort: 38472 });
 const url = 'http://127.0.0.1:38472/';
 return (await ash.run(['curl', '-s', '-o', '/dev/null', '-w', '%{http_code}', url])).stdout;
 ```
@@ -71,12 +122,12 @@ It ends with the script, however that ends. `keep: true` leaves it running.
 ## The end
 
 - All commands that still run then are ended, and `ash` names them. Do not forget `await`.
-- After `--timeout`, 110 seconds by default, the script is ended with exit code 124. A script
-  never goes to the background. For long work, use `ash run`, or `detachAfterMs` and `ash.wait`.
+- After `--timeout`, 110 seconds by default, the script is ended with exit code 124. It never goes
+  to the background. For long work, use `ash run`, or `detachAfterMs` and `ash.wait`.
 - The exit code is 0 even if commands have failed. To fail, `throw new Error('...')`: 1 stands for
   any error in the script. 125 is `ash` itself.
-- A result that is longer than `--max-chars` is cut and is no valid JSON any more. The whole is in
-  a file, whose path is printed. Better return less.
+- A result that is longer than `--max-chars` is cut, and the path of a file with all of it is
+  printed. Better return less.
 - Lines that start with `[ash]` go to standard error, so the result can go to another program.
 
 ## Arguments and options

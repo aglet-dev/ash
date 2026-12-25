@@ -281,6 +281,21 @@ pub fn private_file(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
+/// A file with this content and without a name, read from its start.
+pub fn unnamed_file(path: &Path, content: &[u8]) -> io::Result<File> {
+    use std::io::{Seek, Write};
+
+    let _ = std::fs::remove_file(path);
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true).mode(0o600);
+    let mut file = options.open(path)?;
+    // Before there is anything in it
+    std::fs::remove_file(path)?;
+    file.write_all(content)?;
+    file.rewind()?;
+    Ok(file)
+}
+
 /// Tells a folder from a later one with the same name. That can also get the
 /// number of the first one, but not its time.
 pub type FolderId = (u64, u64, u64);

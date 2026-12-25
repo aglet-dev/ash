@@ -34,6 +34,21 @@ jobs:
         with:
           # ard is in vendor/ard.
           submodules: true
+      # Scripts start both, and the tests with them.
+      - name: Install ard and aed
+        run: |
+          mkdir "$RUNNER_TEMP/tools"
+          cd "$RUNNER_TEMP/tools"
+          while read -r tool version sum; do
+            name=$tool-$version-$TARGET
+            curl -fsSLO --retry 3 "https://github.com/aglet-dev/$tool/releases/download/v$version/$name.tar.gz"
+            echo "$sum  $name.tar.gz" | shasum -a 256 -c -
+            tar -xzf "$name.tar.gz" --strip-components=1 "$name/$tool"
+          done <<'END'
+          ard 0.7.0 b4677ae309e5057a6c10a1128b57267f74606af9d97f7a384163ec43ec126a69
+          aed 0.3.0 0469ce69cee7760c2d463b8ba087ee66b1d779281163cf730037bd44841e6afb
+          END
+          pwd >> "$GITHUB_PATH"
       - run: cargo fmt --check
       - if: success() || failure()
         run: cargo test --locked --no-fail-fast --target "$TARGET"

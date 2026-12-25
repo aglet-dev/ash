@@ -6,7 +6,7 @@ description: Starts a command that goes on in the background under a name, such 
 # ash start
 
 ```sh
-ash start api-srv -C api --wait-port 38471 -- python3 -m http.server 38471 --bind 127.0.0.1
+ash start api-srv -C api --wait-port 38471 -- npm run dev -- --port 38471
 ash start watcher --wait-pattern 'ready|watching' --shell 'echo ready; exec sleep 600'
 ash log api-srv --tail 30
 ash stop api-srv watcher

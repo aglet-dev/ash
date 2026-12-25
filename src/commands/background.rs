@@ -76,6 +76,7 @@ pub fn start(
         place: place.into_iter().next().expect("there is one"),
         script,
         ready,
+        input: None,
     };
     begin(context, "start", &session, job, &config, |target| {
         call.add_notes(std::slice::from_mut(target), &words);

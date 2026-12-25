@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use crate::capture::{Mode, older_log};
-use crate::client::{Connection, Leave, Takes};
+use crate::client::{Connection, Leave, Takes, own_input};
 use crate::cmdline::Script;
 use crate::config::{self, Config, Overrides};
 use crate::fold::{self, Keep};
@@ -70,8 +70,11 @@ pub fn run(
         .map(|place| twin(place, &run.script, state, session))
         .collect();
     let leave_at = config.detach_after.map(|time| run.called_at + time);
+    let input = run.takes_stdin.then(own_input).transpose();
+    let input =
+        input.map_err(|error| Error::io(format!("cannot read the input of ash: {error}")))?;
     let takes = Takes {
-        input: run.takes_stdin,
+        input,
         signals: true,
         copy: true,
     };

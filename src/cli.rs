@@ -287,6 +287,11 @@ pub struct EvalArgs {
     #[command(flatten)]
     pub target: TargetArg,
 
+    /// Let `ash.aed` change this file, or the files in this directory. Can be
+    /// repeated
+    #[arg(long, value_name = "PATH")]
+    pub edit: Vec<PathBuf>,
+
     /// End the script after this time, with all of its commands, and never with
     /// 0 [env: ASH_TIMEOUT] [default: 110s]
     #[arg(long, value_name = "DURATION", value_parser = parse_duration)]

@@ -46,6 +46,10 @@ pub enum ErrorCode {
     /// A job that a script has started has ended or was not ready in time.
     NotReady,
     Io,
+    /// `ash.aed` was to change a file that `--edit` does not name.
+    Edit,
+    /// `ard` or `aed` is missing, too old, or did not end by itself.
+    Tool,
     /// These say how a script has failed.
     ScriptSyntax,
     ScriptException,
@@ -53,6 +57,14 @@ pub enum ErrorCode {
     ScriptResult,
     ScriptMemory,
     ScriptTimeout,
+}
+
+impl ErrorCode {
+    /// As it is in JSON.
+    pub fn name(self) -> String {
+        let name = serde_json::to_value(self).expect("a code serializes");
+        name.as_str().expect("it is a string").to_owned()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::capture::Mode;
 use crate::cleanup::end_left;
-use crate::client::{Connection, Takes};
+use crate::client::{Connection, Input, Takes};
 use crate::cmdline::Script;
 use crate::config::{Overrides, ROTATE_AT};
 use crate::fold::clean;
@@ -55,6 +55,8 @@ pub struct NewJob {
     pub place: Place,
     pub script: Script,
     pub ready: Ready,
+    /// What it reads.
+    pub input: Option<Input>,
 }
 
 /// How a new job stands.
@@ -127,7 +129,7 @@ pub fn launch(new: NewJob, session: &Session, copy: bool) -> Result<Launched, Er
             options: Overrides::default(),
             timeout_ms: None,
             capture: Mode::Merged,
-            takes_stdin: false,
+            takes_stdin: new.input.is_some(),
             log: session.log(run).into(),
             record: session.record(run).into(),
             log_limit: LogLimit::Rotate(ROTATE_AT),
@@ -143,8 +145,9 @@ pub fn launch(new: NewJob, session: &Session, copy: bool) -> Result<Launched, Er
     let mut connection = Connection::open(
         start,
         Takes {
+            input: new.input,
             copy,
-            ..Takes::default()
+            signals: false,
         },
     )?;
     connection.wait_for_record(job.record.as_path());

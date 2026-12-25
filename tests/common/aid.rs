@@ -132,6 +132,29 @@ fn main() {
                 drop(connection);
             }
         }
+        // A server that gives each request the next answer, and then always the last.
+        // `hang` accepts a connection and says nothing.
+        ["http", port, ref answers @ ..] => {
+            let listener = TcpListener::bind(format!("127.0.0.1:{port}")).unwrap();
+            let mut held = Vec::new();
+            for (count, connection) in listener.incoming().enumerate() {
+                let mut connection = connection.unwrap();
+                let answer = answers[count.min(answers.len() - 1)];
+                if answer == "hang" {
+                    held.push(connection);
+                    continue;
+                }
+                let mut request = [0; 1024];
+                let length = std::io::Read::read(&mut connection, &mut request).unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..length]).into_owned();
+                writeln!(out, "{}", request.lines().next().unwrap_or_default()).unwrap();
+                out.flush().unwrap();
+                let _ = write!(
+                    connection,
+                    "HTTP/1.1 {answer} X\r\nLocation: /other\r\nContent-Length: 0\r\n\r\n"
+                );
+            }
+        }
         ["touch", file] => drop(
             OpenOptions::new()
                 .append(true)

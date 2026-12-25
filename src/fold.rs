@@ -130,6 +130,14 @@ pub fn judged_lines(log: &Path, max: u64) -> io::Result<Option<Vec<(String, bool
     Ok(is_whole.then_some(lines))
 }
 
+/// Each line as text, unless the log is none.
+pub fn each_text_line(log: &Path, mut sink: impl FnMut(&str) -> ControlFlow<()>) -> io::Result<()> {
+    if is_binary(log)? {
+        return Ok(());
+    }
+    each_line(log, |line| sink(&line.text))
+}
+
 /// The last `max` bytes of a log as text, otherwise as it is, and whether more
 /// stands before that.
 pub fn plain_end(log: &Path, max: u64) -> io::Result<(String, bool)> {
@@ -173,7 +181,8 @@ pub fn cut(line: &str, max: usize) -> String {
     }
 }
 
-fn is_error(line: &str) -> bool {
+/// Whether the line has a form that tools use to report an error.
+pub fn is_error(line: &str) -> bool {
     recognise::judge(line).rank == Rank::Error
 }
 

@@ -220,6 +220,12 @@ fn project() -> Workspace {
         workspace.aid(&["print", &file]);
     }
     std::fs::create_dir_all(workspace.path("services/api")).unwrap();
+    // `npm run dev -- --port PORT` is a server.
+    let npm = workspace.put("bin-npm", "#!/bin/sh\nexec aid http \"$5\" 200\n");
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+    std::fs::set_permissions(&npm, mode).unwrap();
+    std::fs::create_dir(workspace.path("bin")).unwrap();
+    std::fs::rename(npm, workspace.path("bin/npm")).unwrap();
     workspace.run(&["bind", "web", "web"]);
     workspace
 }
@@ -256,7 +262,15 @@ fn every_example_works() {
                 };
             }
             let path = std::env::var("PATH").unwrap();
-            command.env("PATH", format!("{}:{path}", ash.display()));
+            let bin = workspace.path("bin");
+            let aid = common::aid().parent().unwrap();
+            let path = format!(
+                "{}:{}:{}:{path}",
+                bin.display(),
+                ash.display(),
+                aid.display()
+            );
+            command.env("PATH", path);
             let output = common::finish(command, "");
             assert_eq!(output.exit, 0, "{name}: {example}: {output:?}");
             assert_eq!(output.error, "", "{name}: {example}");
@@ -280,7 +294,12 @@ fn every_script_works() {
     assert!(scripts.len() >= 3);
     for script in scripts {
         let workspace = project();
-        let output = common::finish(workspace.command(&["eval", "-"]), script);
+        let mut command = workspace.command(&["eval", "-"]);
+        let path = command.get_envs().find(|(name, _)| *name == "PATH");
+        let path = path.unwrap().1.unwrap().to_str().unwrap();
+        let path = format!("{}:{path}", workspace.path("bin").display());
+        command.env("PATH", path);
+        let output = common::finish(command, script);
         assert_eq!(output.exit, 0, "{script}: {output:?}");
         assert!(output.out.len() > 2, "{script}: {output:?}");
     }

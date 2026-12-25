@@ -8,6 +8,8 @@
 
   globalThis.ash = Object.freeze({
     run: async (command, options) => send('run', command, options),
+    ard: async (command, options) => send('ard', command, options),
+    aed: async (command, options) => send('aed', command, options),
     start: async (name, command, options) => send('start', name, command, options),
     wait: async (job, options) => send('wait', job, options),
     stop: async (job) => send('stop', job),

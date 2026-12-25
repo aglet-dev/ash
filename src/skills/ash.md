@@ -63,7 +63,8 @@ ash end                            # the task is done: end and delete everything
   start it again. Do something else meanwhile, or wait.
 - To run a server, use `ash start` instead of `&`. It can wait until a port is open.
 - When you would need several calls and only a part of what they print, write a script for
-  `ash eval`. `ash skills eval` has its functions.
+  `ash eval`. In it, `ash.ard` reads the code of an error and `ash.aed` changes it, before the
+  tests run again. `ash skills eval` has examples.
 - Commands have no input, so one that asks a question does not hang.
 
 Exit codes: that of the command; with several directories, the first that is not 0, in the

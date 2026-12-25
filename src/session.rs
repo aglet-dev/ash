@@ -16,6 +16,7 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use crate::cleanup;
+use crate::client::Input;
 use crate::config::{DEFAULT_SESSION_TTL, session_ttl};
 use crate::model::{Error, ErrorCode};
 use crate::process::{self, FolderId};
@@ -331,6 +332,16 @@ impl Session {
 
     pub fn record(&self, run: u64) -> PathBuf {
         self.folder.join("runs").join(format!("{run}.json"))
+    }
+
+    /// A text for a command to read. The file has no name, so it is gone with the
+    /// last process that has it open.
+    pub fn input(&self, text: &str) -> Result<Input, Error> {
+        // Creates the folder, if nothing else has.
+        let _lock = self.lock()?;
+        let path = self.folder.join(format!("input-{}", std::process::id()));
+        let file = process::unnamed_file(&path, text.as_bytes());
+        file.map(Input::from).map_err(|error| self.failed(&error))
     }
 
     /// Keeps a text beside the logs, in a file of its own.

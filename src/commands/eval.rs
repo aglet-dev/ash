@@ -61,6 +61,7 @@ pub fn eval(context: &Context, args: EvalArgs, called_at: Instant) -> Result<Res
         current: context.current.clone(),
         called_at,
         job_timeout: config::job_timeout(variable)?,
+        edits: args.edit,
         memory,
     };
     let outcome = eval::run(&script, session.clone(), &config)?;

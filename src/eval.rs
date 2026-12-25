@@ -5,6 +5,7 @@
 //! others, which send a message when they are done.
 
 mod host;
+mod tools;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -32,6 +33,7 @@ use crate::targets::Place;
 
 pub use host::Command;
 use host::{Answer, Failure, Host, Message, Op};
+use tools::Scope;
 
 /// The stack of the engine. That of the main thread is several times as large.
 const MAX_STACK: usize = 1 << 20;
@@ -51,6 +53,8 @@ pub struct Script {
     pub called_at: Instant,
     /// For its commands that go on in the background.
     pub job_timeout: Option<Duration>,
+    /// The files and directories that `ash.aed` may change.
+    pub edits: Vec<PathBuf>,
     /// Bytes that its values may take.
     pub memory: usize,
 }
@@ -111,6 +115,7 @@ struct Waiting {
 /// Runs the script until it has ended, and then ends what it has left.
 pub fn run(script: &Script, session: Session, config: &Config) -> Result<Outcome, Error> {
     let failed = |error| Error::io(format!("cannot start the JavaScript engine: {error}"));
+    let scope = Scope::new(&script.edits, &script.current)?;
     let (sender, messages) = mpsc::channel();
     let signal = Arc::new(AtomicI32::new(0));
     let mut signals = process::watch_signals(&STOP_SIGNALS, true)
@@ -149,6 +154,7 @@ pub fn run(script: &Script, session: Session, config: &Config) -> Result<Outcome
             script.place.clone(),
             config.clone(),
             script.job_timeout,
+            scope,
             sender,
         )),
         console: String::new(),
@@ -346,7 +352,7 @@ impl<'js> Engine<'_, 'js> {
             }
             Err(failure) => {
                 let error = waiting.error.restore(&self.ctx)?;
-                fill_in(&error, failure)?;
+                fill_in(&self.ctx, &error, failure)?;
                 waiting.reject.restore(&self.ctx)?.call((error,))
             }
         }
@@ -493,16 +499,18 @@ fn call<'js>(
             Ok(promise.into_value())
         }
         Err(failure) => {
-            fill_in(&error, failure)?;
+            fill_in(ctx, &error, failure)?;
             Err(ctx.throw(error.into_value()))
         }
     }
 }
 
-fn fill_in(error: &Object, failure: Failure) -> rquickjs::Result<()> {
-    let code = serde_json::to_value(failure.code).expect("a code serializes");
+fn fill_in<'js>(ctx: &Ctx<'js>, error: &Object<'js>, failure: Failure) -> rquickjs::Result<()> {
     error.set("message", failure.message)?;
-    error.set("code", code.as_str())?;
+    error.set("code", failure.code)?;
+    if let Some(data) = failure.data {
+        error.set("data", ctx.json_parse(data)?)?;
+    }
     if let Some(log) = failure.log {
         error.set("logPath", log.to_string_lossy().into_owned())?;
     }

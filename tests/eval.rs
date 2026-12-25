@@ -735,3 +735,72 @@ fn a_command_of_a_script_can_be_read_and_repeated() {
         output.out
     );
 }
+
+/// Criterion 38
+#[test]
+fn a_command_reads_the_input_that_it_is_given() {
+    let workspace = Workspace::new();
+    // Longer than any pipe holds, in both directions
+    let code = "
+const input = 'secret-input 0123456789\\n'.repeat(10 * 1024 * 1024 / 24);
+const all = await ash.run(['cat'], { input });
+const count = await ash.run('cat | wc -c', { input });
+const both = await ash.run('head -n 1 && cat', { input: 'a\\nb\\n' });
+const none = await ash.run(['aid', 'fail', '3'], { input });
+const empty = await ash.run(['cat'], { input: '' });
+await ash.start('reader', 'cat && aid sleep 1000', { input: 'for a job' });
+const read = await ash.wait('reader');
+return [
+  input.endsWith(all.stdout.slice(-1000)), all.truncated, Number(count.stdout) === input.length,
+  both.code, none.code, empty.stdout, read.stdout,
+];
+";
+    let output = script(&workspace, &[], code);
+    let expected = json!([true, true, true, 0, 3, "", "for a job"]);
+    assert_eq!(returned(&output), expected);
+    // Nothing of it is kept but what `cat` has printed.
+    let session = workspace.session();
+    let mut looked_at = 0;
+    for folder in [&session, &session.join("runs"), &session.join("logs")] {
+        for entry in std::fs::read_dir(folder).unwrap().flatten() {
+            let name = entry.file_name().into_string().unwrap();
+            assert!(!name.starts_with("input"), "{name}");
+            if entry.path().is_file() && !name.starts_with("1.") {
+                let text = std::fs::read_to_string(entry.path()).unwrap();
+                assert!(!text.contains("secret-input"), "{name}");
+                looked_at += 1;
+            }
+        }
+    }
+    assert!(looked_at > 6);
+    let again = workspace.run(&["again", "4"]);
+    assert_eq!(again.exit, 125);
+    assert!(
+        again.error.contains("has read an input, which is not kept"),
+        "{again:?}"
+    );
+}
+
+/// Criterion 39: the same as `ard` finds, and what is left out is counted.
+#[test]
+fn errors_are_those_of_ard() {
+    let workspace = Workspace::new();
+    let lines = (0..70).map(|n| format!("line {n}\nerror: number {n}\n"));
+    workspace.put("log", lines.collect::<String>());
+    let code = "
+const { errors, moreErrors } = await ash.run('cat log && aid fail 1');
+const good = await ash.run(['aid', 'out', 'fine']);
+return [errors.length, moreErrors, errors[1], good.errors];
+";
+    let expected = json!([
+        50,
+        20,
+        { "text": "error: number 1", "logLine": 4, "file": null, "line": null, "column": null },
+        [],
+    ]);
+    assert_eq!(returned(&script(&workspace, &[], code)), expected);
+    let log = workspace.text("log");
+    let judge = ard::digest::recognise::judge;
+    let is_error = |line: &&str| judge(line).rank == ard::digest::recognise::Rank::Error;
+    assert_eq!(log.lines().filter(is_error).count(), 70);
+}

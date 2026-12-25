@@ -181,7 +181,7 @@ the usual output, and never with `--json`, `--raw` or `--full`.
 
 ```sh
 ash run --detach-after 1s -- sleep 2 || ash wait 13    # exit code 75, and then that of the command
-ash start api-srv -C api --wait-port 38471 -- python3 -m http.server 38471 --bind 127.0.0.1
+ash start api-srv -C api --wait-port 38471 -- npm run dev -- --port 38471
 ash log api-srv --tail 30
 ash status                                             # all jobs
 ash stop api-srv
@@ -232,6 +232,33 @@ values (`ASH_JS_MEM_MB`).
 | 1 | An error in the script |
 | 124 | The time limit |
 | 125 | `ash` itself |
+
+### With ard and aed
+
+If [ard](https://github.com/aglet-dev/ard) and [aed](https://github.com/aglet-dev/aed) are
+installed, a script can go from an error to its code, and from a change to the next test. Most often,
+that takes two calls, since an agent has to see the code before it knows what to change:
+
+```text
+ash eval - <<'EOF'
+const test = await ash.run(['cargo', 'test']);
+const at = test.errors.find(e => e.file);
+if (!at) return { code: test.code, errors: test.errors, log: test.logPath };
+return [at, await ash.ard(['read', `${at.file}:${Math.max(1, at.line - 15)}-${at.line + 15}`])];
+EOF
+
+ash eval --edit src/lib.rs - <<'EOF'
+await ash.aed(['replace', 'n > max', 'n >= max', 'src/lib.rs']);
+return (await ash.run(['cargo', 'test'])).code;
+EOF
+```
+
+- `errors` has the lines that ard recognises as errors. The file and the line are only given if they
+  are sure.
+- `ash.ard` and `ash.aed` start the installed programs, 0.7.0 and 0.3.0 or newer, and return what
+  they answer. An error of theirs is an exception.
+- `--edit` names the files and directories that `ash.aed` may change. Whoever approves the command
+  sees them. It is no protection, since `ash.run` can change any file.
 
 ## Sessions
 
@@ -300,6 +327,8 @@ the time limit, all processes of the command are asked to end, and killed 2 seco
 cargo test
 cargo test --release --test performance -- --ignored --nocapture
 ```
+
+`tests/tools.rs` needs `ard` and `aed` on `PATH`.
 
 A log is read with the code in `vendor/ard`, a submodule. After an update of it, run the tests
 again: `tests/output.rs` compares the errors that both find.

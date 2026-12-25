@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -10,11 +11,13 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::tools::{Scope, Tool};
 use crate::background::{self, Beginning, Launched, NewJob, Ready};
 use crate::capture::{Mode, stream_log};
 use crate::client::{Connection, Remote, Takes};
 use crate::cmdline::{Kind, Problem, Script};
 use crate::config::{Config, DEFAULT_READY_WAIT, Overrides};
+use crate::errors::{self, Found};
 use crate::fold;
 use crate::jobs::{self, Run};
 use crate::model::{Error, ErrorCode};
@@ -28,6 +31,8 @@ use crate::text::Text;
 
 /// Bytes that a script gets of each stream. What came before is in the log.
 const MAX_STREAM: u64 = 1 << 20;
+/// Bytes of the log of a command that has not failed.
+const MAX_LOOKED_THROUGH: u64 = 16 << 20;
 /// The supervisors need no longer to end everything.
 const LAST_WAIT: Duration = Duration::from_secs(5);
 
@@ -44,17 +49,20 @@ pub enum Message {
 /// What an exception tells the script.
 #[derive(Debug)]
 pub struct Failure {
-    pub code: ErrorCode,
+    pub code: String,
     pub message: String,
     pub log: Option<PathBuf>,
+    /// More about it, as JSON.
+    pub data: Option<String>,
 }
 
 impl From<Error> for Failure {
     fn from(error: Error) -> Self {
         Self {
-            code: error.code,
+            code: error.code.name(),
             message: error.message,
             log: None,
+            data: None,
         }
     }
 }
@@ -92,6 +100,9 @@ struct Queued {
     op: Op,
     run: Run,
     config: Config,
+    input: Option<String>,
+    /// If its answer is a value.
+    tool: Option<Tool>,
 }
 
 struct Running {
@@ -114,6 +125,8 @@ pub struct Host {
     config: Config,
     /// For a command that may outlive the script.
     job_timeout: Option<Duration>,
+    /// What `ash.aed` may change.
+    scope: Arc<Scope>,
     messages: Sender<Message>,
     last_op: Op,
     queue: VecDeque<Queued>,
@@ -128,6 +141,7 @@ pub struct Host {
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 struct RunOptions {
+    input: Option<String>,
     slot: Option<String>,
     cwd: Option<String>,
     env: Option<BTreeMap<String, Value>>,
@@ -138,6 +152,7 @@ struct RunOptions {
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 struct StartOptions {
+    input: Option<String>,
     slot: Option<String>,
     cwd: Option<String>,
     env: Option<BTreeMap<String, Value>>,
@@ -145,6 +160,16 @@ struct StartOptions {
     wait_pattern: Option<String>,
     wait_timeout_ms: Option<f64>,
     keep: Option<bool>,
+}
+
+/// Of `ash.ard` and `ash.aed`. Their own options belong to the command.
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+struct ToolOptions {
+    input: Option<String>,
+    slot: Option<String>,
+    cwd: Option<String>,
+    timeout_ms: Option<f64>,
 }
 
 #[derive(Default, Deserialize)]
@@ -160,6 +185,10 @@ struct RunValue {
     code: Option<i32>,
     stdout: String,
     stderr: String,
+    /// The first lines that are recognised as errors.
+    errors: Vec<Found>,
+    /// How many more there are.
+    more_errors: usize,
     status: Status,
     signal: Option<String>,
     duration_ms: u64,
@@ -251,6 +280,33 @@ impl Args {
         }
     }
 
+    /// The arguments of `ard` or `aed`: an array, or a string with a part of a
+    /// command line.
+    fn words(&mut self, example: &str) -> Result<Vec<Text>, Failure> {
+        let function = &self.function;
+        let form = format!("the first argument is an array, such as {function}({example})");
+        match self.values.pop_front().unwrap_or_default() {
+            Value::Array(words) => {
+                let words = words.iter().map(plain).collect::<Option<Vec<_>>>();
+                words.ok_or_else(|| self.wrong(&form))
+            }
+            Value::String(line) => {
+                let script = Script::parse(&format!("tool {line}")).ok();
+                let steps = script.map(|script| script.steps).unwrap_or_default();
+                match &steps[..] {
+                    [step]
+                        if let [command] = &step.commands[..]
+                            && command.redirects.is_empty() =>
+                    {
+                        Ok(command.argv[1..].to_vec())
+                    }
+                    _ => Err(self.wrong(&form)),
+                }
+            }
+            _ => Err(self.wrong(&form)),
+        }
+    }
+
     /// A job by its name or number.
     fn job(&mut self) -> Result<Id, Failure> {
         let text = match self.next() {
@@ -315,6 +371,7 @@ impl Host {
         place: Place,
         config: Config,
         job_timeout: Option<Duration>,
+        scope: Scope,
         messages: Sender<Message>,
     ) -> Self {
         Self {
@@ -323,6 +380,7 @@ impl Host {
             place,
             config,
             job_timeout,
+            scope: Arc::new(scope),
             messages,
             last_op: 0,
             queue: VecDeque::new(),
@@ -341,6 +399,8 @@ impl Host {
         args.values = serde_json::from_str(json).map_err(|error| args.wrong(&error.to_string()))?;
         match name {
             "run" => self.run(&mut args),
+            "ard" => self.tool(Tool::Ard, &mut args),
+            "aed" => self.tool(Tool::Aed, &mut args),
             "start" => self.start(&mut args),
             "wait" => self.wait(&mut args),
             "stop" => self.stop(&mut args),
@@ -406,6 +466,42 @@ impl Host {
             concurrency: 1,
             ..self.config.clone()
         };
+        Ok(self.enqueue(place, script, options.input, timeout, config, None))
+    }
+
+    /// `ash.ard` and `ash.aed`
+    fn tool(&mut self, tool: Tool, args: &mut Args) -> Result<Answer, Failure> {
+        let example = match tool {
+            Tool::Ard => "['symbol', 'src/a.rs', 'open_file']",
+            Tool::Aed => "['apply', 'src/a.rs'], { input: EDITS }",
+        };
+        let words = tool.command(args.words(example)?);
+        let options: ToolOptions = args.options()?;
+        args.end()?;
+        let timeout = args.millis("timeoutMs", options.timeout_ms)?;
+        let place = self.place(args, options.slot, options.cwd, None)?;
+        if tool == Tool::Aed {
+            self.scope.check(&words, &place)?;
+        }
+        let script = Script::from_argv(&words).expect("there is a program");
+        let config = Config {
+            detach_after: None,
+            timeout: timeout.filter(|timeout| !timeout.is_zero()),
+            concurrency: 1,
+            ..self.config.clone()
+        };
+        Ok(self.enqueue(place, script, options.input, timeout, config, Some(tool)))
+    }
+
+    fn enqueue(
+        &mut self,
+        place: Place,
+        script: Script,
+        input: Option<String>,
+        timeout: Option<Duration>,
+        config: Config,
+        tool: Option<Tool>,
+    ) -> Answer {
         let op = self.new_op();
         self.queue.push_back(Queued {
             op,
@@ -413,7 +509,7 @@ impl Host {
             run: Run {
                 places: vec![place],
                 script,
-                takes_stdin: false,
+                takes_stdin: input.is_some(),
                 capture: Mode::Split,
                 options: Overrides {
                     timeout,
@@ -421,17 +517,33 @@ impl Host {
                 },
                 called_at: Instant::now(),
             },
+            input,
+            tool,
         });
         self.start_next();
-        Ok(Answer::Later(op))
+        Answer::Later(op)
     }
 
     /// Starts as many commands as may run at the same time.
     fn start_next(&mut self) {
         while self.running.len() < self.config.concurrency
-            && let Some(Queued { op, run, config }) = self.queue.pop_front()
+            && let Some(queued) = self.queue.pop_front()
         {
-            let started = jobs::start(run, &self.session, &config, Takes::default());
+            let Queued {
+                op,
+                run,
+                config,
+                input,
+                tool,
+            } = queued;
+            let input = input.map(|text| self.session.input(&text)).transpose();
+            let started = input.and_then(|input| {
+                let takes = Takes {
+                    input,
+                    ..Takes::default()
+                };
+                jobs::start(run, &self.session, &config, takes)
+            });
             let started = match started {
                 Ok(started) => started,
                 Err(error) => {
@@ -447,11 +559,15 @@ impl Host {
             };
             self.running.insert(op, running);
             let (session, messages) = (self.session.clone(), self.messages.clone());
+            let (place, scope) = (job.place.clone(), Arc::clone(&self.scope));
             let leave_at = config.detach_after.map(|time| Instant::now() + time);
             thread::spawn(move || {
                 let call = started.finish(&session, leave_at);
-                let value = call.map(|call| json(&run_value(&call.targets[0], Mode::Split)));
-                messages.send(Message::Done(op, value.map_err(Failure::from)))
+                let value = call.map_err(Failure::from).and_then(|call| match tool {
+                    Some(tool) => tool.answer(&call.targets[0], &place, &scope),
+                    None => Ok(json(&run_value(&call.targets[0], &place, Mode::Split))),
+                });
+                messages.send(Message::Done(op, value))
             });
         }
     }
@@ -487,11 +603,16 @@ impl Host {
             pattern: options.wait_pattern,
             timeout_ms: limit.unwrap_or(DEFAULT_READY_WAIT).as_millis() as u64,
         };
+        let input = options
+            .input
+            .as_deref()
+            .map(|text| self.session.input(text));
         let new = NewJob {
             place: self.place(args, options.slot, options.cwd, options.env)?,
             name,
             script,
             ready,
+            input: input.transpose()?,
         };
         let Launched {
             connection,
@@ -526,9 +647,8 @@ impl Host {
             };
             let last = last_lines(&job.log);
             Err(Failure {
-                code: ErrorCode::NotReady,
-                message: message + &last,
                 log: Some(job.log.into()),
+                ..Error::new(ErrorCode::NotReady, message + &last).into()
             })
         }))
     }
@@ -543,10 +663,8 @@ impl Host {
         Ok(self.later(move || {
             let mode = record.job.capture;
             let record = background::wait(vec![record], limit, &session)?.remove(0);
-            Ok(json(&run_value(
-                &Target::new(&record.job, record.now()),
-                mode,
-            )))
+            let target = Target::new(&record.job, record.now());
+            Ok(json(&run_value(&target, &record.job.place, mode)))
         }))
     }
 
@@ -663,7 +781,7 @@ impl Host {
 
 // ----- Values -----
 
-fn run_value(target: &Target, mode: Mode) -> RunValue {
+fn run_value(target: &Target, place: &Place, mode: Mode) -> RunValue {
     let is_open = target.is_open();
     let read = |path: &Path| plain_end(path).unwrap_or_default();
     let ((stdout, out_cut), (stderr, err_cut)) = match mode {
@@ -673,7 +791,18 @@ fn run_value(target: &Target, mode: Mode) -> RunValue {
         ),
         Mode::Merged => (read(&target.log), Default::default()),
     };
+    let mut notes = target.notes();
+    // To look through a long log takes time, and here nothing has failed.
+    let size = target.log.metadata().map_or(0, |log| log.len());
+    let (errors, more_errors) = if target.outcome.is_ok() && size > MAX_LOOKED_THROUGH {
+        notes.push("the log is long, so nobody has looked for errors in it".to_owned());
+        Default::default()
+    } else {
+        errors::find(&target.log, place.dir.as_path()).unwrap_or_default()
+    };
     RunValue {
+        errors,
+        more_errors,
         code: target.outcome.exit_code.filter(|_| !is_open),
         stdout,
         stderr,
@@ -686,7 +815,7 @@ fn run_value(target: &Target, mode: Mode) -> RunValue {
         run: target.run,
         job_id: target.job.clone(),
         log_path: target.log.to_string_lossy().into_owned(),
-        notes: target.notes(),
+        notes,
     }
 }
 

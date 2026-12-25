@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 #[path = "unix.rs"]
 mod sys;
 #[cfg(unix)]
-pub use sys::{Copy, FolderId, copy, folder_id, is_from};
+pub use sys::{Copy, FolderId, copy, folder_id, is_from, unnamed_file};
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod sys;

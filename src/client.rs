@@ -63,10 +63,10 @@ impl Remote {
 }
 
 /// What of this process belongs to the commands from now on.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Default)]
 pub struct Takes {
-    /// Its standard input.
-    pub input: bool,
+    /// What they read.
+    pub input: Option<Input>,
     /// The signals that tell it to stop. They end the commands first.
     pub signals: bool,
     /// The supervisor can be a copy of this process, which is faster than to
@@ -97,7 +97,7 @@ impl Connection {
             supervisor,
             mut to,
             mut from,
-        } = spawn(takes).map_err(failed)?;
+        } = spawn(takes.input, takes.copy).map_err(failed)?;
         // The commands may run before this goes on.
         let signals = takes
             .signals
@@ -295,14 +295,14 @@ impl Supervisor {
     }
 }
 
-fn spawn(takes: Takes) -> io::Result<Spawned> {
+fn spawn(given: Option<Input>, copy: bool) -> io::Result<Spawned> {
     let (its_input, to) = process::pipe()?;
     let (from, its_output) = process::pipe()?;
     #[cfg(unix)]
-    if takes.copy {
-        let error = match takes.input {
-            true => own_input()?,
-            false => std::fs::File::create(process::null_device())?.into(),
+    if copy {
+        let error = match given {
+            Some(given) => given,
+            None => std::fs::File::create(process::null_device())?.into(),
         };
         let streams = [its_input.into(), its_output.into(), error];
         // SAFETY: the caller has said that there is no other thread.
@@ -313,11 +313,8 @@ fn spawn(takes: Takes) -> io::Result<Spawned> {
             from,
         });
     }
-    let error = match takes.input {
-        // Its place is taken by what the commands read.
-        true => own_input()?.into(),
-        false => Stdio::null(),
-    };
+    // Its place is taken by what the commands read.
+    let error = given.map_or_else(Stdio::null, Stdio::from);
     let mut command = Command::new(std::env::current_exe()?);
     command
         .arg(supervisor::COMMAND)
@@ -340,13 +337,19 @@ fn spawn(takes: Takes) -> io::Result<Spawned> {
 }
 
 #[cfg(unix)]
-fn own_input() -> io::Result<std::os::fd::OwnedFd> {
+pub type Input = std::os::fd::OwnedFd;
+#[cfg(windows)]
+pub type Input = std::os::windows::io::OwnedHandle;
+
+/// The standard input of this process.
+#[cfg(unix)]
+pub fn own_input() -> io::Result<Input> {
     use std::os::fd::AsFd;
     io::stdin().as_fd().try_clone_to_owned()
 }
 
 #[cfg(windows)]
-fn own_input() -> io::Result<std::os::windows::io::OwnedHandle> {
+pub fn own_input() -> io::Result<Input> {
     use std::os::windows::io::AsHandle;
     io::stdin().as_handle().try_clone_to_owned()
 }

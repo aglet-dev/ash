@@ -32,6 +32,10 @@ pub fn again(context: &Context, args: AgainArgs, called_at: Instant) -> Result<R
     let first = &jobs[0];
 
     if let (Some(name), Some(ready)) = (&first.name, &first.ready) {
+        if first.takes_stdin {
+            let message = format!("{name} has read an input, which is not kept");
+            return Err(Error::usage(message));
+        }
         if args.how != HowArgs::default() {
             let message = format!(
                 "{name} is a job of 'ash start', which takes only --json, --max-chars and --session"
@@ -44,6 +48,7 @@ pub fn again(context: &Context, args: AgainArgs, called_at: Instant) -> Result<R
             place: places.remove(0),
             script: first.script.clone(),
             ready: ready.clone(),
+            input: None,
         };
         return begin(context, "again", &session, job, &config, |target| {
             mark(target, first)
@@ -52,7 +57,7 @@ pub fn again(context: &Context, args: AgainArgs, called_at: Instant) -> Result<R
 
     if first.takes_stdin && !args.how.stdin {
         let message = format!(
-            "#{} has read the input of ash, which is not kept; give it again with --stdin",
+            "#{} has read an input, which is not kept; give it again with --stdin",
             first.run
         );
         return Err(Error::usage(message));
