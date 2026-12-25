@@ -485,10 +485,14 @@ impl Run<'_> {
         if member == 0
             && let Some(identity) = self.groups[group].identity()
         {
-            lock(self.shared).reply(&Reply::Started {
-                job: self.index,
-                group: identity,
-            });
+            let mut shared = lock(self.shared);
+            // Once `ash` may leave, nobody waits for it.
+            if shared.phase == Phase::Attached {
+                shared.reply(&Reply::Started {
+                    job: self.index,
+                    group: identity,
+                });
+            }
         }
         let events = self.sender.clone();
         thread::spawn(move || {

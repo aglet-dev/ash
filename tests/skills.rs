@@ -5,7 +5,7 @@ mod common;
 
 use std::collections::BTreeSet;
 
-use common::{Output, Workspace, finish};
+use common::Workspace;
 
 const COMMANDS: [&str; 2] = ["run", "log"];
 
@@ -187,6 +187,7 @@ fn every_option_is_listed_and_no_other_is_named() {
 }
 
 /// The commands of a text, as a shell would run them.
+#[cfg(unix)]
 fn examples(text: &str) -> Vec<String> {
     let blocks = text.split("```sh\n").skip(1);
     let lines = blocks.flat_map(|block| block.split("```").next().unwrap().lines());
@@ -253,7 +254,7 @@ fn every_example_works() {
             }
             let path = std::env::var("PATH").unwrap();
             command.env("PATH", format!("{}:{path}", ash.display()));
-            let output: Output = finish(command, "");
+            let output = common::finish(command, "");
             assert_eq!(output.exit, 0, "{name}: {example}: {output:?}");
             assert_eq!(output.error, "", "{name}: {example}");
         }

@@ -50,7 +50,9 @@ jobs:
       # tree-sitter, which ard needs, is C code.
       - if: endsWith(matrix.target, '-musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - run: cargo clippy --all-targets --locked --target ${{ matrix.target }} -- -D warnings
       - run: cargo test --locked --no-fail-fast --target ${{ matrix.target }}
+      # Also if a test has failed, to see all there is to see at once.
+      - if: success() || failure()
+        run: cargo clippy --all-targets --locked --target ${{ matrix.target }} -- -D warnings
       - run: cargo build --release --locked --target ${{ matrix.target }} --bin ash
       - run: cargo test --release --locked --target ${{ matrix.target }} --test performance -- --ignored --nocapture --test-threads=1
