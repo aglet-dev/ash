@@ -495,6 +495,8 @@ fn a_log_that_is_full_ends_the_command() {
     let mut from = supervisor.stdout.take().unwrap();
     let start = Start {
         jobs: vec![job],
+        folder: None,
+        is_locked: true,
         concurrency: 1,
     };
     send(&mut to, &Request::Start(start)).unwrap();

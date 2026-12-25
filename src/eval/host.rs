@@ -112,6 +112,8 @@ pub struct Host {
     /// Where commands run that name no directory.
     place: Place,
     config: Config,
+    /// For a command that may outlive the script.
+    job_timeout: Option<Duration>,
     messages: Sender<Message>,
     last_op: Op,
     queue: VecDeque<Queued>,
@@ -312,6 +314,7 @@ impl Host {
         current: PathBuf,
         place: Place,
         config: Config,
+        job_timeout: Option<Duration>,
         messages: Sender<Message>,
     ) -> Self {
         Self {
@@ -319,6 +322,7 @@ impl Host {
             current,
             place,
             config,
+            job_timeout,
             messages,
             last_op: 0,
             queue: VecDeque::new(),
@@ -329,11 +333,12 @@ impl Host {
     }
 
     /// Does what the script asks for. `args` is a JSON array.
-    pub fn call(&mut self, name: &str, args: &str) -> Result<Answer, Failure> {
+    pub fn call(&mut self, name: &str, json: &str) -> Result<Answer, Failure> {
         let mut args = Args {
             function: format!("ash.{name}"),
-            values: serde_json::from_str(args).expect("the prelude sends an array"),
+            values: VecDeque::new(),
         };
+        args.values = serde_json::from_str(json).map_err(|error| args.wrong(&error.to_string()))?;
         match name {
             "run" => self.run(&mut args),
             "start" => self.start(&mut args),
@@ -393,11 +398,11 @@ impl Host {
         let timeout = args.millis("timeoutMs", options.timeout_ms)?;
         let detach_after = args.millis("detachAfterMs", options.detach_after_ms)?;
         let place = self.place(args, options.slot, options.cwd, options.env)?;
-        // The time of the script is no limit for what may outlive it.
-        let no_limit = detach_after.and(self.config.timeout);
+        // The others end with the script at the latest.
+        let job_timeout = detach_after.and(self.job_timeout);
         let config = Config {
             detach_after,
-            timeout: timeout.or(no_limit).filter(|timeout| !timeout.is_zero()),
+            timeout: timeout.or(job_timeout).filter(|timeout| !timeout.is_zero()),
             concurrency: 1,
             ..self.config.clone()
         };

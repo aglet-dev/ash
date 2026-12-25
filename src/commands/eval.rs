@@ -62,6 +62,7 @@ pub fn eval(context: &Context, args: EvalArgs, called_at: Instant) -> Result<Res
         place: place.into_iter().next().expect("there is one"),
         current: context.current.clone(),
         called_at,
+        job_timeout: config::job_timeout(variable)?,
         memory,
     };
     let outcome = eval::run(&script, session.clone(), &config)?;

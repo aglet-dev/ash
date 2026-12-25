@@ -696,6 +696,31 @@ console.error('d'); console.table([1]); console.assert(1 > 2, 'e');";
     assert_eq!(script(&workspace, &[], code).out, "[]\n");
 }
 
+/// The limit of the script is not that of what it leaves in the background.
+#[test]
+fn a_command_in_the_background_has_a_time_limit_of_its_own() {
+    let workspace = Workspace::new();
+    let code =
+        "return (await ash.run(['aid', 'hold', 'pids', '60000'], { detachAfterMs: 100 })).status;";
+    let output = script(&workspace, &["--timeout", "1"], code);
+    assert_eq!(output.out, "\"detached\"\n", "{output:?}");
+    std::thread::sleep(Duration::from_millis(1300));
+    assert!(workspace.noted("pids", 1).iter().all(common::is_running));
+    let record = std::fs::read(workspace.session().join("runs/1.json")).unwrap();
+    let record: Value = serde_json::from_slice(&record).unwrap();
+    assert_eq!(record["job"]["timeout_ms"], 30 * 60 * 1000);
+}
+
+#[test]
+fn half_an_emoji_does_no_harm() {
+    let workspace = Workspace::new();
+    let code = r"const s = 'a \u{1F600}'.slice(0, 3); console.log(s);
+return [(await ash.run(['aid', 'out', s])).stdout, s];";
+    let output = script(&workspace, &["--json"], code);
+    assert_eq!(output.exit, 0, "{output:?}");
+    assert_eq!(output.json()["data"]["console"], "a \u{FFFD}\n");
+}
+
 /// Commands of a script are runs like any other.
 #[test]
 fn a_command_of_a_script_can_be_read_and_repeated() {

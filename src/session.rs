@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::cleanup;
 use crate::config::{DEFAULT_SESSION_TTL, session_ttl};
 use crate::model::{Error, ErrorCode};
-use crate::process;
+use crate::process::{self, FolderId};
 use crate::protocol::Job;
 use crate::record::Record;
 use crate::targets::{Env, Origin, Place};
@@ -26,7 +26,9 @@ use crate::text::{Text, ash};
 
 const MAX_ID: usize = 100;
 const STATE: &str = "session.json";
-const LOCK: &str = "lock";
+pub const LOCK: &str = "lock";
+/// How often a session may end while a call wants to use it.
+const LOCK_TRIES: usize = 1000;
 
 /// What `session.json` holds.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -318,6 +320,11 @@ impl Session {
         self.folder.symlink_metadata().is_ok()
     }
 
+    /// Another one stands for a session that has begun anew.
+    pub fn folder_id(&self) -> Option<FolderId> {
+        process::folder_id(&self.folder)
+    }
+
     pub fn log(&self, run: u64) -> PathBuf {
         self.folder.join("logs").join(format!("{run}.log"))
     }
@@ -399,9 +406,16 @@ impl Session {
     /// Keeps other calls from changing the session until it is dropped. Creates
     /// the session.
     pub fn lock(&self) -> Result<File, Error> {
-        loop {
-            for name in ["", "logs", "runs"] {
-                private_folder(&self.folder.join(name))?;
+        for _ in 0..LOCK_TRIES {
+            let folders = ["", "logs", "runs"].map(|name| self.folder.join(name));
+            match folders.iter().try_for_each(|folder| create_folder(folder)) {
+                Ok(()) => {}
+                // Another call has just ended the session.
+                Err(error) if error.kind() == io::ErrorKind::NotFound && self.root.is_dir() => {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                Err(error) => return Err(self.failed(&error)),
             }
             let mut options = OpenOptions::new();
             options.write(true).create(true).truncate(false);
@@ -418,6 +432,11 @@ impl Session {
                 return Ok(lock);
             }
         }
+        let message = format!(
+            "session {} is ended again and again by other calls",
+            self.id
+        );
+        Err(Error::new(ErrorCode::Session, message))
     }
 
     /// The highest number that has a record.
@@ -599,33 +618,32 @@ fn hash(bytes: &[u8]) -> u64 {
 /// put something else there.
 #[cfg(unix)]
 pub(crate) fn private_folder(path: &Path) -> Result<(), Error> {
+    create_folder(path).map_err(|error| {
+        let message = format!("cannot use {}: {error}", path.display());
+        Error::new(ErrorCode::Session, message)
+    })
+}
+
+#[cfg(unix)]
+fn create_folder(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
-    let refuse = |reason: &str| {
-        let message = format!("cannot use {}: {reason}", path.display());
-        Err(Error::new(ErrorCode::Session, message))
-    };
     let created = fs::DirBuilder::new().mode(0o700).create(path);
     if let Err(error) = created
         && error.kind() != io::ErrorKind::AlreadyExists
     {
-        return refuse(&error.to_string());
+        return Err(error);
     }
-    let metadata = match path.symlink_metadata() {
-        Ok(metadata) => metadata,
-        Err(error) => return refuse(&error.to_string()),
-    };
+    let metadata = path.symlink_metadata()?;
     if !metadata.is_dir() {
-        return refuse("it is not a directory");
+        return Err(io::Error::other("it is not a directory"));
     }
     // SAFETY: takes nothing and cannot fail.
     if metadata.uid() != unsafe { libc::geteuid() } {
-        return refuse("it belongs to another user");
+        return Err(io::Error::other("it belongs to another user"));
     }
-    if metadata.mode() & 0o077 != 0
-        && let Err(error) = fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-    {
-        return refuse(&error.to_string());
+    if metadata.mode() & 0o077 != 0 {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
 }

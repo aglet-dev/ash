@@ -105,7 +105,7 @@ pub fn launch(new: NewJob, session: &Session, copy: bool) -> Result<Launched, Er
     }
 
     // Until the record is there, no other call can take the name.
-    let _lock = session.lock()?;
+    let lock = session.lock()?;
     let job = session.update_locked(|state| {
         let old = state.jobs.get(&new.name).and_then(|run| session.load(*run));
         if let Some(old) = old.filter(Record::is_open) {
@@ -136,6 +136,8 @@ pub fn launch(new: NewJob, session: &Session, copy: bool) -> Result<Launched, Er
     })?;
     let start = Start {
         jobs: vec![job.clone()],
+        folder: session.folder_id(),
+        is_locked: true,
         concurrency: 1,
     };
     let mut connection = Connection::open(
@@ -145,7 +147,8 @@ pub fn launch(new: NewJob, session: &Session, copy: bool) -> Result<Launched, Er
             ..Takes::default()
         },
     )?;
-    connection.wait_for_start();
+    connection.wait_for_record(job.record.as_path());
+    drop(lock);
     Ok(Launched {
         connection,
         job,
@@ -334,7 +337,10 @@ pub fn wait(
     let mut pause = Pause::default();
     loop {
         for record in records.iter_mut().filter(|record| record.is_open()) {
-            *record = session.load(record.job.run).ok_or_else(|| {
+            // The same number can stand for a run of a new session.
+            let now = session.load(record.job.run);
+            let now = now.filter(|now| now.supervisor == record.supervisor);
+            *record = now.ok_or_else(|| {
                 let message = "the session has ended meanwhile, and with it everything in it";
                 Error::new(ErrorCode::Session, message)
             })?;

@@ -2,7 +2,9 @@
 // returns a promise, `print` keeps a line for the end.
 (call, print) => {
   // Made here, the error has the place in the script that made the call.
-  const send = (name, ...args) => call(name, JSON.stringify(args), new Error());
+  const send = (name, ...args) => call(name, JSON.stringify(args, whole), new Error());
+  // Half of an emoji has no form outside of JavaScript.
+  const whole = (key, value) => (typeof value === 'string' ? value.toWellFormed() : value);
 
   globalThis.ash = Object.freeze({
     run: async (command, options) => send('run', command, options),

@@ -161,17 +161,19 @@ pub fn wait(context: &Context, args: WaitArgs) -> Result<Response, Error> {
     }
     let limit = args.timeout.unwrap_or(DEFAULT_WAIT);
     let limit = Some(limit).filter(|limit| !limit.is_zero());
+    let folder = session.folder_id();
     let records = background::find(&args.jobs, &session)?;
     let records = background::wait(records, limit, &session)?;
     let target = |record: &Record| Target::new(&record.job, record.now());
     let mut call = jobs::Call {
         targets: records.iter().map(target).collect(),
         signal: None,
+        folder,
     };
     if config::compares(variable)? && !args.raw && !context.is_json {
         rerun::compare_all(&mut call.targets, &session);
     }
-    show(context, "wait", &call, &config, args.raw)
+    show(context, "wait", &session, call, &config, args.raw)
 }
 
 /// Asks to name a job. To take all of them could stop one by accident.

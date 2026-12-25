@@ -49,10 +49,22 @@ pub struct Ended {
 
 /// Ends everything that a session has started, and deletes it.
 pub fn end(session: &Session, keeps_logs: bool) -> Result<Ended, Error> {
+    end_if(session, keeps_logs, || true)
+}
+
+/// The same, if that still holds while no other call can use the session.
+fn end_if(
+    session: &Session,
+    keeps_logs: bool,
+    holds: impl FnOnce() -> bool,
+) -> Result<Ended, Error> {
     if !session.exists() {
         return Ok(Ended::default());
     }
     let lock = session.lock()?;
+    if !holds() {
+        return Ok(Ended::default());
+    }
     let prefix = if keeps_logs { ENDED_WITH_LOGS } else { ENDED };
     let folder = rename(session, prefix)?;
     drop(lock);
@@ -70,20 +82,33 @@ pub fn end(session: &Session, keeps_logs: bool) -> Result<Ended, Error> {
             if run_of(log).is_some_and(|run| failed.contains(&run)) {
                 ended.logs_kept = Some(folder.join("logs"));
             } else if fs::remove_file(log).is_ok() {
-                ended.logs_deleted += 1;
+                ended.logs_deleted += usize::from(is_whole(log));
             }
         }
         if ended.logs_kept.is_some() {
             return Ok(ended);
         }
     } else {
-        ended.logs_deleted = logs.len();
+        ended.logs_deleted = logs.iter().filter(|log| is_whole(log)).count();
     }
-    fs::remove_dir_all(&folder).map_err(|error| {
+    delete(&folder).map_err(|error| {
         let message = format!("cannot delete {}: {error}", folder.display());
         Error::new(ErrorCode::Session, message)
     })?;
     Ok(ended)
+}
+
+/// Another process may delete the same folder, or have just made a file in it.
+fn delete(folder: &Path) -> io::Result<()> {
+    let mut tries = 20;
+    loop {
+        match fs::remove_dir_all(folder) {
+            Err(_) if !folder.exists() => return Ok(()),
+            Err(_) if tries > 0 => tries -= 1,
+            result => return result,
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Gives the folder of a session another name. The caller has the lock.
@@ -153,6 +178,12 @@ fn entries(folder: &Path) -> impl Iterator<Item = PathBuf> + use<> {
     entries.map(|entry| entry.path())
 }
 
+/// Whether this is the log of a run, and not a part of one.
+fn is_whole(log: &Path) -> bool {
+    let name = log.file_stem().and_then(|name| name.to_str());
+    name.is_some_and(|name| name.parse::<u64>().is_ok())
+}
+
 /// The number in a name such as `12.log`, `12.out.log` and `12.json`.
 fn run_of(file: &Path) -> Option<u64> {
     let name = file.file_name()?.to_str()?;
@@ -197,7 +228,7 @@ fn stop_all(records: &[Record]) -> Vec<String> {
 pub fn end_left(record: &Record, grace: Duration) {
     thread::scope(|scope| {
         for left in record.left() {
-            scope.spawn(move || process::end_known_group(left.group, &left.members, grace));
+            scope.spawn(move || process::end_group(left.group, grace));
         }
     });
 }
@@ -265,7 +296,7 @@ pub fn main() -> io::Result<()> {
 
 fn clear(folder: &Path) {
     stop_all(&records(folder));
-    let _ = fs::remove_dir_all(folder);
+    let _ = delete(folder);
 }
 
 fn sweep(session: &Session) {
@@ -276,7 +307,7 @@ fn sweep(session: &Session) {
         return;
     }
     if session.is_note_older_than(KEPT) {
-        let _ = end(session, false);
+        let _ = end_if(session, false, || session.is_note_older_than(KEPT));
         return;
     }
     if let Ok(state) = session.state() {

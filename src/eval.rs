@@ -11,12 +11,13 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, LazyLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use regex::{Captures, Regex};
 use rquickjs::context::EvalOptions;
 use rquickjs::promise::PromiseState;
 use rquickjs::{
@@ -48,6 +49,8 @@ pub struct Script {
     /// Where `ash` was called.
     pub current: PathBuf,
     pub called_at: Instant,
+    /// For its commands that go on in the background.
+    pub job_timeout: Option<Duration>,
     /// Bytes that its values may take.
     pub memory: usize,
 }
@@ -110,7 +113,7 @@ pub fn run(script: &Script, session: Session, config: &Config) -> Result<Outcome
     let failed = |error| Error::io(format!("cannot start the JavaScript engine: {error}"));
     let (sender, messages) = mpsc::channel();
     let signal = Arc::new(AtomicI32::new(0));
-    let mut signals = process::watch_signals(&STOP_SIGNALS)
+    let mut signals = process::watch_signals(&STOP_SIGNALS, true)
         .map_err(|error| Error::io(format!("cannot watch for signals: {error}")))?;
     thread::spawn({
         let (signal, sender) = (Arc::clone(&signal), sender.clone());
@@ -145,6 +148,7 @@ pub fn run(script: &Script, session: Session, config: &Config) -> Result<Outcome
             script.current.clone(),
             script.place.clone(),
             config.clone(),
+            script.job_timeout,
             sender,
         )),
         console: String::new(),
@@ -367,7 +371,7 @@ impl<'js> Engine<'_, 'js> {
             return end;
         }
         match text.and_then(|text| text.map(|text| text.to_string()).transpose()) {
-            Ok(text) => End::Returned(text),
+            Ok(text) => End::Returned(text.map(without_halves)),
             Err(error) => {
                 let problem = "what the script returns has no form in JSON: ";
                 with_code(
@@ -403,8 +407,9 @@ impl<'js> Engine<'_, 'js> {
         let name = text("name").unwrap_or_default();
         let message = text("message").unwrap_or_default();
         let is_full = name == "InternalError" && message == "out of memory";
-        // There was not even room for the error.
-        if is_full || matches!(thrown.type_of(), Type::Uninitialized | Type::Null) {
+        // If there is not even room for the error, it is `null`.
+        let is_nothing = matches!(thrown.type_of(), Type::Uninitialized | Type::Null);
+        if is_full || is_nothing && !throws_null(&self.script.code) {
             let limit = self.script.memory >> 20;
             let message = format!(
                 "the script needs more than {limit} MB for its values; return less, read parts of \
@@ -502,6 +507,30 @@ fn fill_in(error: &Object, failure: Failure) -> rquickjs::Result<()> {
         error.set("logPath", log.to_string_lossy().into_owned())?;
     }
     Ok(())
+}
+
+/// JSON without halves of characters, which many parsers refuse.
+fn without_halves(json: String) -> String {
+    if !json.contains("\\ud") {
+        return json;
+    }
+    // A backslash that stands for itself is passed over with the first part.
+    static HALF: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\\\\|\\ud[0-9a-f]{3}").expect("the pattern is valid"));
+    let replace = |found: &Captures| match &found[0] {
+        r"\\" => r"\\",
+        _ => r"\ufffd",
+    };
+    HALF.replace_all(&json, replace).into_owned()
+}
+
+/// Whether the script may throw `null` by itself.
+fn throws_null(code: &str) -> bool {
+    let words = |text: &str| text.split_whitespace().collect::<String>();
+    let code = words(code);
+    ["thrownull", "reject(null"]
+        .iter()
+        .any(|text| code.contains(text))
 }
 
 /// What to write instead of what other engines have.

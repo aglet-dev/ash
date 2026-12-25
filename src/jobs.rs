@@ -2,16 +2,17 @@
 
 use std::ffi::OsString;
 use std::io;
+use std::path::PathBuf;
 use std::time::Instant;
 
-use crate::capture::Mode;
+use crate::capture::{Mode, older_log};
 use crate::client::{Connection, Leave, Takes};
 use crate::cmdline::Script;
 use crate::config::{self, Config, Overrides};
 use crate::fold::{self, Keep};
 use crate::model::{Error, ErrorCode};
 use crate::output::{RUNNING_LINES, Target};
-use crate::process;
+use crate::process::{self, FolderId};
 use crate::protocol::{Job, LogLimit, Outcome, Start, State, Status};
 use crate::record::Record;
 use crate::session::{self, Id, Session};
@@ -33,6 +34,27 @@ pub struct Call {
     pub targets: Vec<Target>,
     /// The signal that told `ash` to stop.
     pub signal: Option<i32>,
+    /// The folder of the session when it has begun.
+    pub folder: Option<FolderId>,
+}
+
+impl Call {
+    /// Whether the session was ended since the last look. The files that have
+    /// the names of the logs then may belong to other runs.
+    pub fn has_lost_logs(&mut self, session: &Session) -> bool {
+        if session.folder_id() == self.folder {
+            return false;
+        }
+        let with_log = |target: &&mut Target| !target.log.as_os_str().is_empty();
+        let mut has_lost = false;
+        for target in self.targets.iter_mut().filter(with_log) {
+            target.log = PathBuf::new();
+            let note = "the session was ended meanwhile, and the output with it";
+            target.outcome.notes.push(note.to_owned());
+            has_lost = true;
+        }
+        has_lost
+    }
 }
 
 /// Runs commands until they have ended, or until it is time to leave them.
@@ -66,12 +88,15 @@ pub fn run(
 pub struct Started {
     pub connection: Connection,
     pub jobs: Vec<Job>,
+    /// The folder of the session when they were started.
+    folder: Option<FolderId>,
 }
 
 /// Gives each command a number and starts them.
 pub fn start(run: Run, session: &Session, config: &Config, takes: Takes) -> Result<Started, Error> {
     let count = run.places.len() as u64;
-    let first = session.update(|state| Ok(state.take_numbers(count)))?;
+    let take = |state: &mut session::State| Ok((state.take_numbers(count), session.folder_id()));
+    let (first, folder) = session.update(take)?;
     let job = |(number, place): (u64, Place)| Job {
         run: number,
         call: first,
@@ -90,19 +115,32 @@ pub fn start(run: Run, session: &Session, config: &Config, takes: Takes) -> Resu
     let jobs: Vec<Job> = (first..).zip(run.places).map(job).collect();
     let start = Start {
         jobs: jobs.clone(),
+        folder,
+        is_locked: false,
         concurrency: config.concurrency,
     };
     let connection = Connection::open(start, takes)?;
-    Ok(Started { connection, jobs })
+    Ok(Started {
+        connection,
+        jobs,
+        folder,
+    })
 }
 
 impl Started {
     /// Waits for the end of all, or leaves them to the background at that time.
     pub fn finish(self, session: &Session, leave_at: Option<Instant>) -> Result<Call, Error> {
-        let Self { connection, jobs } = self;
+        let Self {
+            connection,
+            jobs,
+            folder,
+        } = self;
         let mut names = Vec::new();
         let mut name_jobs = || {
             let name = |state: &mut session::State| {
+                if session.folder_id() != folder {
+                    return Err(Error::new(ErrorCode::Session, "the session has ended"));
+                }
                 let names = jobs.iter().map(|job| state.name_job(job));
                 Ok(names.collect::<Vec<_>>())
             };
@@ -144,10 +182,13 @@ impl Started {
                 ..Target::new(job, outcome)
             });
         }
-        Ok(Call {
+        let mut call = Call {
             targets,
             signal: finished.signal,
-        })
+            folder,
+        };
+        call.has_lost_logs(session);
+        Ok(call)
     }
 }
 
@@ -232,10 +273,15 @@ pub struct Part {
 pub fn log(session: &Session, which: &Which, tail: Option<usize>) -> Result<Log, Error> {
     let record = session.find(which.run.as_ref())?;
     let status = record.now().status;
-    let target = Target {
+    let mut target = Target {
         command: Some(record.job.script.source()),
         ..Target::new(&record.job, record.now())
     };
+    let older = older_log(&target.log);
+    if older.exists() {
+        let note = format!("what came before is in {}", older.display());
+        target.outcome.notes.push(note);
+    }
     let run = target.run;
     let not_found = |message: String| Error::new(ErrorCode::NotFound, message);
     let tail = tail.or(status.is_open().then_some(RUNNING_LINES));

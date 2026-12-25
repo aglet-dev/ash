@@ -30,7 +30,16 @@ impl Supervisor {
             .spawn()
             .unwrap();
         let mut to = process.stdin.take().unwrap();
-        send(&mut to, &Request::Start(Start { jobs, concurrency })).unwrap();
+        send(
+            &mut to,
+            &Request::Start(Start {
+                jobs,
+                folder: None,
+                is_locked: true,
+                concurrency,
+            }),
+        )
+        .unwrap();
         Self {
             from: process.stdout.take().unwrap(),
             to: Some(to),

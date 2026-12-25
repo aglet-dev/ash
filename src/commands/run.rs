@@ -76,11 +76,27 @@ pub fn execute(
         rerun::compare_all(&mut result.targets, session);
     }
     amend(&mut result.targets);
-    show(context, command, &result, &config, how.raw)
+    show(context, command, session, result, &config, how.raw)
 }
 
 /// Prints what has come of some commands, with their exit code.
 pub fn show(
+    context: &Context,
+    command: &'static str,
+    session: &Session,
+    mut call: jobs::Call,
+    config: &Config,
+    is_raw: bool,
+) -> Result<Response, Error> {
+    let answer = answer(context, command, &call, config, is_raw)?;
+    // The session may end while its logs are read.
+    match !is_raw && call.has_lost_logs(session) {
+        true => self::answer(context, command, &call, config, is_raw),
+        false => Ok(answer),
+    }
+}
+
+fn answer(
     context: &Context,
     command: &'static str,
     call: &jobs::Call,

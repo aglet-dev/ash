@@ -18,13 +18,13 @@ use std::{env, thread};
 use crate::capture::{self, Capture, Writers};
 use crate::cmdline::{Link, Redirect, Simple, Step, Stream};
 use crate::model::exit;
-use crate::process::{self, Args, Exit, Force, Group, Launch, STOP_ALL, STOP_SOME};
+use crate::process::{self, Args, Exit, Force, Group, Identity, Launch, STOP_ALL, STOP_SOME};
 use crate::program::{self, Missing};
 use crate::protocol::{
     Job, Left, Masked, Outcome, Reply, Request, Start, State, Status, receive, send,
 };
 use crate::record::{Record, stop_file};
-use crate::session::now_ms;
+use crate::session::{LOCK, now_ms};
 use crate::text::Text;
 
 /// The hidden command that runs `main`.
@@ -45,7 +45,7 @@ const POLL: Duration = Duration::from_millis(5);
 pub fn main() -> io::Result<()> {
     process::detach_from_terminal();
     process::keep_streams_private();
-    let signals = process::watch_signals(&[STOP_ALL, STOP_SOME])?;
+    let signals = process::watch_signals(&[STOP_ALL, STOP_SOME], false)?;
     let (mut from, to) = process::own_streams()?;
     if let Some(Request::Start(start)) = receive(&mut from)? {
         serve(&start, from, to, signals);
@@ -75,12 +75,59 @@ enum Standing {
 struct Entry {
     standing: Standing,
     record: Record,
+    files: Files,
+}
+
+/// Where a job writes, seen from the current directory. That is the folder of
+/// the records, so the paths stay right when the session ends and its folder
+/// gets another name. A new session may have the old one by then.
+#[derive(Clone)]
+struct Files {
+    log: PathBuf,
+    record: PathBuf,
+}
+
+/// Goes to the folder of the records, and locks the session unless `ash` has.
+/// `None` if the session has ended.
+fn enter_folder(start: &Start) -> Option<(Vec<Files>, Option<File>)> {
+    let folder = start.jobs.first()?.record.as_path().parent()?;
+    env::set_current_dir(folder).ok()?;
+    let lock = match start.is_locked {
+        true => None,
+        false => {
+            let file = File::open(Path::new("..").join(LOCK)).ok()?;
+            file.lock().ok()?;
+            Some(file)
+        }
+    };
+    let session = folder.parent()?;
+    if start.folder.is_some() && process::folder_id(session) != start.folder {
+        return None;
+    }
+    let files = |job: &Job| {
+        let log = job.log.as_path().strip_prefix(session).ok()?;
+        Some(Files {
+            log: Path::new("..").join(log),
+            record: job.record.as_path().file_name()?.into(),
+        })
+    };
+    let files = start.jobs.iter().map(files).collect::<Option<_>>()?;
+    Some((files, lock))
+}
+
+/// The answer if the session has ended before anything could start.
+fn refuse(start: &Start, mut to: File) {
+    let mut outcome = Outcome::new(Status::SpawnError, Some(exit::FAILURE));
+    let note = "nothing was run, because the session was ended at the same moment";
+    outcome.notes.push(note.to_owned());
+    let outcomes = vec![outcome; start.jobs.len()];
+    let _ = send(&mut to, &Reply::Done { outcomes });
 }
 
 impl Entry {
     /// Without a record, `ash log` does not find the run, but the result stands.
     fn save(&self) {
-        let _ = self.record.save();
+        let _ = self.record.save(&self.files.record);
     }
 
     fn state(&self) -> State {
@@ -141,14 +188,28 @@ fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
 
 /// Runs all jobs and returns when they have ended.
 fn serve(start: &Start, mut from: File, to: File, signals: PipeReader) {
-    let entry = |job| Entry {
+    // Without a lock, `ash end` might not see that something starts.
+    let (files, lock_of_session) = match enter_folder(start) {
+        Some(entered) => entered,
+        None => return refuse(start, to),
+    };
+    let entry = |(job, files): (&Job, Files)| Entry {
         standing: Standing::Queued,
         record: Record::new(job),
+        files,
     };
+    let mut jobs: Vec<Entry> = start.jobs.iter().zip(files).map(entry).collect();
+    let workers = start.concurrency.clamp(1, start.jobs.len().max(1));
+    for job in jobs.iter_mut().take(workers) {
+        // They start right away, so this saves to write that later.
+        job.record.outcome.status = Status::Running;
+    }
+    jobs.iter().for_each(Entry::save);
+    drop(lock_of_session);
     let shared = Mutex::new(Shared {
         to,
         phase: Phase::Attached,
-        jobs: start.jobs.iter().map(entry).collect(),
+        jobs,
     });
     let next = AtomicUsize::new(0);
     let work = || {
@@ -160,7 +221,6 @@ fn serve(start: &Start, mut from: File, to: File, signals: PipeReader) {
             }
         }
     };
-    let workers = start.concurrency.clamp(1, start.jobs.len().max(1));
     thread::scope(|scope| {
         scope.spawn(|| listen(&mut from, &shared));
         scope.spawn(|| listen_to_signals(signals, &shared));
@@ -215,7 +275,7 @@ fn listen_to_signals(mut signals: PipeReader, shared: &Mutex<Shared>) {
             continue;
         }
         for job in &mut shared.jobs {
-            let file = stop_file(job.record.job.record.as_path());
+            let file = stop_file(&job.files.record);
             if let Ok(text) = std::fs::read_to_string(&file) {
                 let grace = text.trim().parse().map(Duration::from_millis);
                 job.stop(Reason::Stop, grace.unwrap_or(STOP_GRACE));
@@ -238,23 +298,26 @@ enum Event {
 /// Runs one job, writes its record and keeps the result.
 fn run(index: usize, job: &Job, shared: &Mutex<Shared>) {
     let (sender, events) = mpsc::channel();
-    let refused = {
+    let (refused, log) = {
         let mut shared = lock(shared);
         let entry = &mut shared.jobs[index];
-        match entry.standing {
+        let refused = match entry.standing {
             Standing::Refused(reason) => Some(reason),
             _ => {
                 entry.standing = Standing::Running(sender.clone());
-                entry.record.started_at = now_ms();
-                entry.record.outcome.status = Status::Running;
-                entry.save();
+                if entry.record.outcome.status != Status::Running {
+                    entry.record.outcome.status = Status::Running;
+                    entry.record.started_at = now_ms();
+                    entry.save();
+                }
                 None
             }
-        }
+        };
+        (refused, entry.files.log.clone())
     };
     let outcome = match refused {
         Some(reason) => reason.outcome(),
-        None => execute(index, job, shared, sender, events),
+        None => execute(index, job, &log, shared, sender, events),
     };
     let mut shared = lock(shared);
     let entry = &mut shared.jobs[index];
@@ -266,18 +329,18 @@ fn run(index: usize, job: &Job, shared: &Mutex<Shared>) {
 fn execute(
     index: usize,
     job: &Job,
+    log: &Path,
     shared: &Mutex<Shared>,
     sender: Sender<Event>,
     events: Receiver<Event>,
 ) -> Outcome {
     let start = Instant::now();
-    let log = job.log.as_path();
     let capture = Capture::start(job.capture, log, job.log_limit, &sender, Event::Capture);
     let (writers, capture) = match capture {
         Ok(started) => started,
         Err(error) => {
             let mut outcome = Outcome::new(Status::SpawnError, Some(exit::FAILURE));
-            let log = log.display();
+            let log = job.log.shown();
             outcome
                 .notes
                 .push(format!("cannot write the log {log}: {error}"));
@@ -307,7 +370,7 @@ fn execute(
     drop(writers);
     let is_complete = run.stop.is_none();
     run.clean_up();
-    capture.close();
+    run.notes.extend(capture.close());
 
     let mut outcome = match run.stop.map(|stop| stop.reason) {
         Some(reason) if !is_complete || reason == Reason::Full => reason.outcome(),
@@ -513,6 +576,13 @@ impl Run<'_> {
         mut streams: Streams,
     ) -> Result<usize, End> {
         self.redirect(&mut streams, &command.redirects)?;
+        // A redirection can wait for long.
+        while let Ok(event) = self.events.try_recv() {
+            self.take(event);
+        }
+        if self.stop.is_some() {
+            return Err(End::Exit(Exit::Code(1)));
+        }
         let dir = self.job.place.dir.as_path();
         let mut env: Vec<(String, OsString)> = Vec::new();
         if cfg!(unix) {
@@ -578,10 +648,7 @@ impl Run<'_> {
                 entry.save();
             }
             if is_attached {
-                shared.reply(&Reply::Started {
-                    job: self.index,
-                    group: identity,
-                });
+                shared.reply(&Reply::Started { group: identity });
             }
         }
         let events = self.sender.clone();
@@ -746,17 +813,7 @@ impl Run<'_> {
             }
         };
         match event {
-            Ok(Event::Exited {
-                group,
-                member,
-                exit,
-            }) => {
-                self.exits[group][member] = Some(exit);
-                self.running -= 1;
-            }
-            Ok(Event::Capture(capture::Event::Ended)) => self.is_output_open = false,
-            Ok(Event::Capture(capture::Event::Full)) => self.stop(Reason::Full, GRACE),
-            Ok(Event::Stop(reason, grace)) => self.stop(reason, grace),
+            Ok(event) => self.take(event),
             Err(_) if due.is_none_or(|due| Instant::now() < due) => {}
             Err(_) => match &mut self.stop {
                 None => self.stop(Reason::Timeout, GRACE),
@@ -770,6 +827,22 @@ impl Run<'_> {
             },
         }
         true
+    }
+
+    fn take(&mut self, event: Event) {
+        match event {
+            Event::Exited {
+                group,
+                member,
+                exit,
+            } => {
+                self.exits[group][member] = Some(exit);
+                self.running -= 1;
+            }
+            Event::Capture(capture::Event::Ended) => self.is_output_open = false,
+            Event::Capture(capture::Event::Full) => self.stop(Reason::Full, GRACE),
+            Event::Stop(reason, grace) => self.stop(reason, grace),
+        }
     }
 
     /// Waits for the output, and for everything that has to end.
@@ -792,6 +865,7 @@ impl Run<'_> {
                     if !members.is_empty() {
                         self.left.push(Left {
                             group: leader.pid,
+                            supervisor: Identity::own(),
                             members,
                         });
                     }

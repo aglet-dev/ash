@@ -11,14 +11,14 @@ use serde::{Deserialize, Serialize};
 #[path = "unix.rs"]
 mod sys;
 #[cfg(unix)]
-pub use sys::{Copy, copy};
+pub use sys::{Copy, FolderId, copy, folder_id, is_from};
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod sys;
 
 pub use sys::{
     Group, STOP_ALL, STOP_SIGNALS, STOP_SOME, Waiter, adopt_orphans, detach_from_terminal,
-    end_groups, end_known_group, is_named_pipe, is_plain_script, is_running, is_same_file,
+    end_group, end_groups, is_named_pipe, is_plain_script, is_running, is_same_file,
     keep_streams_private, kill, members, null_device, own_streams, pipe, private_file, signal,
     signal_name, stderr_as_stdin, stop_watching, was_broken_pipe, watch_signals,
 };

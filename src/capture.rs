@@ -50,6 +50,8 @@ struct Log {
     limit: LogLimit,
     room: u64,
     is_closed: bool,
+    /// Why a part of the output is missing.
+    problem: Option<io::Error>,
 }
 
 /// The logs of a job while they are written.
@@ -84,6 +86,7 @@ impl Capture {
                 limit,
                 room: limit.bytes(),
                 is_closed: false,
+                problem: None,
             })))
         };
         let merged = create(log)?;
@@ -132,11 +135,18 @@ impl Capture {
     }
 
     /// From now on, the logs do not change, even if a process that has escaped
-    /// still writes.
-    pub fn close(self) {
-        for log in &self.logs {
-            lock(log).is_closed = true;
-        }
+    /// still writes. Returns what is wrong with them.
+    pub fn close(self) -> Option<String> {
+        let close = |log: &Arc<Mutex<Log>>| {
+            let mut log = lock(log);
+            log.is_closed = true;
+            log.problem.take()
+        };
+        let problems: Vec<_> = self.logs.iter().filter_map(close).collect();
+        let problem = problems.first()?;
+        Some(format!(
+            "a part of the output is lost, because the log could not be written: {problem}"
+        ))
     }
 }
 
@@ -167,13 +177,12 @@ fn write(log: &Mutex<Log>, bytes: &[u8]) -> bool {
     let length = bytes
         .len()
         .min(usize::try_from(log.room).unwrap_or(usize::MAX));
-    // A full disk ends the log as the limit does. The command can go on.
-    let is_written = log.file.write_all(&bytes[..length]).is_ok();
-    log.room = if is_written {
-        log.room - length as u64
-    } else {
-        0
-    };
+    if let Err(error) = log.file.write_all(&bytes[..length]) {
+        // Such as a full disk. The command can go on without its log.
+        log.problem.get_or_insert(error);
+        return false;
+    }
+    log.room -= length as u64;
     log.room == 0 && !rotates
 }
 
@@ -244,6 +253,31 @@ mod tests {
             std::env::temp_dir().join(format!("ash-capture-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         folder
+    }
+
+    #[test]
+    fn a_log_that_cannot_be_written_does_not_stop_the_command() {
+        let folder = folder("problem");
+        let path = folder.join("1.log");
+        std::fs::write(&path, "").unwrap();
+        // As if the disk were full
+        let log = Log {
+            file: File::open(&path).unwrap(),
+            path,
+            limit: LogLimit::End(100),
+            room: 100,
+            is_closed: false,
+            problem: None,
+        };
+        let log = Arc::new(Mutex::new(log));
+        assert!(!write(&log, b"a"));
+        assert!(!write(&log, b"b"));
+        let problem = Capture { logs: vec![log] }.close().unwrap();
+        assert!(
+            problem.starts_with("a part of the output is lost"),
+            "{problem}"
+        );
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

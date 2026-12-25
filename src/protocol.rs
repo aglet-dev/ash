@@ -12,7 +12,7 @@ use crate::background::Ready;
 use crate::capture::Mode;
 use crate::cmdline::Script;
 use crate::config::Overrides;
-use crate::process::{self, Identity};
+use crate::process::{self, FolderId, Identity};
 use crate::targets::Place;
 use crate::text::Text;
 
@@ -36,7 +36,7 @@ pub enum Request {
 pub enum Reply {
     /// A process group has started. If the supervisor is killed, `ash` ends
     /// what is left of it.
-    Started { job: usize, group: Identity },
+    Started { group: Identity },
     /// `ash` may go. How each job stands at this moment.
     Detached { jobs: Vec<State> },
     /// Everything has ended. The logs and records are written.
@@ -46,6 +46,12 @@ pub enum Reply {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Start {
     pub jobs: Vec<Job>,
+    /// The folder of the session. If another one is there by now, that session
+    /// has ended, and nothing runs.
+    pub folder: Option<FolderId>,
+    /// Whether `ash` keeps other calls from using the session until there are
+    /// records. Otherwise the supervisor has to.
+    pub is_locked: bool,
     pub concurrency: usize,
 }
 
@@ -151,13 +157,24 @@ pub struct Outcome {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Left {
     pub group: u32,
+    /// Its number stands for them as long as one is there, also for those that
+    /// they start later.
+    pub supervisor: Identity,
+    /// Those that were there when the command ended.
     pub members: Vec<Identity>,
 }
 
 impl Left {
-    pub fn is_running(&self) -> bool {
-        let mut members = self.members.iter();
-        members.any(|member| process::is_running(*member))
+    /// The same with those that are there now.
+    pub fn now(&self) -> Self {
+        let members = process::members(self.group).into_iter();
+        let is_own = |member: &Identity| {
+            self.members.contains(member) || process::is_from(*member, self.supervisor)
+        };
+        Self {
+            members: members.filter(is_own).collect(),
+            ..self.clone()
+        }
     }
 }
 

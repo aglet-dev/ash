@@ -60,8 +60,9 @@ with `console.log`. `await` works everywhere in it. There is no `require`, `impo
 ## A server for a test
 
 ```js
-await ash.start('test-srv', ['python3', '-m', 'http.server', '38472'], { waitPort: 38472 });
-const url = 'http://localhost:38472/';
+await ash.start('test-srv', ['python3', '-m', 'http.server', '38472', '--bind', '127.0.0.1'],
+  { waitPort: 38472 });
+const url = 'http://127.0.0.1:38472/';
 return (await ash.run(['curl', '-s', '-o', '/dev/null', '-w', '%{http_code}', url])).stdout;
 ```
 

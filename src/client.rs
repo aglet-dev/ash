@@ -1,6 +1,7 @@
 //! Starts a supervisor and speaks with it.
 
 use std::io::{self, PipeReader, PipeWriter, Read};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -98,7 +99,9 @@ impl Connection {
             mut from,
         } = spawn(takes).map_err(failed)?;
         // The commands may run before this goes on.
-        let signals = takes.signals.then(|| process::watch_signals(&STOP_SIGNALS));
+        let signals = takes
+            .signals
+            .then(|| process::watch_signals(&STOP_SIGNALS, true));
         let signals = signals.transpose().map_err(failed)?;
         send(&mut to, &Request::Start(start)).map_err(failed)?;
 
@@ -131,14 +134,15 @@ impl Connection {
         self.remote.clone()
     }
 
-    /// Waits until the first command has started, or could not.
-    pub fn wait_for_start(&mut self) {
-        while self.groups.is_empty() && self.states.is_none() {
-            match self.messages.recv_timeout(PATIENCE) {
+    /// Waits until the supervisor has written this record, or has given up.
+    pub fn wait_for_record(&mut self, record: &Path) {
+        let until = Instant::now() + PATIENCE;
+        while !record.exists() && self.states.is_none() && Instant::now() < until {
+            match self.messages.recv_timeout(Duration::from_millis(1)) {
                 Ok(Message::Reply(reply)) => self.take(reply),
-                Ok(Message::Cancelled(_)) => {}
+                Ok(Message::Cancelled(_)) | Err(RecvTimeoutError::Timeout) => {}
                 // `finish` finds out as well.
-                Ok(Message::Gone) | Err(_) => return,
+                Ok(Message::Gone) | Err(RecvTimeoutError::Disconnected) => return,
             }
         }
     }
@@ -154,7 +158,7 @@ impl Connection {
 
     fn take(&mut self, reply: Reply) {
         match reply {
-            Reply::Started { group, .. } => self.groups.push(group),
+            Reply::Started { group } => self.groups.push(group),
             Reply::Detached { jobs } => self.states = Some(jobs),
             Reply::Done { outcomes } => {
                 self.states = Some(outcomes.into_iter().map(State::Ended).collect());
@@ -203,13 +207,29 @@ impl Connection {
                 },
             }
         };
-        let states = states.unwrap_or_else(|| self.lost());
+        let mut states = states.unwrap_or_else(|| self.lost());
+        if signal.is_some() {
+            // They may have been left just before, but they end all the same.
+            self.wait_for_ends(&mut states);
+        }
         let is_over = |state: &State| matches!(state, State::Ended(_));
         if states.iter().all(is_over) {
             // Its parent has to take note of its end, and it ends at once.
             self.supervisor.wait();
         }
         Finished { states, signal }
+    }
+
+    fn wait_for_ends(&self, states: &mut [State]) {
+        let until = Instant::now() + PATIENCE;
+        for (state, record) in states.iter_mut().zip(&self.records) {
+            while !matches!(state, State::Ended(_)) && Instant::now() < until {
+                match Record::load(record.as_path()) {
+                    Some(record) if !record.is_open() => *state = State::Ended(record.outcome),
+                    _ => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        }
     }
 
     /// The supervisor is gone or does not answer.

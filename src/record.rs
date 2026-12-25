@@ -55,8 +55,8 @@ impl Record {
         Some(record)
     }
 
-    pub fn save(&self) -> io::Result<()> {
-        replace(self.job.record.as_path(), &serde_json::to_vec(self)?)
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        replace(path, &serde_json::to_vec(self)?)
     }
 
     /// The result, or the time that it has taken so far.
@@ -95,11 +95,12 @@ impl Record {
         if self.outcome.status == Status::Lost {
             left.extend(self.groups.iter().map(|leader| Left {
                 group: leader.pid,
+                supervisor: self.supervisor,
                 members: vec![*leader],
             }));
         }
-        left.retain(Left::is_running);
-        left
+        let left = left.iter().map(Left::now);
+        left.filter(|left| !left.members.is_empty()).collect()
     }
 }
 

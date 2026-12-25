@@ -181,7 +181,7 @@ the usual output, and never with `--json`, `--raw` or `--full`.
 
 ```sh
 ash run --detach-after 1s -- sleep 2 || ash wait 13    # exit code 75, and then that of the command
-ash start api-srv -C api --wait-port 38471 -- python3 -m http.server 38471
+ash start api-srv -C api --wait-port 38471 -- python3 -m http.server 38471 --bind 127.0.0.1
 ash log api-srv --tail 30
 ash status                                             # all jobs
 ash stop api-srv

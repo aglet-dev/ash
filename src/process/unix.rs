@@ -176,23 +176,24 @@ pub fn end_groups(leaders: &[Identity], grace: Duration) {
         |leader: &Identity| start_time(leader.pid).is_some_and(|time| time != leader.start_time);
     std::thread::scope(|scope| {
         for leader in leaders.iter().filter(|leader| !is_reused(leader)) {
-            scope.spawn(|| end(leader.pid as i32, grace));
+            scope.spawn(|| end_group(leader.pid, grace));
         }
     });
 }
 
-/// Ends a group that was left alone some time ago. Its number is still its own
-/// if one of its processes is one of those that are known. Returns whether that
-/// was so.
-pub fn end_known_group(group: u32, known: &[Identity], grace: Duration) -> bool {
-    let is_own = members(group).iter().any(|member| known.contains(member));
-    if is_own {
-        end(group as i32, grace);
-    }
-    is_own
+/// Whether the process is a descendant of this supervisor. That has begun a
+/// session, whose number is that of the supervisor. The system gives the number
+/// to no other process before the last member has ended.
+pub fn is_from(process: Identity, supervisor: Identity) -> bool {
+    // SAFETY: takes numbers only.
+    let session = unsafe { libc::getsid(process.pid as i32) };
+    let is_reused = start_time(supervisor.pid).is_some_and(|time| time != supervisor.start_time);
+    session == supervisor.pid as i32 && !is_reused
 }
 
-fn end(group: i32, grace: Duration) {
+/// Ends a group that belongs to a command of `ash` for sure.
+pub fn end_group(group: u32, grace: Duration) {
+    let group = group as i32;
     if !group_exists(group) {
         return;
     }
@@ -221,7 +222,7 @@ pub fn members(group: u32) -> Vec<Identity> {
         .collect()
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 fn group_pids(group: i32) -> Vec<u32> {
     let entries = std::fs::read_dir("/proc").into_iter().flatten().flatten();
     let pids = entries.filter_map(|entry| entry.file_name().to_str()?.parse().ok());
@@ -246,7 +247,7 @@ pub fn is_running(identity: Identity) -> bool {
     start_time(identity.pid).is_some_and(|time| time == identity.start_time)
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 pub fn start_time(pid: u32) -> Option<u64> {
     let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
     // The name of the program is in parentheses and can hold anything.
@@ -273,17 +274,26 @@ pub fn start_time(pid: u32) -> Option<u64> {
     Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
-pub fn start_time(pid: u32) -> Option<u64> {
-    // SAFETY: takes numbers only.
-    (unsafe { libc::kill(pid as i32, 0) } == 0).then_some(0)
-}
-
 /// A file that only its owner can read.
 pub fn private_file(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(true).mode(0o600);
     options.open(path)
+}
+
+/// Tells a folder from a later one with the same name. That can also get the
+/// number of the first one, but not its time.
+pub type FolderId = (u64, u64, u64);
+
+pub fn folder_id(path: &Path) -> Option<FolderId> {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = path.metadata().ok()?;
+    // Not every file system knows it.
+    let created = metadata.created().ok();
+    let created = created.and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+    let created = created.map_or(0, |time| time.as_nanos() as u64);
+    Some((metadata.dev(), metadata.ino(), created))
 }
 
 /// Whether the path still leads to the open file.
@@ -400,7 +410,7 @@ pub fn keep_streams_private() {}
 /// A process whose parent has ended belongs to this one from now on, which can
 /// then take note of its end. Only Linux has this.
 pub fn adopt_orphans() {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "linux")]
     // SAFETY: takes numbers only.
     unsafe {
         libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1);
@@ -455,20 +465,20 @@ pub const STOP_ALL: i32 = libc::SIGTERM;
 pub const STOP_SOME: i32 = libc::SIGUSR1;
 
 /// From now on, these signals do not end this process. Each arrives as a byte
-/// with its number. To be called once.
-pub fn watch_signals(signals: &[i32]) -> io::Result<PipeReader> {
+/// with its number. To be called once. One that the caller has chosen to ignore,
+/// such as with `nohup`, stays ignored if `may_ignore` is set.
+pub fn watch_signals(signals: &[i32], may_ignore: bool) -> io::Result<PipeReader> {
     use std::os::fd::IntoRawFd;
 
     let (notes, to) = pipe()?;
     NOTES.store(OwnedFd::from(to).into_raw_fd(), Ordering::SeqCst);
     for signal in signals {
         // SAFETY: the handler only uses an atomic and `write`, which a handler
-        // may use. A signal that the caller has chosen to ignore, such as with
-        // `nohup`, stays ignored.
+        // may use.
         unsafe {
             let mut old: libc::sigaction = std::mem::zeroed();
             libc::sigaction(*signal, std::ptr::null(), &mut old);
-            if old.sa_sigaction == libc::SIG_IGN {
+            if may_ignore && old.sa_sigaction == libc::SIG_IGN {
                 continue;
             }
             let mut new: libc::sigaction = std::mem::zeroed();
@@ -491,13 +501,13 @@ extern "C" fn take_note(signal: i32) {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "redox"))]
+#[cfg(target_os = "linux")]
 unsafe fn error_number() -> *mut i32 {
     // SAFETY: always valid for the calling thread.
     unsafe { libc::__errno_location() }
 }
 
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+#[cfg(target_os = "macos")]
 unsafe fn error_number() -> *mut i32 {
     // SAFETY: always valid for the calling thread.
     unsafe { libc::__error() }

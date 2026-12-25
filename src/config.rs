@@ -101,9 +101,7 @@ impl Config {
         let detach_after = Some(detach_after).filter(is_set);
         let timeout = match (given.timeout, detach_after) {
             (Some(timeout), _) => timeout,
-            (None, Some(_)) => {
-                from_env(&env, "ASH_JOB_TIMEOUT", DEFAULT_JOB_TIMEOUT, parse_duration)?
-            }
+            (None, Some(_)) => job_timeout(&env)?.unwrap_or_default(),
             (None, None) => from_env(&env, "ASH_TIMEOUT", DEFAULT_TIMEOUT, parse_duration)?,
         };
         Ok(Self {
@@ -138,6 +136,13 @@ fn from_env<T>(
 pub fn session_ttl(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Duration>, Error> {
     let parse = |text: &str| parse_switch(text).map(Some);
     from_env(env, "ASH_SESSION_TTL", None, parse)
+}
+
+/// How long a command may take that goes on in the background. `None` for no
+/// limit.
+pub fn job_timeout(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Duration>, Error> {
+    let timeout = from_env(env, "ASH_JOB_TIMEOUT", DEFAULT_JOB_TIMEOUT, parse_duration)?;
+    Ok(Some(timeout).filter(|timeout| !timeout.is_zero()))
 }
 
 /// Bytes that the values of a script may take.

@@ -494,6 +494,7 @@ fn a_process_with_a_used_number_is_left_alone() {
     let mut changed: Value = serde_json::from_slice(&text).unwrap();
     let member = &mut changed["left"][0]["members"][0]["start_time"];
     *member = (member.as_u64().unwrap() + 1).into();
+    changed["left"][0]["supervisor"]["pid"] = 1.into();
     std::fs::write(&record, changed.to_string()).unwrap();
     assert!(!workspace.run(&["status"]).out.contains("left:"));
     // `end` deletes the record, so another session has to have it as well.
