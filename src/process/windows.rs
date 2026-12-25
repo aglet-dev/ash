@@ -268,6 +268,9 @@ pub fn keep_streams_private() {
     }
 }
 
+/// Nothing to do: a job object knows its processes, whoever their parent is.
+pub fn adopt_orphans() {}
+
 /// `ash` has started the supervisor with a console of its own.
 pub fn detach_from_terminal() {
     if let Some(root) = std::env::var_os("SystemRoot") {

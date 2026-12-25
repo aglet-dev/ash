@@ -107,8 +107,8 @@ fn group_exists(group: i32) -> bool {
     answer == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
-/// Processes whose parents have ended belong to the supervisor on Linux. In a
-/// container, nobody else might ever collect them.
+/// Takes note of the end of processes that were adopted. In a container, nobody
+/// else might ever do so, and they would count as members of the group.
 fn collect_orphans(group: i32) {
     loop {
         // SAFETY: a zeroed structure is valid, and the call only writes to it.
@@ -178,7 +178,11 @@ pub fn end_group(identity: Identity) {
     }
     stop(group, Force::Ask);
     let start = std::time::Instant::now();
-    while group_exists(group) {
+    loop {
+        collect_orphans(group);
+        if !group_exists(group) {
+            return;
+        }
         if start.elapsed() > crate::supervisor::GRACE {
             stop(group, Force::Kill);
             return;
@@ -258,15 +262,24 @@ pub fn stderr_as_stdin() -> io::Result<Stdio> {
 /// Nothing to do: a child gets only what it is given.
 pub fn keep_streams_private() {}
 
-/// The supervisor outlives the terminal, and gets no signal from its keys.
-pub fn detach_from_terminal() {
-    // SAFETY: both take numbers only. The process has just started and leads no
-    // group, so the first one cannot fail.
+/// A process whose parent has ended belongs to this one from now on, which can
+/// then take note of its end. Only Linux has this.
+pub fn adopt_orphans() {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // SAFETY: takes numbers only.
     unsafe {
-        libc::setsid();
-        #[cfg(any(target_os = "linux", target_os = "android"))]
         libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1);
     }
+}
+
+/// The supervisor outlives the terminal, and gets no signal from its keys.
+pub fn detach_from_terminal() {
+    // SAFETY: takes nothing. The process has just started and leads no group, so
+    // it cannot fail.
+    unsafe {
+        libc::setsid();
+    }
+    adopt_orphans();
     // Keeps no file system busy.
     let _ = std::env::set_current_dir("/");
 }

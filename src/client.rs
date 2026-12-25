@@ -36,6 +36,7 @@ pub fn run(start: Start, takes_stdin: bool) -> Result<Finished, Error> {
     let cancel = encode(&Request::Cancel).map_err(failed)?;
 
     process::keep_streams_private();
+    process::adopt_orphans();
     let mut supervisor = spawn(takes_stdin).map_err(failed)?;
     let mut to = supervisor.stdin.take().expect("it is a pipe");
     let mut from = supervisor.stdout.take().expect("it is a pipe");

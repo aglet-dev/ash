@@ -15,8 +15,8 @@ mod sys;
 mod sys;
 
 pub use sys::{
-    Group, Waiter, detach_from_terminal, end_group, is_named_pipe, is_plain_script, is_running,
-    keep_streams_private, null_device, on_stop_signal, own_streams, pipe, private_file,
+    Group, Waiter, adopt_orphans, detach_from_terminal, end_group, is_named_pipe, is_plain_script,
+    is_running, keep_streams_private, null_device, on_stop_signal, own_streams, pipe, private_file,
     reset_stop_signals, signal_name, stderr_as_stdin, was_broken_pipe,
 };
 
