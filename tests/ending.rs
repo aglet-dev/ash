@@ -305,13 +305,18 @@ fn what_was_put_in_the_background_goes_on() {
     };
     let output = workspace.run(&["run", "--shell", text]);
     assert_eq!(output.exit, 0, "{output:?}");
+    let processes = workspace.noted("pids", 1);
+    if cfg!(windows) {
+        // It has inherited the output of `ash` next to its own.
+        assert!(!processes.iter().any(is_running));
+        return;
+    }
     assert!(
         output.out.contains("still run (process group "),
         "{}",
         output.out
     );
     assert!(output.took < Duration::from_secs(1), "{:?}", output.took);
-    let processes = workspace.noted("pids", 1);
     assert!(processes.iter().all(is_running));
     assert!(all_gone(&processes, Duration::from_secs(10)));
     assert_eq!(workspace.text("hold.log"), "holding\n");
