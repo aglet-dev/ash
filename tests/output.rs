@@ -238,7 +238,13 @@ fn ten_directories_share_one_limit() {
     let failed = failed.split("[project-7]").next().unwrap();
     assert!(failed.contains(ERROR), "{failed}");
     // It gets as much as if it were alone.
-    let alone = workspace.run(&["run", "-C", "project-6", "aid print log && aid cat < good"]);
+    let alone = workspace.run(&[
+        "run",
+        "--full",
+        "-C",
+        "project-6",
+        "aid print log && aid cat < good",
+    ]);
     let body = |text: &str| {
         text.split_once('\n')
             .unwrap()
@@ -259,7 +265,7 @@ fn ten_directories_share_one_limit() {
     for max in [100, 300, 700, 2000, 5000] {
         let max_total = max.to_string();
         let args = [
-            &["run", "--max-total-chars", &max_total].map(str::to_owned),
+            &["run", "--full", "--max-total-chars", &max_total].map(str::to_owned),
             &args[1..],
         ]
         .concat();

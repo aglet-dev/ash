@@ -15,7 +15,7 @@ use crate::capture::Mode;
 use crate::cleanup::end_left;
 use crate::client::{Connection, Leave, Takes};
 use crate::cmdline::Script;
-use crate::config::ROTATE_AT;
+use crate::config::{Overrides, ROTATE_AT};
 use crate::fold::clean;
 use crate::model::{Error, ErrorCode};
 use crate::process::{self, STOP_SOME};
@@ -42,6 +42,12 @@ pub struct Ready {
     /// A regular expression for a line of the output.
     pub pattern: Option<String>,
     pub timeout_ms: u64,
+}
+
+impl Ready {
+    pub fn has_condition(&self) -> bool {
+        self.port.is_some() || self.pattern.is_some()
+    }
 }
 
 pub struct NewJob {
@@ -102,6 +108,7 @@ pub fn start(new: NewJob, session: &Session) -> Result<Started, Error> {
             name: Some(new.name.clone()),
             place: new.place,
             script: new.script,
+            options: Overrides::default(),
             timeout_ms: None,
             capture: Mode::Merged,
             takes_stdin: false,
@@ -184,7 +191,7 @@ impl Watch {
         log: &Path,
         is_open: impl Fn() -> Result<bool, Error>,
     ) -> Result<Beginning, Error> {
-        let has_condition = self.ready.port.is_some() || self.pattern.is_some();
+        let has_condition = self.ready.has_condition();
         let limit = match has_condition {
             true => Duration::from_millis(self.ready.timeout_ms),
             false => FIRST_LOOK,

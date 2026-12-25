@@ -34,6 +34,11 @@ pub struct Target {
     pub timeout_ms: Option<u64>,
     /// Shown for a run that was not started by this call.
     pub command: Option<String>,
+    /// The run whose command this one repeats.
+    pub repeats: Option<u64>,
+    /// What has changed since the last time, to show in place of the output if
+    /// that is shorter.
+    pub changes: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +92,8 @@ impl Target {
             outcome,
             timeout_ms: job.timeout_ms,
             command: None,
+            repeats: None,
+            changes: None,
         }
     }
 
@@ -183,7 +190,10 @@ impl Target {
         let mut head = self.header() + "\n";
         if let Some(command) = &self.command {
             let command = ard::budget::elide_middle(command, MAX_NOTE).replace('\n', " ");
-            head += &format!("[ash] Command: {command}\n");
+            head += &match self.repeats {
+                Some(run) => format!("[ash] again #{run}: {command}\n"),
+                None => format!("[ash] Command: {command}\n"),
+            };
         }
         head
     }
@@ -193,27 +203,37 @@ impl Target {
         if self.is_open() {
             return self.render_open(max, true);
         }
-        let header = self.head();
-        let mut notes = String::new();
-        for note in self.notes() {
-            notes += &format!("[ash] {note}\n");
+        let notes = self.notes().into_iter();
+        let notes: String = notes.map(|note| format!("[ash] {note}\n")).collect();
+        let text = self.render_log(max, &notes)?;
+        if let Some(changes) = &self.changes {
+            let log = ash(&format!("log {}", self.run));
+            let report = self.head() + changes + &notes + &format!("[ash] full log: {log}\n");
+            if chars_of(&report) < chars_of(&text) {
+                return Ok(report);
+            }
         }
+        Ok(text)
+    }
+
+    fn render_log(&self, max: usize, notes: &str) -> io::Result<String> {
+        let header = self.head();
         let used = header.chars().count() + notes.chars().count();
         if used > max {
             return Ok(self.smallest(max));
         }
         let left = max - used;
         if let Some(body) = fold::whole(&self.log, left)? {
-            return Ok(header + &body.text + &notes);
+            return Ok(header + &body.text + notes);
         }
         // The hint is short, but how short depends on what is left out.
         let room = left.saturating_sub(self.hint(&WIDEST).chars().count() + 1);
         let body = fold::fold(&self.log, self.kind(), room)?;
         if !body.is_truncated {
-            return Ok(header + &body.text + &notes);
+            return Ok(header + &body.text + notes);
         }
         let hint = self.hint(&Hint::of(&body)) + "\n";
-        let text = header + &body.text + &notes + &hint;
+        let text = header + &body.text + notes + &hint;
         if text.chars().count() > max {
             return Ok(self.smallest(max));
         }

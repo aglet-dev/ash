@@ -4,6 +4,8 @@ use std::ffi::OsString;
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use crate::model::Error;
 
 pub const DEFAULT_MAX_CHARS: usize = 8000;
@@ -28,15 +30,38 @@ pub const DEFAULT_SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
 pub const LOG_LIMIT: u64 = 1 << 30;
 
 /// Values given on the command line, which win over the environment.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Overrides {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_chars: Option<NonZeroUsize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_total_chars: Option<NonZeroUsize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub concurrency: Option<NonZeroUsize>,
     /// Zero stands for never.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub detach_after: Option<Duration>,
     /// Zero stands for no limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout: Option<Duration>,
+}
+
+impl Overrides {
+    /// These, and those of `others` that are not given here.
+    pub fn or(self, others: Self) -> Self {
+        Self {
+            max_chars: self.max_chars.or(others.max_chars),
+            max_total_chars: self.max_total_chars.or(others.max_total_chars),
+            concurrency: self.concurrency.or(others.concurrency),
+            detach_after: self.detach_after.or(others.detach_after),
+            timeout: self.timeout.or(others.timeout),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +137,16 @@ fn from_env<T>(
 pub fn session_ttl(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Duration>, Error> {
     let parse = |text: &str| parse_switch(text).map(Some);
     from_env(env, "ASH_SESSION_TTL", None, parse)
+}
+
+/// Whether a command that fails again only shows what has changed, as
+/// `ASH_DIFF` says.
+pub fn compares(env: impl Fn(&str) -> Option<OsString>) -> Result<bool, Error> {
+    from_env(env, "ASH_DIFF", true, |text| match text {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err("expected on or off".to_owned()),
+    })
 }
 
 /// A duration, or `off`, which is the same as 0.

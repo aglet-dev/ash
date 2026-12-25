@@ -54,14 +54,16 @@ variables, and `ash @all -- git status` in all. Options come before the command,
   end, and the lines in between that look like errors, with what belongs to them. If no line
   looks like one, `ash` says so. The reason may then be in what is left out.
 - `[ash: lines 22-240 left out]` marks what is missing. `ash log 12:22-240` prints it.
+- If the same command has failed here before, only what has changed is shown: the failures that
+  are new or different, and one line for each of the others. `ash skills again` has an example.
+  `--full` shows the output as usual.
 - `--raw` prints everything as it came. With one target, there is nothing else on standard
   output, so it can go to a file or to another program.
 
 `exit=N` in the first line becomes `timeout`, `signal=SIGSEGV`, `spawn-error` (not found or
-not executable), `interrupted`, `stopped` (by `ash stop` or `ash
-end`), `output-limit` (more than 1 GB) or
-`lost`. With `--json`, it is
-`status`, and each result has `run`, `dir`, `exit_code`, `output`, `truncated` and `log`.
+not executable), `interrupted`, `stopped` (by `ash stop` or `ash end`), `output-limit` (more
+than 1 GB) or `lost`. With `--json`, it is `status`, and each result has `run`, `dir`,
+`exit_code`, `output`, `truncated` and `log`.
 
 ## Commands that take long
 

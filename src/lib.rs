@@ -14,6 +14,7 @@ pub mod process;
 pub mod program;
 pub mod protocol;
 pub mod record;
+pub mod rerun;
 pub mod session;
 pub mod supervisor;
 pub mod targets;

@@ -111,6 +111,34 @@ pub fn fold(log: &Path, kind: Kind, max: usize) -> io::Result<Body> {
     }
 }
 
+/// Every line, with whether it is recognised as an error. `None` for a log that
+/// is no text or longer than `max` bytes.
+pub fn judged_lines(log: &Path, max: u64) -> io::Result<Option<Vec<(String, bool)>>> {
+    let size = match open(log)? {
+        Some(file) => file.metadata()?.len(),
+        None => 0,
+    };
+    if size > max || is_binary(log)? {
+        return Ok(None);
+    }
+    let (mut lines, mut is_whole) = (Vec::new(), true);
+    each_line(log, |line| {
+        is_whole &= line.dropped_chars == 0;
+        lines.push((line.text.to_string(), is_error(&line.text)));
+        ControlFlow::Continue(())
+    })?;
+    Ok(is_whole.then_some(lines))
+}
+
+/// The line, without its end if it has more characters than `max`.
+pub fn cut(line: &str, max: usize) -> String {
+    let clipped = clip_line(line, max);
+    match clipped.truncated_chars {
+        0 => line.to_owned(),
+        cut => format!("{} [ash: {cut} characters left out]", clipped.text),
+    }
+}
+
 fn is_error(line: &str) -> bool {
     recognise::judge(line).rank == Rank::Error
 }

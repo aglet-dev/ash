@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use ash::cmdline::assignment;
-use ash::config::{parse_duration, parse_limit, parse_switch};
+use ash::config::{Overrides, parse_duration, parse_limit, parse_switch};
 use ash::jobs::Which;
 use ash::model::Error;
 use ash::session::{Id, is_name};
@@ -49,6 +49,9 @@ pub enum Subcommand {
         override_usage = "ash run [OPTIONS] -- PROGRAM [ARGUMENT]...\nash run [OPTIONS] 'COMMAND LINE'\nash run [OPTIONS] --shell 'TEXT'"
     )]
     Run(RunArgs),
+    /// Run a command again, in the same directory and with the same options
+    #[command(override_usage = "ash again [OPTIONS] [RUN]")]
+    Again(AgainArgs),
     /// Print the log of a run
     #[command(override_usage = "ash log [OPTIONS] [RUN][:START-END]")]
     Log(LogArgs),
@@ -101,6 +104,7 @@ impl Subcommand {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Run(_) => "run",
+            Self::Again(_) => "again",
             Self::Log(_) => "log",
             Self::Use(_) => "use",
             Self::Start(_) => "start",
@@ -168,6 +172,24 @@ pub struct RunArgs {
     #[arg(long, value_name = "TEXT", conflicts_with = "command")]
     pub shell: Option<OsString>,
 
+    #[command(flatten)]
+    pub how: HowArgs,
+}
+
+#[derive(clap::Args)]
+pub struct AgainArgs {
+    /// The number of a run or the name of a job [default: all runs of the latest
+    /// call]
+    #[arg(value_name = "RUN", value_parser = Id::parse)]
+    pub run: Option<Id>,
+
+    #[command(flatten)]
+    pub how: HowArgs,
+}
+
+/// How to run a command, and what to show of it.
+#[derive(clap::Args, Default, PartialEq)]
+pub struct HowArgs {
     /// Leave commands that still run after this time to go on in the background,
     /// or never with `off` [env: ASH_DETACH_AFTER] [default: 15s]
     #[arg(long, value_name = "DURATION", value_parser = parse_switch)]
@@ -196,6 +218,33 @@ pub struct RunArgs {
     /// Print the whole output as it came, with colours and without a limit
     #[arg(long, conflicts_with = "json")]
     pub raw: bool,
+
+    /// Show the output even if it is mostly that of the last time [env:
+    /// ASH_DIFF=off]
+    #[arg(long)]
+    pub full: bool,
+}
+
+impl HowArgs {
+    /// The limits that were given, with those that all commands share.
+    pub fn limits(&self, shared: &Overrides) -> Result<Overrides, Error> {
+        // What reads the input of `ash` cannot go on without it.
+        let detach_after = match (self.stdin, self.detach_after) {
+            (true, Some(time)) if !time.is_zero() => {
+                let message = "a command with --stdin cannot go on in the background";
+                return Err(Error::usage(message));
+            }
+            (true, _) => Some(Duration::ZERO),
+            (false, given) => given,
+        };
+        Ok(Overrides {
+            max_total_chars: self.max_total_chars,
+            concurrency: self.concurrency,
+            detach_after,
+            timeout: self.timeout,
+            ..shared.clone()
+        })
+    }
 }
 
 #[derive(clap::Args)]

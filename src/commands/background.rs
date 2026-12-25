@@ -3,13 +3,14 @@
 use std::io;
 
 use ash::background::{self, Beginning, NewJob, Ready, Stopped};
-use ash::config::{Config, DEFAULT_READY_WAIT, DEFAULT_WAIT, Overrides};
+use ash::config::{self, Config, DEFAULT_READY_WAIT, DEFAULT_WAIT, Overrides};
 use ash::fold::plural;
 use ash::jobs::{self, variable};
 use ash::model::{Envelope, Error, exit};
 use ash::output::{self, Budget, RunResult, Target};
 use ash::protocol::Status;
 use ash::record::Record;
+use ash::rerun;
 use ash::session::{Id, Session};
 use ash::supervisor::STOP_GRACE;
 use ash::targets::{self, Aim};
@@ -62,8 +63,7 @@ pub fn start(
         pattern: args.wait_pattern,
         timeout_ms: args.wait_timeout.unwrap_or(DEFAULT_READY_WAIT).as_millis() as u64,
     };
-    let has_condition = ready.port.is_some() || ready.pattern.is_some();
-    if args.wait_timeout.is_some() && !has_condition {
+    if args.wait_timeout.is_some() && !ready.has_condition() {
         let message = "--wait-timeout needs --wait-port or --wait-pattern";
         return Err(Error::usage(message));
     }
@@ -72,20 +72,32 @@ pub fn start(
     let session = context.session()?;
     let script = script(context, &session, &aims, &words, args.shell, call)?;
     let place = targets::resolve(&aims, &session.state()?, &context.current)?;
-    let started = background::start(
-        NewJob {
-            name,
-            place: place.into_iter().next().expect("there is one"),
-            script,
-            ready,
-        },
-        &session,
-    )?;
+    let job = NewJob {
+        name,
+        place: place.into_iter().next().expect("there is one"),
+        script,
+        ready,
+    };
+    begin(context, "start", &session, job, &config, |target| {
+        call.add_notes(std::slice::from_mut(target), &words);
+    })
+}
 
+/// Starts a job and prints how it has begun. `amend` adds what only the caller
+/// knows.
+pub fn begin(
+    context: &Context,
+    command: &'static str,
+    session: &Session,
+    job: NewJob,
+    config: &Config,
+    amend: impl FnOnce(&mut Target),
+) -> Result<Response, Error> {
+    let has_condition = job.ready.has_condition();
+    let started = background::start(job, session)?;
     let record = &started.record;
-    let mut targets = [Target::new(&record.job, record.now())];
-    call.add_notes(&mut targets, &words);
-    let [mut target] = targets;
+    let mut target = Target::new(&record.job, record.now());
+    amend(&mut target);
     let waited = output::duration(started.waited.as_millis() as u64);
     let pid = record.groups.first().map(|leader| leader.pid);
     let shown_pid = pid.map_or(String::new(), |pid| format!(" (pid {pid})"));
@@ -128,7 +140,7 @@ pub fn start(
     let envelope = Envelope {
         truncated,
         next,
-        ..Envelope::new("start", exit == 0, data)
+        ..Envelope::new(command, exit == 0, data)
     };
     Ok(Response::json(&envelope, exit))
 }
@@ -152,10 +164,13 @@ pub fn wait(context: &Context, args: WaitArgs) -> Result<Response, Error> {
     let records = background::find(&args.jobs, &session)?;
     let records = background::wait(records, limit, &session)?;
     let target = |record: &Record| Target::new(&record.job, record.now());
-    let call = jobs::Call {
+    let mut call = jobs::Call {
         targets: records.iter().map(target).collect(),
         signal: None,
     };
+    if config::compares(variable)? && !args.raw && !context.is_json {
+        rerun::compare_all(&mut call.targets, &session);
+    }
     show(context, "wait", &call, &config, args.raw)
 }
 

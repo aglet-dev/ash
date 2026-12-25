@@ -7,8 +7,8 @@ use std::collections::BTreeSet;
 
 use common::Workspace;
 
-const COMMANDS: [&str; 10] = [
-    "run", "log", "start", "wait", "stop", "use", "status", "bind", "unbind", "end",
+const COMMANDS: [&str; 11] = [
+    "run", "again", "log", "start", "wait", "stop", "use", "status", "bind", "unbind", "end",
 ];
 
 fn printed(args: &[&str]) -> String {
@@ -65,7 +65,7 @@ fn the_skill_of_the_program_leads_to_the_others() {
         assert!(skill.contains(&format!("\nash {command} ")), "{command}");
     }
     // It only has what this version can do.
-    for later in ["ash again", "ash eval"] {
+    for later in ["ash eval"] {
         for (name, skill) in skills() {
             assert!(!skill.contains(later), "{name}: {later}");
         }
@@ -293,7 +293,7 @@ fn a_command_that_does_not_exist_says_what_to_use() {
             "use: ash run -C a -- aid touch ran\n",
         ),
         (&["bg", "aid"], "use: ash start NAME -- aid\n"),
-        (&["rerun"], "'ash again' comes with a later version"),
+        (&["rerun", "3"], "use: ash again 3\n"),
         (&["daemon", "start", "x"], "use: ash start x\n"),
         (&["daemon", "logs", "3"], "use: ash log 3\n"),
         (&["daemon", "wait", "x"], "use: ash wait x\n"),
@@ -307,7 +307,7 @@ fn a_command_that_does_not_exist_says_what_to_use() {
         ),
         (&["rnu", "--", "aid"], "did you mean 'ash run'?"),
         (&["skills", "rnu"], "did you mean 'ash skills run'?"),
-        (&["skills", "xyz"], "there are skills for run, log, "),
+        (&["skills", "xyz"], "there are skills for run, again, log, "),
         (
             &["-c", "aid touch ran"],
             "it is not the Almquist shell\nuse: ash run --shell ",

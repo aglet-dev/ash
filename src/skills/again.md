@@ -1,0 +1,56 @@
+---
+name: ash-again
+description: Runs an earlier command again in the same directory and with the same options, with ash again. Use it after you have changed something and want to know whether the same build or test passes now, or to start a stopped job again under its name, instead of writing the whole command once more.
+---
+
+# ash again
+
+```sh
+ash again                  # the latest call, in all of its directories
+ash again 12               # the run with this number, in its one directory
+ash again 12 --full        # show the whole output, not only what has changed
+```
+
+- The command, the directory and the limits are those of that run. `--timeout`, `--detach-after`
+  and the other options below replace one of them, or say what to show.
+- Variables are those that the session or the name has now. If the name stands for another
+  directory by now, nothing runs, and the message has a command that names the directory.
+- A job of `ash start` starts in the background again, under the same name and with the same
+  condition for when it is ready. Stop it first if it still runs.
+- What it has read with `--stdin` is not kept, so give that again.
+
+`ash` cannot know whether a command may run twice. A test may, but look at the command first if
+it sends, deletes, publishes or migrates something. `ash status` lists the latest ones.
+
+## When it fails again
+
+```text
+[api] #14 /repo/api exit=101 (9.9s)
+[ash] again #12: cargo test
+[ash] same command as #12: 1 new, 2 unchanged, 1 not seen this time; 320 lines
+new:
+---- parse_header stdout ----
+thread 'parse_header' panicked at src/a.rs:40:5:
+assertion `left == right` failed
+unchanged since #12, first line of each:
+  test read_block ... FAILED
+  test write_block ... FAILED
+not seen this time (fixed, or not reached):
+  test open_file ... FAILED
+[ash] full log: ash log 14
+```
+
+A command that fails again only shows what is different, if that is shorter. It does not matter
+whether you use `ash again` or write the same command again.
+
+- `new` has every failure that is new or that says something else, such as another value.
+  Line numbers, times and the order do not count.
+- `unchanged` names the others. `ash log 14` shows them with all details.
+- `not seen this time` is no proof: a build that breaks off early reaches fewer tests.
+- The first line, the exit code and the numbers are always there. Zero new failures with exit
+  code 101 is still a failure.
+- `--full` shows the output as usual, and `ASH_DIFF=off` does so for all commands.
+
+## Arguments and options
+
+{{options}}

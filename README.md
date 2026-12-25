@@ -28,6 +28,8 @@ test result: ok. 12 passed; 0 failed
 - **Long output costs little.** Of a failure, the lines that look like errors are shown with
   what belongs to them, wherever they are. The whole output stays in a log, so nothing has to
   run twice.
+- **What repeats is not repeated.** If the same command fails again, only the failures that are
+  new or different are shown, and one line for each of the others.
 - **Nothing hangs, and nothing is lost.** Commands have no input. One that takes longer than 15
   seconds goes on in the background, and `ash wait` gets its result as if nothing had happened.
 - **Nothing is left.** When a command reaches its time limit, or when `ash` is interrupted or
@@ -35,14 +37,13 @@ test result: ok. 12 passed; 0 failed
 - **Command lines have one meaning.** `ash` reads `&&`, `|` and `>` by itself. What it does
   not know, it refuses instead of guessing.
 
-**Status: in development.** The third of six parts is done: running commands, sessions, and
-jobs in the background. Scripts follow. There is no release yet, and options may still change. [REQ.md](REQ.md) (in Chinese)
-has the whole plan.
+**Status: in development.** Four of six parts are done: running commands, sessions, jobs in the
+background, and commands that run again. Scripts follow. There is no release yet, and options may
+still change. [REQ.md](REQ.md) (in Chinese) has the whole plan.
 
 **The only supported platform is macOS on Apple silicon (arm64).** The others come later.
-It is
-developed on Linux, where it works too, but nobody promises that. The code for Windows is not
-up to date and does not build.
+It is developed on Linux, where it works too, but nobody promises that. The code for Windows is
+not up to date and does not build.
 
 It is the third tool of [aglet.dev](https://aglet.dev), after
 [ard](https://github.com/aglet-dev/ard) (read) and [aed](https://github.com/aglet-dev/aed)
@@ -83,8 +84,10 @@ Exit code 75 means that it still runs in the background: use the `ash wait`
 command that is printed, and do not start it again. Start servers with
 `ash start NAME --wait-port PORT -- PROGRAM`.
 
-Run `ash end` when the task is done. If lines are left out, read them with the `ash log` command that is printed,
-instead of running it again. Run `ash --help` once to learn the rest.
+After a fix, `ash again` runs the last command once more. If lines are left out,
+read them with the `ash log` command that is printed, instead of running it
+again. Run `ash end` when the task is done, and `ash --help` once to learn the
+rest.
 ````
 
 Or save the skill where the agent looks for skills, so that it is only read when it is
@@ -129,6 +132,7 @@ backslash before a letter stays, so that `.\build.cmd` works.
 | `--max-total-chars N` | Characters shown of all commands together, 24000 by default |
 | `--stdin` | Let the command read the input of `ash` |
 | `--session ID` | Use this session |
+| `--full` | Show the output even if it is mostly that of the last time |
 | `--raw` | Print the output as it came |
 | `--json` | One JSON object |
 
@@ -142,9 +146,34 @@ backslash before a letter stays, so that `.\build.cmd` works.
 | 128 + N | Ended by signal N |
 
 These variables take the place of options: `ASH_SESSION`, `ASH_DETACH_AFTER`,
-`ASH_JOB_TIMEOUT`, `ASH_CONCURRENCY`, `ASH_MAX_CHARS` and `ASH_MAX_TOTAL_CHARS`. With
-`--detach-after off`, the time limit is 110 seconds or `ASH_TIMEOUT`, so that `ash` is faster
-than the 120 seconds of many hosts.
+`ASH_JOB_TIMEOUT`, `ASH_CONCURRENCY`, `ASH_MAX_CHARS`, `ASH_MAX_TOTAL_CHARS` and `ASH_DIFF`,
+which is `on` or `off`. With `--detach-after off`, the time limit is 110 seconds or
+`ASH_TIMEOUT`, so that `ash` is faster than the 120 seconds of many hosts.
+
+## Once more
+
+```sh
+ash again              # the latest call, in all of its directories
+ash again 12           # run 12, in its one directory
+ash again --full       # with the whole output
+```
+
+`ash again` takes the command, the directory and the limits of an earlier run. Variables are
+those that the session or the name of the directory has now. Whether a command may run twice,
+only you can know.
+
+If a command fails that has failed before in the same directory, its output is compared with
+that of the last time:
+
+```text
+[ash] same command as #12: 1 new, 2 unchanged, 1 not seen this time; 320 lines
+```
+
+New is every failure that says something else than before. Only line numbers, times, addresses,
+numbers of threads, temporary paths and the order do not count. A failure that is missing may be
+fixed, or a build may have broken off before it, so `ash` does not call it fixed. Each report
+stands for itself: it names all failures that are left. It is only used if it is shorter than
+the usual output, and never with `--json`, `--raw` or `--full`.
 
 ## In the background
 

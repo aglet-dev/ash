@@ -78,7 +78,7 @@ pub fn for_unknown(name: &str, rest: &[OsString], cli: &Command) -> Option<Strin
         "kill" => (unknown(), ash(&["stop"], rest)),
         "exec" => (unknown(), ash(&["run"], rest)),
         "bg" => (unknown(), ash(&["start", "NAME", "--"], rest)),
-        "again" | "rerun" => (later("'ash again'"), "ash run -- PROGRAM".to_owned()),
+        "rerun" | "repeat" | "retry" => (unknown(), ash(&["again"], rest)),
         "eval" => (
             later("'ash eval'"),
             "ash run -C DIR -C DIR -- PROGRAM".to_owned(),

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::background::Ready;
 use crate::capture::Mode;
 use crate::cmdline::Script;
+use crate::config::Overrides;
 use crate::process::{self, Identity};
 use crate::targets::Place;
 use crate::text::Text;
@@ -58,6 +59,9 @@ pub struct Job {
     pub name: Option<String>,
     pub place: Place,
     pub script: Script,
+    /// The limits that were given on the command line, for `ash again`.
+    #[serde(default, skip_serializing_if = "Overrides::is_empty")]
+    pub options: Overrides,
     /// Counts from the start of the command, not from that of the call.
     pub timeout_ms: Option<u64>,
     pub capture: Mode,

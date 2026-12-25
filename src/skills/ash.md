@@ -27,6 +27,7 @@ The first line has the number of the run, the whole path and the result. The exi
 
 ```sh
 ash run -C api -- cargo test       # run a command, here or in other directories
+ash again                          # the last command once more, as after a fix
 ash log 12:22-240                  # lines 22 to 240 of what run 12 has printed
 ash log 12 --tail 50               # its last 50 lines
 ash wait 12                        # the result of a command that went to the background
@@ -53,6 +54,8 @@ ash end                            # the task is done: end and delete everything
   is cut for you, around the lines that look like errors.
 - Do not run a command again to see more of its output. The whole output is in the log: use
   the `ash log` command that is printed.
+- A command that fails again shows only the failures that are new or different, and one line for
+  each of the others. `--full` shows everything.
 - For anything only a shell can do, such as `$VAR`, `*.rs` or `for`, use `--shell '...'`.
 - A command that takes more than 15 seconds goes on in the background. `ash` then returns with
   exit code 75 and prints the `ash wait` command that gets the result. Nothing is lost, so never
@@ -61,8 +64,9 @@ ash end                            # the task is done: end and delete everything
 - Commands have no input, so one that asks a question does not hang.
 
 Exit codes: that of the command; with several directories, the first that is not 0, in the
-order of the command line; 75 still running in the background; 124 the time limit; 125 `ash` itself, and then nothing was run, or
-the log was too long; 126 not executable; 127 not found; 128 + N ended by signal N.
+order of the command line; 75 still running in the background; 124 the time limit; 125 `ash`
+itself, and then nothing was run, or the log was too long; 126 not executable; 127 not found;
+128 + N ended by signal N.
 
 The only supported platform is macOS on Apple silicon.
 

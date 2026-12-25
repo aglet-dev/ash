@@ -130,6 +130,15 @@ impl Script {
         words.next().unwrap_or(program).into_owned()
     }
 
+    /// The arguments with which `ash run` runs it.
+    pub fn words(&self) -> Vec<String> {
+        let mut commands = self.steps.iter().flat_map(|step| &step.commands);
+        match commands.any(|command| command.shell.is_some()) {
+            true => vec!["--shell".to_owned(), self.source()],
+            false => vec![self.source()],
+        }
+    }
+
     /// The command as it was given.
     pub fn source(&self) -> String {
         let mut source = String::new();

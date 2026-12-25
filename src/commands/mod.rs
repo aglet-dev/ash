@@ -1,6 +1,7 @@
 //! The commands of `ash`, one after the other: from their options to what is
 //! printed.
 
+pub mod again;
 pub mod background;
 pub mod log;
 pub mod run;
@@ -70,7 +71,7 @@ impl Response {
             return Self::json(&Envelope::failure(command, error), exit::FAILURE);
         }
         let nothing = match command {
-            Some("run" | "start") if error.code != ErrorCode::Io => "nothing was run: ",
+            Some("run" | "start" | "again") if error.code != ErrorCode::Io => "nothing was run: ",
             _ => "",
         };
         Self {

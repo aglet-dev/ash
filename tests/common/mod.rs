@@ -102,6 +102,7 @@ impl Workspace {
             "ASH_SESSION_TTL",
             "ASH_DETACH_AFTER",
             "ASH_JOB_TIMEOUT",
+            "ASH_DIFF",
         ] {
             command.env_remove(name);
         }
@@ -187,6 +188,7 @@ pub fn job(workspace: &Workspace, run: u64, line: &str, capture: Mode) -> Job {
         name: None,
         place: Place::new(workspace.path("a")),
         script: Script::parse(&line).unwrap(),
+        options: Default::default(),
         timeout_ms: Some(20_000),
         capture,
         takes_stdin: false,

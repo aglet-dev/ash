@@ -75,6 +75,7 @@ fn execute(cli: Cli, given: Option<Given>, args: &[OsString], called_at: Instant
             let call = hints::Call::new(args, given);
             commands::run::run(&context, args_of_run, &call, called_at)
         }
+        Subcommand::Again(args) => commands::again::again(&context, args, called_at),
         Subcommand::Log(args) => commands::log::log(&context, args),
         Subcommand::Use(args) => commands::session::choose(&context, args),
         Subcommand::Start(args_of_start) => {

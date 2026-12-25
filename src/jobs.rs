@@ -7,7 +7,7 @@ use std::time::Instant;
 use crate::capture::Mode;
 use crate::client::{Connection, Leave, Takes};
 use crate::cmdline::Script;
-use crate::config::{self, Config};
+use crate::config::{self, Config, Overrides};
 use crate::fold::{self, Keep};
 use crate::model::{Error, ErrorCode};
 use crate::output::{RUNNING_LINES, Target};
@@ -21,6 +21,8 @@ pub struct Run {
     pub places: Vec<Place>,
     pub script: Script,
     pub takes_stdin: bool,
+    /// The limits that were given on the command line.
+    pub options: Overrides,
     /// When `ash` was called, from which the time counts until it leaves.
     pub called_at: Instant,
 }
@@ -51,6 +53,7 @@ pub fn run(
         name: None,
         place,
         script: run.script.clone(),
+        options: run.options.clone(),
         timeout_ms: config.timeout.map(|timeout| timeout.as_millis() as u64),
         capture: Mode::Merged,
         takes_stdin: run.takes_stdin,

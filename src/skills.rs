@@ -10,9 +10,10 @@ use serde::Serialize;
 use crate::Cli;
 
 /// The skill of the program comes first.
-const SKILLS: [(&str, &str); 11] = [
+const SKILLS: [(&str, &str); 12] = [
     ("ash", include_str!("skills/ash.md")),
     ("run", include_str!("skills/run.md")),
+    ("again", include_str!("skills/again.md")),
     ("log", include_str!("skills/log.md")),
     ("start", include_str!("skills/start.md")),
     ("wait", include_str!("skills/wait.md")),

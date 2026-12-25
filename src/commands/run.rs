@@ -1,23 +1,24 @@
-//! `ash run`
+//! `ash run`, and what it shares with commands like it
 
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use ash::cmdline::Script;
-use ash::config::{Config, Overrides};
+use ash::config::{self, Config};
 use ash::jobs::{self, variable};
 use ash::model::{Envelope, Error, ErrorCode};
 use ash::output::{self, Budget, Target};
 use ash::protocol::Status;
-use ash::session::Session;
+use ash::rerun;
+use ash::session::{Session, State};
 use ash::targets::{self, Aim};
 use ash::text::Text;
 
 use super::{Context, Response};
-use crate::cli::RunArgs;
+use crate::cli::{HowArgs, RunArgs};
 use crate::hints;
 
 pub fn run(
@@ -26,43 +27,54 @@ pub fn run(
     call: &hints::Call,
     called_at: Instant,
 ) -> Result<Response, Error> {
-    // What reads the input of `ash` cannot go on without it.
-    let detach_after = match (args.stdin, args.detach_after) {
-        (true, Some(time)) if !time.is_zero() => {
-            let message = "a command with --stdin cannot go on in the background";
-            return Err(Error::usage(message));
-        }
-        (true, _) => Some(Duration::ZERO),
-        (false, given) => given,
-    };
-    let config = Config::resolve(
-        &Overrides {
-            max_total_chars: args.max_total_chars,
-            concurrency: args.concurrency,
-            detach_after,
-            timeout: args.timeout,
-            ..context.limits.clone()
-        },
-        variable,
-    )?;
+    let options = args.how.limits(&context.limits)?;
     let words: Vec<Text> = args.command.into_iter().map(Text).collect();
     let aims = args.targets.aims;
     let session = context.session()?;
     let script = script(context, &session, &aims, &words, args.shell, call)?;
     let state = session.state()?;
     let places = targets::resolve(&aims, &state, &context.current)?;
-    if args.stdin && places.len() > 1 {
-        return Err(Error::usage("--stdin works with one directory only"));
-    }
     let request = jobs::Run {
         places,
         script,
-        takes_stdin: args.stdin,
+        takes_stdin: args.how.stdin,
+        options,
         called_at,
     };
-    let mut result = jobs::run(request, &session, &state, &config)?;
-    call.add_notes(&mut result.targets, &words);
-    show(context, "run", &result, &config, args.raw)
+    execute(
+        context,
+        "run",
+        (&session, &state),
+        request,
+        &args.how,
+        |targets| {
+            call.add_notes(targets, &words);
+        },
+    )
+}
+
+/// Runs a command and prints what has come of it. `amend` adds what only the
+/// caller knows.
+pub fn execute(
+    context: &Context,
+    command: &'static str,
+    (session, state): (&Session, &State),
+    request: jobs::Run,
+    how: &HowArgs,
+    amend: impl FnOnce(&mut [Target]),
+) -> Result<Response, Error> {
+    let config = Config::resolve(&request.options, variable)?;
+    // An invalid variable is reported before anything runs.
+    let compares = config::compares(variable)? && !how.full;
+    if how.stdin && request.places.len() > 1 {
+        return Err(Error::usage("--stdin works with one directory only"));
+    }
+    let mut result = jobs::run(request, session, state, &config)?;
+    if compares && !how.raw && !context.is_json {
+        rerun::compare_all(&mut result.targets, session);
+    }
+    amend(&mut result.targets);
+    show(context, command, &result, &config, how.raw)
 }
 
 /// Prints what has come of some commands, with their exit code.

@@ -39,6 +39,13 @@ fn main() {
             writeln!(out, "{text}").unwrap();
             exit(code.parse().unwrap());
         }
+        // Goes on for as long as the file is there, and fails then
+        ["wait-or-fail", file, code] => {
+            while std::fs::exists(file).unwrap() {
+                sleep("5");
+            }
+            exit(code.parse().unwrap());
+        }
         ["cat"] => drop(io::copy(&mut io::stdin(), &mut out)),
         ["upper"] => {
             let mut text = String::new();
