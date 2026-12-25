@@ -244,3 +244,53 @@ fn a_mistake_that_no_shell_would_take() {
         );
     }
 }
+
+/// Criterion 4: what this version of `sh` does with the same text. `ash` differs
+/// in backslashes before letters and in the exit code of a pipeline.
+#[cfg(unix)]
+#[test]
+fn a_real_shell_does_the_same() {
+    let lines = [
+        "aid out x | aid upper | aid cat",
+        "aid fail 1 && aid out b || aid out c",
+        "aid out a || aid out b && aid out c",
+        "aid fail 2; aid out b\naid out a && aid fail 3",
+        "aid out a | aid upper && aid out b | aid upper; aid fail 4",
+        "X=1 Y='2 3' aid env Y && aid env X",
+        "aid cat < in | aid upper > f",
+        "aid err x 2>&1 | aid upper",
+        "aid args 'a b' \"c d\" e\\ f '' \"\\$x\" \\* a#b {} x\\\ny",
+        "aid err x > f 2>&1",
+        "aid err x 2>&1 > f",
+        "aid out x 2> f > /dev/stderr",
+        "aid out x > g > f; aid out y >> f; aid err z 2>> f",
+        "X=* aid env X",
+        "aid cat < missing || aid out no",
+        "aid out x > no/such/f && aid out no",
+    ];
+    let workspace = Workspace::new();
+    for line in lines {
+        let mut results = Vec::new();
+        for option in ["--stdin", "--shell"] {
+            for file in ["f", "g"] {
+                let _ = std::fs::remove_file(workspace.path(&format!("a/{file}")));
+            }
+            workspace.put("a/in", "from a file\n");
+            let output = workspace.run(&["run", "--raw", "-C", "a", option, line]);
+            let file = |name| std::fs::read(workspace.path(name)).ok();
+            // The message of a shell about a file that it cannot open is its own.
+            let is_message = |text: &&str| text.contains("missing") || text.contains("no/such");
+            let shown = output.out.lines().filter(|text| !is_message(text));
+            let shown: Vec<String> = shown.map(str::to_owned).collect();
+            // Any failure to open a file is 1 for `ash`, and 2 for some shells.
+            let is_opened = !is_message(&line);
+            let exit = if is_opened {
+                output.exit
+            } else {
+                output.exit.min(1)
+            };
+            results.push((exit, shown, file("a/f"), file("a/g")));
+        }
+        assert_eq!(results[0], results[1], "{line}");
+    }
+}
