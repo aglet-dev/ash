@@ -164,6 +164,27 @@ impl TargetArgs {
     }
 }
 
+/// The directory of a command that has only one.
+#[derive(clap::Args)]
+pub struct TargetArg {
+    /// Run in this directory [default: the one that `ash use` has chosen, or
+    /// else the current one]
+    #[arg(short = 'C', value_name = "DIR")]
+    dir: Option<PathBuf>,
+
+    /// Run in the directory with this name
+    #[arg(short = 's', value_name = "NAME", value_parser = parse_slot, conflicts_with = "dir")]
+    slot: Option<String>,
+}
+
+impl TargetArg {
+    /// None or one.
+    pub fn aims(self) -> Vec<Aim> {
+        let slot = self.slot.map(Aim::Slot);
+        self.dir.map(Aim::Dir).or(slot).into_iter().collect()
+    }
+}
+
 #[derive(clap::Args)]
 pub struct RunArgs {
     /// The command: a program and its arguments after `--`, or a whole command
@@ -263,14 +284,8 @@ pub struct EvalArgs {
     #[arg(short = 'f', value_name = "FILE", conflicts_with = "code")]
     pub file: Option<PathBuf>,
 
-    /// Run commands in this directory if they name no other [default: the one
-    /// that `ash use` has chosen, or else the current one]
-    #[arg(short = 'C', value_name = "DIR")]
-    pub dir: Option<PathBuf>,
-
-    /// The same for the directory with this name
-    #[arg(short = 's', value_name = "NAME", value_parser = parse_slot, conflicts_with = "dir")]
-    pub slot: Option<String>,
+    #[command(flatten)]
+    pub target: TargetArg,
 
     /// End the script after this time, with all of its commands, and never with
     /// 0 [env: ASH_TIMEOUT] [default: 110s]
@@ -296,14 +311,8 @@ pub struct StartArgs {
     #[arg(value_name = "COMMAND")]
     pub command: Vec<OsString>,
 
-    /// Run in this directory [default: the one that `ash use` has chosen, or
-    /// else the current one]
-    #[arg(short = 'C', value_name = "DIR")]
-    pub dir: Option<PathBuf>,
-
-    /// Run in the directory with this name
-    #[arg(short = 's', value_name = "SLOT", value_parser = parse_slot, conflicts_with = "dir")]
-    pub slot: Option<String>,
+    #[command(flatten)]
+    pub target: TargetArg,
 
     /// Let the shell of the system run this text
     #[arg(long, value_name = "TEXT", conflicts_with = "command")]

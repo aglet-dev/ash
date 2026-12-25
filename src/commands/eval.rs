@@ -11,7 +11,7 @@ use ash::fold::{cut, plural};
 use ash::jobs::variable;
 use ash::model::{Envelope, Error};
 use ash::session::Session;
-use ash::targets::{self, Aim};
+use ash::targets;
 use ash::text::ash;
 use serde::Serialize;
 use serde_json::value::RawValue;
@@ -53,9 +53,7 @@ pub fn eval(context: &Context, args: EvalArgs, called_at: Instant) -> Result<Res
     let memory = config::script_memory(variable)?;
     let (code, name) = source(args.code, args.file.as_deref(), context)?;
     let session = context.session()?;
-    let slot = args.slot.map(Aim::Slot);
-    let aims: Vec<Aim> = args.dir.map(Aim::Dir).or(slot).into_iter().collect();
-    let place = targets::resolve(&aims, &session.state()?, &context.current)?;
+    let place = targets::resolve(&args.target.aims(), &session.state()?, &context.current)?;
     let script = Script {
         code,
         name,

@@ -13,7 +13,7 @@ use ash::record::Record;
 use ash::rerun;
 use ash::session::{Id, Session};
 use ash::supervisor::STOP_GRACE;
-use ash::targets::{self, Aim};
+use ash::targets;
 use ash::text::{Text, ash};
 use serde::Serialize;
 
@@ -67,8 +67,7 @@ pub fn start(
         let message = "--wait-timeout needs --wait-port or --wait-pattern";
         return Err(Error::usage(message));
     }
-    let slot = args.slot.map(Aim::Slot);
-    let aims: Vec<Aim> = args.dir.map(Aim::Dir).or(slot).into_iter().collect();
+    let aims = args.target.aims();
     let session = context.session()?;
     let script = script(context, &session, &aims, &words, args.shell, call)?;
     let place = targets::resolve(&aims, &session.state()?, &context.current)?;
