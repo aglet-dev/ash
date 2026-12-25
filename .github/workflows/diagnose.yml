@@ -1,0 +1,24 @@
+name: Diagnose
+on:
+  push:
+    branches: [diagnose-fork]
+permissions:
+  contents: read
+jobs:
+  diagnose:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+          fetch-depth: 0
+      - run: |
+          cargo build --locked --bin ash
+          cp target/debug/ash "$RUNNER_TEMP/ash-new"
+          git checkout -q adf6f64
+          git submodule update -q
+          cargo build --locked --bin ash
+          cp target/debug/ash "$RUNNER_TEMP/ash-old"
+          git checkout -q "$GITHUB_SHA"
+      - run: NEW="$RUNNER_TEMP/ash-new" OLD="$RUNNER_TEMP/ash-old" bash diag.sh
