@@ -55,7 +55,7 @@ fn commands_wait_for_their_turn() {
     // Each notes when it starts and when it ends.
     let code = r"
 const runs = Array.from({ length: 10 }, (_, n) =>
-  ash.run(`aid note times start && aid sleep 60 && aid note times end`));
+  ash.run(`aid note times start && aid sleep 300 && aid note times end`));
 return (await Promise.all(runs)).map(r => r.code);
 ";
     for (options, limit) in [(&[][..], 4), (&["-j", "2"], 2)] {
