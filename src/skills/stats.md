@@ -17,7 +17,7 @@ today:   12 calls, 230.1 KB printed, 14.0 KB shown (93% less)
 7 days:  96 calls, 1.2 MB printed, 120.4 KB shown (89% less)
 30 days: 412 calls, 3.1 MB printed, 402.7 KB shown (87% less)
 by command
-  log:   31 calls, 0.0 KB printed, 60.2 KB shown (more)
+  log:   31 calls, 0.0 KB printed, 60.2 KB shown
   run:   381 calls, 3.1 MB printed, 342.5 KB shown (88% less)
 [ash] only these numbers are kept, on this machine: /home/me/.local/state/ash/stats; ASH_STATS=off stops it
 ```
