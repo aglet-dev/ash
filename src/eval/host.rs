@@ -26,6 +26,7 @@ use crate::model::{Error, ErrorCode};
 use crate::output::Target;
 use crate::protocol::Status;
 use crate::record::Record;
+use crate::results;
 use crate::secrets::Secrets;
 use crate::session::{Id, Session};
 use crate::supervisor::STOP_GRACE;
@@ -36,6 +37,8 @@ use crate::text::Text;
 const MAX_STREAM: u64 = 1 << 20;
 /// Bytes of the log of a command that has not failed.
 const MAX_LOOKED_THROUGH: u64 = 16 << 20;
+/// Reasons that a script gets of one command.
+const MAX_REASONS: usize = 100;
 /// The supervisors need no longer to end everything.
 const LAST_WAIT: Duration = Duration::from_secs(5);
 
@@ -207,6 +210,8 @@ struct RunValue {
     errors: Vec<Found>,
     /// How many more there are.
     more_errors: usize,
+    /// Why tests of Gradle and Maven have failed, if only a result file says it.
+    reasons: Vec<ReasonValue>,
     status: Status,
     signal: Option<String>,
     duration_ms: u64,
@@ -219,6 +224,16 @@ struct RunValue {
     log_path: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     notes: Vec<String>,
+}
+
+/// `text` has all of it, line by line.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReasonValue {
+    test: String,
+    /// `None` if the log does not name the test.
+    log_line: Option<usize>,
+    text: String,
 }
 
 /// What `ash.start`, `ash.stop` and `ash.status` return.
@@ -855,8 +870,15 @@ fn run_value(target: &Target, place: &Place, mode: Mode) -> RunValue {
     } else {
         errors::find(&target.log, place.dir.as_path()).unwrap_or_default()
     };
+    let reasons = results::load(&target.log).into_iter().take(MAX_REASONS);
+    let reasons = reasons.map(|reason| ReasonValue {
+        text: reason.lines().join("\n"),
+        test: reason.test,
+        log_line: Some(reason.line).filter(|line| *line > 0),
+    });
     RunValue {
         errors,
+        reasons: reasons.collect(),
         more_errors,
         code: target.outcome.exit_code.filter(|_| !is_open),
         stdout,

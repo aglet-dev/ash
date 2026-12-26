@@ -50,6 +50,37 @@ fn tests(fails: impl Fn(usize) -> bool) -> String {
     text + "}\n"
 }
 
+const HOST: &str = "package com.example;
+public class Host {
+  public static int rate(int by) { return 10 / by; }
+}
+";
+const HOST_TEST_4: &str = "package com.example;
+import org.junit.Test;
+import static org.junit.Assert.*;
+public class HostTest {
+  @Test public void amount() { assertEquals(\"amount of MODULE\", 3, 4); }
+  @Test public void rate() { Host.rate(0); }
+  @Test public void holds() { assertTrue(false); }
+}
+";
+/// With everything that gives a test another name.
+const HOST_TEST_5: &str = "package com.example;
+import org.junit.jupiter.api.*;
+import org.junit.jupiter.params.*;
+import org.junit.jupiter.params.provider.*;
+import static org.junit.jupiter.api.Assertions.*;
+@DisplayName(\"The host > as a whole\")
+public class HostTest {
+  @Test void amount() { assertEquals(3, 4, \"amount of MODULE\"); }
+  @Test void rate() { Host.rate(0); }
+  @Test void holds() { fail(); }
+  @Test @DisplayName(\"a name for people\") void named() { fail(\"named in MODULE\"); }
+  @ParameterizedTest @ValueSource(ints = {7, 8}) void each(int n) { assertEquals(n, 0, \"each of MODULE\"); }
+  @Nested class Inner { @Test void deep() { fail(\"deep in MODULE\"); } }
+}
+";
+
 struct Project(Workspace);
 
 impl Project {
@@ -62,6 +93,33 @@ impl Project {
         workspace.put("build.gradle", BUILD);
         workspace.put("src/main/java/Calc.java", CALC);
         workspace.put("src/test/java/CalcTest.java", tests(|n| n % 2 == 0));
+        Self(workspace)
+    }
+
+    /// Two modules, each with its own tests of the same names.
+    fn with_modules() -> Self {
+        let workspace = Workspace::new();
+        fs::create_dir_all(workspace.path("gradle-home")).unwrap();
+        workspace.put(
+            "settings.gradle",
+            "rootProject.name = 'all'\ninclude 'x', 'y'\n",
+        );
+        workspace.put("build.gradle", "");
+        for module in ["x", "y"] {
+            for kind in ["main", "test"] {
+                let folder = format!("{module}/src/{kind}/java/com/example");
+                fs::create_dir_all(workspace.path(&folder)).unwrap();
+            }
+            workspace.put(&format!("{module}/build.gradle"), BUILD);
+            let main = format!("{module}/src/main/java/com/example/Host.java");
+            workspace.put(&main, HOST);
+            let test = format!("{module}/src/test/java/com/example/HostTest.java");
+            let text = match std::env::var_os("ASH_TEST_JUNIT4") {
+                Some(_) => HOST_TEST_4,
+                None => HOST_TEST_5,
+            };
+            workspace.put(&test, text.replace("MODULE", module));
+        }
         Self(workspace)
     }
 
@@ -139,7 +197,23 @@ fn builds_of_gradle_and_their_daemon() {
         ];
         let is_named = name.iter().any(|name| output.out.contains(name));
         assert_eq!(is_named, n % 2 == 0, "{n}");
+        // What was expected only stands in the result file.
+        let reasons = [
+            format!(
+                "[ash: result file] expected: <{}> but was: <{}>\n",
+                n + 2,
+                n + 1
+            ),
+            format!(
+                "[ash: result file] expected:<{}> but was:<{}>\n",
+                n + 2,
+                n + 1
+            ),
+        ];
+        let has_reason = reasons.iter().any(|reason| output.out.contains(reason));
+        assert_eq!(has_reason, n % 2 == 0, "{n}");
     }
+    assert!(!output.out.contains("does not say why"));
     assert!(output.out.contains("in a session of its own: java (pgid "));
     let daemons = project.daemons();
     assert_eq!(daemons.len(), 1);
@@ -157,6 +231,7 @@ fn builds_of_gradle_and_their_daemon() {
     let (new, rest) = output.out.split_once("unchanged since #1").unwrap();
     let (_, gone) = rest.split_once("not seen this time").unwrap();
     assert!(new.contains(&format!("{failing}5")) && !new.contains(&format!("{failing}4")));
+    assert!(new.contains("[ash: result file] expected"));
     assert!(gone.contains(&format!("{failing}4")));
     // The daemon is not that of this run.
     assert!(!output.out.contains("in a session of its own"));
@@ -178,6 +253,10 @@ fn builds_of_gradle_and_their_daemon() {
     let output = project.ash(&["wait", "4", "--timeout", "3m"]);
     assert_eq!(output.exit, 1);
     assert!(output.out.contains("30 tests completed, 15 failed"));
+    assert_eq!(
+        output.out.matches("[ash: result file] expected").count(),
+        15
+    );
     project
         .0
         .put("src/test/java/CalcTest.java", tests(|_| false));
@@ -201,4 +280,84 @@ fn builds_of_gradle_and_their_daemon() {
     assert!(!project.ash(&["status"]).out.contains("left:"));
     project.ash(&["end"]);
     assert!(daemons.iter().copied().all(is_running));
+}
+
+#[test]
+#[ignore = "needs gradle, a JDK and the network"]
+fn reasons_of_several_modules() {
+    let project = Project::with_modules();
+    let is_junit5 = std::env::var_os("ASH_TEST_JUNIT4").is_none();
+    let run = |args: &[&str]| {
+        let start = ["run", "--detach-after", "off", "--timeout", "5m"];
+        let output = project.ash(&[&start, args].concat());
+        assert_eq!(output.exit, 1);
+        assert!(!output.out.contains("does not say why"));
+        output.out
+    };
+    let mark = "[ash: result file] ";
+    let expected = |module: &str| {
+        let mut lines = vec![
+            format!("{mark}amount of {module}"),
+            format!("{mark}/ by zero\n  | at com.example.Host.rate(Host.java:3)\n"),
+        ];
+        if is_junit5 {
+            lines.extend([
+                format!("{mark}named in {module}\n"),
+                format!("{mark}each of {module} ==> expected: <7> but was: <0>\n"),
+                format!("{mark}each of {module} ==> expected: <8> but was: <0>\n"),
+                format!("{mark}deep in {module}\n"),
+            ]);
+        }
+        lines
+    };
+    // Both at once, where each test of one module has a twin in the other
+    let out = run(&["--", "gradle", "test", "--continue"]);
+    let (x, y) = out.split_once("> Task :y:test").unwrap();
+    for (part, module) in [(x, "x"), (y, "y")] {
+        for line in expected(module) {
+            assert_eq!(part.matches(&line).count(), 1, "{line}");
+        }
+        assert_eq!(part.matches(mark).count(), expected(module).len());
+    }
+
+    // From another directory, and by a script
+    let dir = project.0.path("x");
+    let dir = dir.to_str().unwrap();
+    let out = run(&[
+        "-C",
+        "a",
+        "--",
+        "gradle",
+        "-q",
+        "-p",
+        dir,
+        "test",
+        "--rerun-tasks",
+    ]);
+    // Now Gradle does not even name the tests.
+    let count = expected("x").len() + 1;
+    let title = format!("[ash: {count} failed tests that only the result files name]\n");
+    assert!(out.contains(&title));
+    assert!(out.contains("com.example.HostTest > holds"));
+    assert!(out.contains("amount of x") && out.contains("Host.java:3"));
+    let script = project.0.put(
+        "build.sh",
+        format!("cd {dir} && exec gradle cleanTest test\n"),
+    );
+    let out = run(&["-C", "a", "--", "sh", &script]);
+    assert!(expected("x").iter().all(|line| out.contains(line)));
+
+    // Gradle can print it all by itself.
+    let long = "test { testLogging { exceptionFormat 'full' } }\n";
+    project.0.put("x/build.gradle", BUILD.to_owned() + long);
+    let out = run(&["--", "gradle", ":x:test"]);
+    assert!(out.contains("amount of x") && !out.contains(mark));
+
+    // There are no result files.
+    let none = "test { reports { junitXml.required = false } }\n";
+    project.0.put("y/build.gradle", BUILD.to_owned() + none);
+    let output = project.ash(&["run", "gradle :y:cleanTest :y:test"]);
+    assert!(!output.out.contains(mark));
+    assert!(output.out.contains("[ash] the log does not say why "));
+    project.ash(&["end"]);
 }

@@ -62,7 +62,12 @@ jobs:
       - name: Try Gradle and its daemon
         run: |
           gradle --version
-          cargo test --release --locked --target "$TARGET" --test gradle -- --ignored --nocapture
+          cargo test --release --locked --target "$TARGET" --test gradle -- --ignored --nocapture --test-threads=1
+      - name: Try Maven
+        if: success() || failure()
+        run: |
+          mvn --version
+          cargo test --release --locked --target "$TARGET" --test maven -- --ignored --nocapture
       - name: Pack
         run: |
           version=$(cargo metadata --no-deps --locked --format-version 1 | jq -r '.packages[0].version')

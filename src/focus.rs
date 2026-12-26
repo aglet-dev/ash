@@ -14,6 +14,7 @@ use regex::Regex;
 use crate::condense::{Item, condense};
 use crate::failures::{self, Failed, Finder};
 use crate::fold::{self, Body, Chosen, MARK, MAX_LINE_CHARS, SUCCESS_LINES, plural};
+use crate::results::{Shown as Reasons, Text as Reason};
 
 /// Lines shown of the end of a failure whose errors are known.
 const LAST_LINES: usize = 10;
@@ -83,7 +84,8 @@ impl Whole {
     /// same are put together.
     pub fn of_success(&self, max: usize) -> Body {
         let items = condense(&self.lines);
-        let body = self.lay_out(&items, &self.rows(&items, max));
+        let none = Reasons::default();
+        let body = self.lay_out(&items, &self.rows(&items, max), &none);
         if length(&body.text) <= max {
             return body;
         }
@@ -94,7 +96,8 @@ impl Whole {
     fn lay_out_ends(&self, items: &[Item], max: usize, head: usize, max_tail: usize) -> Body {
         let mut room = max;
         for _ in 0..TRIES {
-            let body = self.lay_out(items, &self.ends(items, room, head, max_tail));
+            let ends = self.ends(items, room, head, max_tail);
+            let body = self.lay_out(items, &ends, &Reasons::default());
             let chars = length(&body.text);
             if chars <= max {
                 return body;
@@ -102,13 +105,13 @@ impl Whole {
             // There can be more than one mark.
             room = room.saturating_sub(chars - max);
         }
-        let mut body = self.lay_out(items, &[]);
+        let mut body = self.lay_out(items, &[], &Reasons::default());
         body.text.clear();
         body
     }
 
     /// What tells why a command has failed.
-    pub fn of_failure(&self, max: usize) -> Body {
+    pub fn of_failure(&self, max: usize, reasons: &Reasons) -> Body {
         let items = condense(&self.lines);
         let mut finder = Finder::default();
         for (index, line) in self.lines.iter().enumerate() {
@@ -132,11 +135,15 @@ impl Whole {
         });
         // Every name comes first. If not even they fit, a part of the room
         // still goes to the first reasons.
-        let names = list(&failed, &HashSet::new(), usize::MAX);
-        let for_names = match length(&names.text) <= max {
+        let names = list(&failed, &HashSet::new(), &Reasons::default(), usize::MAX);
+        let all_names = length(&names.text);
+        let for_names = match all_names <= max {
             true => max,
             false => max * 3 / 4,
         };
+        // Then the reasons that are not in the log. They leave some room for it.
+        let room = max.saturating_sub(all_names + LAST_LINES * 100);
+        let reasons = &reasons.fit(room.clamp(max / 8, max / 2));
         // What is left out below makes room for more errors.
         let mut room = match is_clear {
             true if text.len() < LONG => max * 4,
@@ -152,7 +159,7 @@ impl Whole {
                 true => self.relevant(candidate, &failed),
                 false => candidate.rows,
             };
-            let mut body = self.lay_out(&items, &rows);
+            let mut body = self.lay_out(&items, &rows, reasons);
             let shown = rows.iter().flat_map(|row| row.first..=row.last);
             let shown: HashSet<usize> = shown.map(|index| self.number(index)).collect();
             let missing: Vec<Failed> = failed
@@ -160,7 +167,7 @@ impl Whole {
                 .filter(|failed| !shown.contains(&failed.line))
                 .cloned()
                 .collect();
-            let names = list(&missing, &shown, for_names);
+            let names = list(&missing, &shown, reasons, for_names);
             let chars = length(&names.text) + length(&body.text);
             if chars <= max {
                 names.add_to(&mut body);
@@ -173,7 +180,7 @@ impl Whole {
             room = less.min(used * 19 / 20);
         }
         // Nothing but names, or the end.
-        let names = list(&failed, &HashSet::new(), max);
+        let names = list(&failed, &HashSet::new(), reasons, max);
         let left = max - length(&names.text);
         let mut body = self.lay_out_ends(&items, left, 0, LAST_LINES);
         names.add_to(&mut body);
@@ -447,7 +454,7 @@ impl Whole {
     }
 
     /// Prints the rows, with a mark for what is left out between them.
-    fn lay_out(&self, items: &[Item], rows: &[Row]) -> Body {
+    fn lay_out(&self, items: &[Item], rows: &[Row], reasons: &Reasons) -> Body {
         let mut body = Body {
             total_lines: self.number(self.lines.len()) - 1,
             error_lines: self.total_errors(),
@@ -468,7 +475,14 @@ impl Whole {
         let gaps = self.gaps(items, rows, &named);
         let is_marked = |gap: &&Gap| !matches!(gap.kind, GapKind::Empty | GapKind::Short);
         body.is_nearly_whole = gaps.iter().filter(is_marked).all(|gap| gap.is_harmless);
+        // The reason of the last test, until everything of it is printed.
+        let mut reason: Option<&Reason> = None;
         for (index, gap) in gaps.iter().enumerate() {
+            let next = rows.get(index).map(|row| self.number(row.first));
+            let is_over = |reason: &mut &Reason| next.is_none_or(|next| next > reason.end);
+            if let Some(reason) = reason.take_if(is_over) {
+                body.push_reason(reason);
+            }
             match gap.kind {
                 GapKind::Empty | GapKind::Counted => {}
                 GapKind::Short => {
@@ -490,6 +504,10 @@ impl Whole {
             let Some(row) = rows.get(index) else {
                 break;
             };
+            let mut lines = row.first..=row.last;
+            reason = lines
+                .find_map(|line| reasons.of(self.number(line)))
+                .or(reason);
             body.text += &row.text;
             body.is_truncated |= row.is_cut;
             if let Some(alike) = &items[row.item].alike {
@@ -611,20 +629,25 @@ pub struct Names {
     /// Those for which there was no room, and the characters that they take.
     unlisted: usize,
     unlisted_chars: usize,
+    /// Characters of reasons from result files, and how many of these are whole.
+    added: usize,
+    whole_reasons: usize,
 }
 
 impl Names {
     /// Puts them before everything else.
     pub fn add_to(self, body: &mut Body) {
         body.text = self.text + &body.text;
+        body.added += self.added;
+        body.whole_reasons += self.whole_reasons;
         body.unlisted = self.unlisted;
         body.unlisted_chars = self.unlisted_chars;
     }
 }
 
 /// As many tests as fit into `max` characters. `shown` only decides how to call
-/// them.
-pub fn list(failed: &[Failed], shown: &HashSet<usize>, max: usize) -> Names {
+/// them. A reason has to leave room for the names that follow.
+pub fn list(failed: &[Failed], shown: &HashSet<usize>, reasons: &Reasons, max: usize) -> Names {
     if failed.is_empty() {
         return Names::default();
     }
@@ -636,13 +659,24 @@ pub fn list(failed: &[Failed], shown: &HashSet<usize>, max: usize) -> Names {
     };
     let mut left = max.checked_sub(length(&names.text));
     let mut listed = 0;
-    for Failed { name, line, .. } in failed {
-        let row = format!("  {line}: {name}\n");
+    let row = |Failed { name, line, .. }: &Failed| format!("  {line}: {name}\n");
+    let rows: usize = failed.iter().map(|failed| length(&row(failed))).sum();
+    let mut for_reasons = left.map_or(0, |left| left.saturating_sub(rows));
+    for failed in failed {
+        let row = row(failed);
         left = left.and_then(|left| left.checked_sub(length(&row)));
         match left {
             Some(_) => {
                 listed += 1;
                 names.text += &row;
+                let reason = reasons.of(failed.line);
+                if let Some(reason) = reason.filter(|reason| reason.chars <= for_reasons) {
+                    names.text += &reason.text;
+                    names.added += reason.chars;
+                    names.whole_reasons += usize::from(!reason.is_cut);
+                    for_reasons -= reason.chars;
+                    left = left.map(|left| left - reason.chars);
+                }
             }
             None => {
                 names.unlisted += 1;

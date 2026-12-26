@@ -20,6 +20,7 @@ use serde::Deserialize;
 use crate::capture::{Part, open_log};
 use crate::failures::Finder;
 use crate::focus::{self, Whole};
+use crate::results::{Shown as Reasons, Text as ReasonText};
 use crate::secrets::Secrets;
 
 /// Of a longer line, the rest is only counted.
@@ -59,6 +60,13 @@ pub struct Body {
     pub unlisted: usize,
     /// Characters that it would take to list these too.
     pub unlisted_chars: usize,
+    /// Characters of the reasons from result files that are shown, which are not
+    /// in the log, and how many of them are whole.
+    pub added: usize,
+    pub whole_reasons: usize,
+    /// Those that are not, and the characters that all of them take.
+    pub reasons_left_out: usize,
+    pub reason_chars: usize,
     /// The first line of which only a part is shown, if a range was asked for.
     pub cut_line: Option<usize>,
     /// Why this is not what it should be, if choosing the lines has failed.
@@ -93,6 +101,23 @@ impl Body {
         self.is_truncated = true;
     }
 
+    /// Why a test has failed, from a result file.
+    pub fn push_reason(&mut self, reason: &ReasonText) {
+        self.text += &reason.text;
+        self.added += reason.chars;
+        self.whole_reasons += usize::from(!reason.is_cut);
+    }
+
+    /// Tests that have failed, but that the log does not name.
+    fn push_unnamed(&mut self, tests: Option<(String, Vec<ReasonText>)>) {
+        let Some((title, tests)) = tests else {
+            return;
+        };
+        self.text += &title;
+        self.added += title.chars().count();
+        tests.iter().for_each(|test| self.push_reason(test));
+    }
+
     /// The same for tests that have passed, with others between them.
     pub fn push_passed(&mut self, (start, end): (usize, usize), count: usize) {
         let tests = plural(count, "passed test");
@@ -110,12 +135,27 @@ pub enum Kind {
 
 /// The whole log, if it is text of at most `max` characters.
 pub fn whole(log: &Path, secrets: &Secrets, max: usize) -> io::Result<Option<Body>> {
+    whole_with(&Reasons::default(), log, secrets, max)
+}
+
+/// The same with the reasons of failed tests, if not even they are too much.
+fn whole_with(
+    reasons: &Reasons,
+    log: &Path,
+    secrets: &Secrets,
+    max: usize,
+) -> io::Result<Option<Body>> {
     if is_binary(log)? || first_line(log)? > 1 {
         return Ok(None);
     }
+    let Some(mut left) = max.checked_sub(reasons.chars) else {
+        return Ok(None);
+    };
     let mut body = Body::default();
-    let mut left = max;
+    let (first, reasons) = reasons.clone().split();
+    body.push_unnamed(first);
     let mut is_whole = true;
+    let mut open = None;
     each_line(log, secrets, |number, line| {
         let chars = line.text.chars().count() + 1;
         if chars > left || line.dropped_chars > 0 {
@@ -127,6 +167,10 @@ pub fn whole(log: &Path, secrets: &Secrets, max: usize) -> io::Result<Option<Bod
         body.error_lines += usize::from(is_error(&line.text));
         body.text += &line.text;
         body.text.push('\n');
+        open = reasons.of(number).or(open);
+        if let Some(reason) = open.take_if(|reason| reason.end <= number) {
+            body.push_reason(reason);
+        }
         ControlFlow::Continue(())
     })?;
     body.error_lines_shown = body.error_lines;
@@ -142,9 +186,10 @@ pub fn fold(
     max: usize,
     hint: impl Fn(&Body) -> usize,
 ) -> io::Result<Body> {
-    let whole = whole(log, secrets, max)?;
+    let reasons = Reasons::load(log, secrets);
+    let whole = whole_with(&reasons, log, secrets, max)?;
     if let Some(body) = &whole
-        && body.text.chars().count() <= SHORT
+        && body.text.chars().count() - body.added <= SHORT
     {
         return Ok(whole.unwrap_or_default());
     }
@@ -162,7 +207,7 @@ pub fn fold(
             ..Body::default()
         });
     }
-    let folded = guarded(|| focused(log, secrets, kind, max, &hint));
+    let folded = guarded(|| focused(&reasons, log, secrets, kind, max, &hint));
     better(folded, whole, log, secrets, max, hint)
 }
 
@@ -180,12 +225,12 @@ fn better(
         (Ok(body), Some(whole)) => {
             // What says less than the command must be shorter, and what may be
             // missed must save a good part.
-            let all = whole.text.chars().count();
+            let all = whole.text.chars().count() - whole.added;
             let most = match body.is_nearly_whole {
                 true => all * 9 / 10,
                 false => all * 3 / 4,
             };
-            let chars = body.text.chars().count() + hint(&body);
+            let chars = body.text.chars().count() - body.added + hint(&body);
             Ok(if chars <= most { body } else { whole })
         }
         (Ok(body), None) => Ok(body),
@@ -233,16 +278,46 @@ fn guarded(fold: impl FnOnce() -> io::Result<Body>) -> Result<Body, String> {
 
 /// What matters of a log, with room for a hint in at most `max` characters.
 fn focused(
+    reasons: &Reasons,
     log: &Path,
     secrets: &Secrets,
     kind: Kind,
     max: usize,
     hint: &impl Fn(&Body) -> usize,
 ) -> io::Result<Body> {
-    let fold = |room: usize| match read_whole(log, secrets)? {
+    let fold = |room: usize, reasons: &Reasons| match read_whole(log, secrets)? {
         Some(whole) if kind == Kind::Success => Ok(whole.of_success(room)),
-        Some(whole) => Ok(whole.of_failure(room)),
-        None => piecewise(log, secrets, kind, room),
+        Some(whole) => Ok(whole.of_failure(room, reasons)),
+        None => piecewise(reasons, log, secrets, kind, room),
+    };
+    let fold = |room: usize| {
+        let (unnamed, named) = reasons.clone().split();
+        if kind == Kind::Success {
+            return fold(room, &named);
+        }
+        let mut body = Body::default();
+        let count = unnamed.as_ref().map_or(0, |(_, tests)| tests.len());
+        if count > 0 {
+            let max = if named.count() > 0 {
+                room / 4
+            } else {
+                room / 2
+            };
+            body.push_unnamed(reasons.unnamed().fit(max).split().0);
+        }
+        let rest = fold(room - body.text.chars().count(), &named)?;
+        let whole_reasons = body.whole_reasons + rest.whole_reasons;
+        let reasons_left_out = reasons.count().saturating_sub(whole_reasons);
+        io::Result::Ok(Body {
+            text: body.text + &rest.text,
+            added: body.added + rest.added,
+            whole_reasons,
+            reasons_left_out,
+            reason_chars: reasons.chars,
+            failed_tests: rest.failed_tests + count,
+            is_truncated: rest.is_truncated || reasons_left_out > 0,
+            ..rest
+        })
     };
     // How long the hint is depends on what is left out.
     let widest = Body {
@@ -250,6 +325,8 @@ fn focused(
         error_lines_shown: 88_888_888,
         unlisted: usize::from(kind == Kind::Failure) * 99_999,
         unlisted_chars: 9_999_999,
+        reasons_left_out: reasons.count() * 10,
+        reason_chars: 9_999_999,
         gaps: vec![(99_999_999, 199_999_999)],
         is_truncated: true,
         ..Body::default()
@@ -258,6 +335,7 @@ fn focused(
     // Most often, no test is missing in the list.
     let usual = Body {
         unlisted: 0,
+        reasons_left_out: 0,
         ..widest.clone()
     };
     let body = fold(max.saturating_sub(hint(&usual)))?;
@@ -299,7 +377,13 @@ fn read_whole(log: &Path, secrets: &Secrets) -> io::Result<Option<Whole>> {
 }
 
 /// The same without holding the log in memory.
-fn piecewise(log: &Path, secrets: &Secrets, kind: Kind, max: usize) -> io::Result<Body> {
+fn piecewise(
+    reasons: &Reasons,
+    log: &Path,
+    secrets: &Secrets,
+    kind: Kind,
+    max: usize,
+) -> io::Result<Body> {
     if kind == Kind::Success {
         let mut body = ends(log, secrets, max, 0, SUCCESS_LINES)?;
         // The other way round, a script may have swallowed a failure.
@@ -315,7 +399,7 @@ fn piecewise(log: &Path, secrets: &Secrets, kind: Kind, max: usize) -> io::Resul
     })?;
     let failed = finder.finish();
     // Their details may be shown as well, but nobody knows before.
-    let names = focus::list(&failed, &Default::default(), max * 3 / 4);
+    let names = focus::list(&failed, &Default::default(), reasons, max * 3 / 4);
     let room = max - names.text.chars().count();
     let mut body = match digest(log, secrets, room) {
         Some(body) if body.error_lines > 0 => body,

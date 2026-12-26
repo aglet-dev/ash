@@ -23,11 +23,12 @@ pub struct Failed {
     pub line: usize,
     /// Whether that follows the line.
     pub has_details: bool,
+    pub runner: Runner,
 }
 
 /// Who has printed a line. Two forms of the same one can name the same test.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Runner {
+pub enum Runner {
     Cargo,
     Nextest,
     Pytest,
@@ -405,6 +406,7 @@ impl Finder {
                 name: crate::fold::cut(found.name.trim_end_matches(':'), MAX_NAME),
                 line: found.line,
                 has_details: found.place == Place::Detail,
+                runner: found.runner,
             })
             .collect();
         failed.sort_by_key(|failed| failed.line);

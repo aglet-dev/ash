@@ -7,12 +7,13 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::{self, PipeReader, PipeWriter, Read};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use std::{env, thread};
 
 use crate::capture::{self, Capture, Writers};
@@ -27,6 +28,7 @@ use crate::protocol::{
     Detached, Job, Left, Masked, Outcome, Reply, Request, Start, State, Status, receive, send,
 };
 use crate::record::{Record, stop_file};
+use crate::results;
 use crate::session::{LOCK, first_run, now_ms};
 use crate::targets::Variables;
 use crate::text::Text;
@@ -338,7 +340,20 @@ fn run(index: usize, job: &Job, fail_fast: bool, shared: &Mutex<Shared>) {
             }
             outcome
         }
-        None => execute(index, job, &log, shared, sender, events),
+        None => {
+            let started_at = SystemTime::now();
+            let mut outcome = execute(index, job, &log, shared, sender, events);
+            let has_failed = outcome.exit_code != Some(0) || !outcome.masked_failures.is_empty();
+            if outcome.status == Status::Exited && has_failed {
+                // The next command may overwrite the files. Whatever goes wrong
+                // here, the result of this one stands.
+                let collect = AssertUnwindSafe(|| results::collect(&log, started_at));
+                outcome
+                    .notes
+                    .extend(panic::catch_unwind(collect).ok().flatten());
+            }
+            outcome
+        }
     };
     // One that somebody has stopped tells nothing about the others.
     let has_failed = !outcome.is_ok()

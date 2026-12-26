@@ -22,6 +22,7 @@ pub mod program;
 pub mod protocol;
 pub mod record;
 pub mod rerun;
+pub mod results;
 pub mod secrets;
 pub mod session;
 pub mod stats;

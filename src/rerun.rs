@@ -18,6 +18,7 @@ use crate::model::{Error, ErrorCode};
 use crate::output::{Standing, Target};
 use crate::protocol::{Job, Status};
 use crate::record::Record;
+use crate::results::Shown as Reasons;
 use crate::secrets::Secrets;
 use crate::session::{Id, Position, Session, State};
 use crate::targets::{Origin, Place, directory};
@@ -339,14 +340,21 @@ impl Log {
     /// `None` if the log is too long, no text, or without a line that is
     /// recognised as an error.
     fn read(path: &Path, secrets: &Secrets, dir: &str) -> io::Result<Option<Self>> {
-        let Some(lines) = fold::judged_lines(path, secrets, MAX_LOG_BYTES)? else {
+        let Some(mut lines) = fold::judged_lines(path, secrets, MAX_LOG_BYTES)? else {
             return Ok(None);
         };
+        let total = lines.len();
+        // Another value may only stand in a result file.
+        for reason in Reasons::load(path, secrets).iter().rev() {
+            let more = reason.text.lines().map(|line| (line.to_owned(), false));
+            let end = reason.end.min(lines.len());
+            lines.splice(end..end, more);
+        }
         let mut log = Self {
             failures: Vec::new(),
             others: Vec::new(),
             seen: HashSet::new(),
-            total: lines.len(),
+            total,
         };
         let (mut part, mut has_gap, mut context) = (Part::Other, false, 0);
         for (text, is_error) in lines {

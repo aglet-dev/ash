@@ -468,6 +468,15 @@ impl Target {
             let max = max.next_multiple_of(1000);
             text += &format!("Not listed: {tests}, see {log} --max-chars {max}. ");
         }
+        if body.reasons_left_out > 0 {
+            let reasons = plural(body.reasons_left_out, "reason");
+            // They get half of the room at most.
+            let max = (chars_of(&body.text) * 3 / 2 + body.reason_chars).max(body.reason_chars * 2);
+            let max = (max + 1000).next_multiple_of(1000);
+            text += &format!(
+                "Cut or left out: {reasons} from result files, see {log} --max-chars {max}. "
+            );
+        }
         text += &match body.gap() {
             Some((start, end)) => format!("Full log: {log}:{start}-{end}"),
             None => format!("Full log: {log} --raw"),
@@ -747,6 +756,9 @@ pub struct RunResult {
     pub failed_tests: usize,
     #[serde(skip_serializing_if = "is_zero")]
     pub failed_tests_unlisted: usize,
+    /// Reasons from result files that `output` does not have as a whole.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub reasons_left_out: usize,
     pub log: String,
     /// Where `ash log RUN:N-` goes on with a command that still runs, and how
     /// long that has printed nothing.
@@ -829,6 +841,7 @@ pub fn json(
         error_lines_shown: body.error_lines_shown,
         failed_tests: body.failed_tests,
         failed_tests_unlisted: body.unlisted,
+        reasons_left_out: body.reasons_left_out,
         log: target.log.to_string_lossy().into_owned(),
         masked_failures: target.outcome.masked_failures.clone(),
         notes: target.notes_in_json(&body),
