@@ -10,8 +10,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
-use serde_json::Value;
-
 struct Machine {
     root: PathBuf,
 }
@@ -342,6 +340,7 @@ fn nothing_ends_because_nobody_has_asked_for_long() {
 #[test]
 fn what_ran_before_the_machine_went_down_is_lost() {
     use ash::process::Identity;
+    use serde_json::Value;
 
     let machine = Machine::new();
     machine.call(&["start", ".", "-", "aid out x"]);
