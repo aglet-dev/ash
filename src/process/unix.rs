@@ -481,7 +481,8 @@ pub fn is_same_file(file: &File, path: &Path) -> bool {
 pub fn is_hung_up(pipe: &File) -> bool {
     let mut poll = libc::pollfd {
         fd: pipe.as_raw_fd(),
-        events: 0,
+        // macOS only looks at a pipe if something is asked for.
+        events: libc::POLLIN,
         revents: 0,
     };
     // SAFETY: the call reads and writes one structure.

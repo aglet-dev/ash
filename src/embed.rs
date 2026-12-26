@@ -490,8 +490,12 @@ impl Host {
         })
     }
 
-    /// Every run that has a record, the latest first.
+    /// Every run that has a record, the latest first. If the process that wanted
+    /// to start one is dead by now, that run is here or never will be.
     pub fn runs(&self) -> Vec<Run> {
+        // A supervisor looks whether that process is alive and writes the record
+        // under this lock. Without a folder, nobody has got that far.
+        let _lock = self.session.exists().then(|| self.session.lock().ok());
         let records = self.session.records();
         records.map(|record| Run::of(&record)).collect()
     }

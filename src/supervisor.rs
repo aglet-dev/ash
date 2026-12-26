@@ -213,7 +213,7 @@ fn serve(start: &Start, mut from: File, to: File, signals: PipeReader) {
     };
     if start.is_alone && process::is_hung_up(&from) {
         // Whoever looks for the run after the death of its caller has to find it
-        // at once, or never.
+        // at once, or never. See `embed::Host::runs`.
         return;
     }
     let entry = |(job, files): (&Job, Files)| Entry {
