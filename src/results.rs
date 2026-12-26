@@ -150,6 +150,10 @@ static REPORTS_DIR: LazyLock<Regex> =
 /// How Gradle says it in short: the kind of the exception, and where the test is.
 static SHORT: LazyLock<Regex> =
     LazyLock::new(|| regex(r"^\s+(?P<kind>[\w.$]+) at (?P<place>[^\s:]+:\d+)$"));
+/// How it starts with `exceptionFormat 'full'`.
+static FULL: LazyLock<Regex> = LazyLock::new(|| regex(r"^\s+(?P<kind>[\w$]+(?:\.[\w$]+)+)(?::|$)"));
+static FRAME: LazyLock<Regex> =
+    LazyLock::new(|| regex(r"^\s+at \S.*(?P<place>\([^\s():]+:\d+\))$"));
 
 fn regex(pattern: &str) -> Regex {
     Regex::new(pattern).expect("the pattern is valid")
@@ -165,6 +169,8 @@ struct Test {
     /// The kind of the exception and its place, such as `(HostTest.java:5)`, if the
     /// log has them.
     short: Option<(String, String)>,
+    /// The same if the log has the whole exception, with every place in it.
+    full: Option<(String, Vec<String>)>,
     /// The lines up to the next test.
     said: Vec<String>,
 }
@@ -233,6 +239,7 @@ impl Sections {
                 runner: failed.runner,
                 short: short
                     .map(|found| (found["kind"].to_owned(), format!("({})", &found["place"]))),
+                full: whole_exception(&said),
                 said,
             }
         });
@@ -264,7 +271,7 @@ impl Sections {
                     }
                     _ => None,
                 };
-                match case {
+                match case.filter(|case| test.is_at(case)) {
                     Some(case) => reasons.extend(case.reason(test)),
                     None => missing += usize::from(!test.has_reason()),
                 }
@@ -278,8 +285,10 @@ impl Sections {
     /// With `-q`, Gradle does not even name them.
     fn add_unnamed(&self, named: &HashSet<usize>, files: &mut Files, reasons: &mut Vec<Reason>) {
         let mut names: HashMap<(&Path, &str), Vec<&str>> = HashMap::new();
+        let mut counts: HashMap<&Path, usize> = HashMap::new();
         for test in &self.tests {
             for dir in self.dirs_of(test) {
+                *counts.entry(dir).or_default() += 1;
                 for (class, name) in test.names() {
                     names.entry((dir, plain(name))).or_default().push(class);
                 }
@@ -287,6 +296,11 @@ impl Sections {
         }
         for dir in distinct(self.dirs.iter()) {
             files.read(dir);
+            // The name of a class for people is not in the file.
+            let count = counts.get(dir).copied().unwrap_or_default();
+            if count >= files.known[dir].cases.len() {
+                continue;
+            }
             let is_unnamed = |case: &&Case| {
                 let classes = names.get(&(dir, plain(&case.name)));
                 let mut classes = classes.into_iter().flatten();
@@ -331,21 +345,34 @@ impl Sections {
         if !whole.is_empty() {
             return (clone(whole), true);
         }
-        if test.short.is_none() {
+        if test.short.is_none() && test.full.is_none() {
             return Default::default();
         }
         // The class can have a name for people.
         let named = named.into_iter().map(|(_, case)| case);
-        let named: Vec<&Case> = named.filter(|case| test.is_where(case)).collect();
+        let named: Vec<&Case> = named.filter(|case| test.is_at(case)).collect();
         if !named.is_empty() {
             return (clone(named), true);
         }
         let cases = folders().flat_map(|folder| &folder.cases);
         (
-            clone(cases.filter(|case| test.is_where(case)).collect()),
+            clone(cases.filter(|case| test.is_at(case)).collect()),
             false,
         )
     }
+}
+
+/// The kind and the places of an exception that Gradle prints as a whole. Its
+/// lines are indented, unlike the title above what a test has printed.
+fn whole_exception(said: &[String]) -> Option<(String, Vec<String>)> {
+    let kind = FULL.captures(said.first()?)?["kind"].to_owned();
+    let lines = said.iter().take_while(|line| {
+        let is_cause = line.trim_start().starts_with("Caused by:");
+        !is_cause && (line.is_empty() || line.starts_with(char::is_whitespace))
+    });
+    let places = lines.filter_map(|line| Some(FRAME.captures(line)?["place"].to_owned()));
+    let places: Vec<String> = places.collect();
+    (!places.is_empty()).then_some((kind, places))
 }
 
 /// Each folder once.
@@ -433,6 +460,14 @@ impl Test {
         short.is_none_or(|(kind, place)| case.kind == *kind && case.stack.contains(place))
     }
 
+    /// The same, also if the log has the whole exception.
+    fn is_at(&self, case: &Case) -> bool {
+        let is_same = |(kind, places): &(String, Vec<String>)| {
+            case.kind == *kind && places.iter().all(|place| case.stack.contains(place))
+        };
+        self.is_where(case) && self.full.as_ref().is_none_or(is_same)
+    }
+
     /// Whether the log itself tells more than that the test has failed.
     fn has_reason(&self) -> bool {
         let mut own = self.said.iter().take(self.end - self.line);
@@ -502,6 +537,7 @@ impl Case {
             line: 0,
             end: 0,
             short: None,
+            full: None,
             said: Vec::new(),
         };
         let mut reason = self.reason(&nobody).unwrap_or_else(|| Reason {

@@ -241,6 +241,14 @@ fn nothing_is_said_twice() {
     assert!(output.out.contains("AssertionError: amount differs"));
     assert!(!output.out.contains("[ash: result file]"), "{}", output.out);
 
+    // The same for a class that has a name for people, as with JUnit 5
+    log = log.replace("HostTest > ", "The host > as a whole > ");
+    log = log.replace("at com.x.", "at app//com.x.");
+    project.0.put("a.log", &log);
+    let output = project.shell(&script);
+    assert!(output.out.contains("as a whole > list FAILED\n"));
+    assert!(!output.out.contains("[ash: "), "{}", output.out);
+
     // Maven
     let dir = project.0.path("m/target/surefire-reports");
     fs::create_dir_all(&dir).unwrap();
@@ -270,6 +278,39 @@ fn nothing_is_said_twice() {
     let count = output.out.matches("[ash: result file]").count();
     assert_eq!(count, 1, "{}", output.out);
     assert!(output.out.contains("[ash: result file] Expecting:\n"));
+}
+
+/// Two modules of Maven often have classes of the same name.
+#[test]
+fn modules_of_maven_are_told_apart() {
+    let project = Project::new();
+    let (mut script, mut log, mut end) = (String::new(), String::new(), String::new());
+    for (module, message) in [("x", "one"), ("y", "two")] {
+        let dir = project.0.path(module).join("target/surefire-reports");
+        fs::create_dir_all(&dir).unwrap();
+        let tests: [Test; 2] = [("amount", 5, message), ("list", 9, message)];
+        project.0.put(&format!("{module}.xml"), result_file(&tests));
+        script += &format!("cp {module}.xml {module}/target/surefire-reports/TEST-a.xml; ");
+        log += &format!("[INFO] --- surefire:3.5.2:test (default-test) @ {module} ---\n");
+        for (name, ..) in tests {
+            log +=
+                &format!("[ERROR] com.x.HostTest.{name} -- Time elapsed: 0.01 s <<< FAILURE!\n\n");
+        }
+        end += &format!(
+            "[ERROR] Failed to execute goal org.apache.maven.plugins:maven-surefire-plugin:3.5.2:test \
+             (default-test) on project {module}: There are test failures.\n[ERROR] \n[ERROR] See {} \
+             for the individual test results.\n",
+            dir.display()
+        );
+    }
+    project.0.put("m.log", log + &end);
+    let output = project.shell(&(script + "cat m.log"));
+    let (x, y) = output.out.split_once("@ y ---").unwrap();
+    for (part, own, other) in [(x, "one", "two"), (y, "two", "one")] {
+        let count = |text: &str| part.matches(&format!("] {text}\n")).count();
+        assert_eq!((count(own), count(other)), (2, 0), "{}", output.out);
+    }
+    assert!(!output.out.contains("only the result files name"));
 }
 
 /// Nobody can say which of them this one is.

@@ -211,6 +211,8 @@ pub struct Finder {
     /// Of forms in which a name stands for one test: which one it was.
     known: HashMap<(usize, String), usize>,
     is_jest: bool,
+    /// Of Maven, which runs tests of the same name in several.
+    module: String,
     /// The line from which on numbers count failures.
     numbered_from: Option<usize>,
     /// The file that Jest tells about.
@@ -237,6 +239,11 @@ impl Finder {
             self.numbered_from.get_or_insert(number);
         }
         self.is_jest |= JEST.is_match(line);
+        if let Some(goal) = line.strip_prefix("[INFO] --- ")
+            && let Some((_, module)) = goal.rsplit_once(" @ ")
+        {
+            module.clone_into(&mut self.module);
+        }
         if std::mem::replace(&mut self.in_list, line == "failures:")
             && let Some(name) = line.strip_prefix("    ").filter(|name| !name.is_empty())
         {
@@ -290,12 +297,16 @@ impl Finder {
                 Some((_, test)) => test.replace("::", "."),
                 None => name.clone(),
             },
+            Runner::Maven => format!("{} {name}", self.module),
             _ => name.clone(),
         };
         let nth = match form.again {
             Again::Other => self.count(index, &key),
             Again::Same | Again::Later => {
-                let whole = (index, name.clone());
+                let whole = match form.runner {
+                    Runner::Maven => (index, key.clone()),
+                    _ => (index, name.clone()),
+                };
                 match self.known.get(&whole) {
                     Some(nth) => *nth,
                     None => {
@@ -517,6 +528,15 @@ mod tests {
                  [ERROR] a.B.adds -- Time elapsed: 0.01 s <<< FAILURE!\n\
                  [ERROR] subs(a.B)  Time elapsed: 0.01 s  <<< ERROR!\n",
                 &[(2, "a.B.adds"), (3, "subs(a.B)")],
+            ),
+            (
+                "modules of maven, and a test that runs again",
+                "[INFO] --- surefire:3.5.2:test (default-test) @ x ---\n\
+                 [ERROR] a.B.adds -- Time elapsed: 0.01 s <<< FAILURE!\n\
+                 [ERROR] a.B.adds -- Time elapsed: 0.01 s <<< FAILURE!\n\
+                 [INFO] --- surefire:3.5.2:test (default-test) @ y ---\n\
+                 [ERROR] a.B.adds -- Time elapsed: 0.01 s <<< FAILURE!\n",
+                &[(2, "a.B.adds"), (5, "a.B.adds")],
             ),
             (
                 "go",
