@@ -23,7 +23,7 @@ use crate::config::{DEFAULT_SESSION_TTL, session_ttl, variable};
 use crate::model::{Error, ErrorCode};
 use crate::process::{self, FileId};
 use crate::protocol::{Job, Left};
-use crate::record::Record;
+use crate::record::{self, FORMAT, Record};
 use crate::targets::{Env, Origin, Place};
 use crate::text::{Text, ash};
 use crate::voice;
@@ -62,6 +62,9 @@ pub struct State {
     /// other sessions of the user go by it too when they clean up.
     #[serde(default = "default_ttl_ms")]
     pub ttl_ms: u64,
+    /// What a newer version keeps here. This one only hands it on.
+    #[serde(flatten)]
+    others: serde_json::Map<String, serde_json::Value>,
 }
 
 fn default_ttl_ms() -> u64 {
@@ -103,7 +106,7 @@ pub struct Expired {
 impl State {
     fn new(session_id: &str) -> Self {
         Self {
-            schema: 1,
+            schema: FORMAT,
             session_id: session_id.to_owned(),
             current: None,
             previous: None,
@@ -113,6 +116,7 @@ impl State {
             jobs: BTreeMap::new(),
             expired: None,
             ttl_ms: default_ttl_ms(),
+            others: serde_json::Map::new(),
         }
     }
 
@@ -428,6 +432,9 @@ impl Session {
             }
             Err(error) => return Err(self.failed(&error)),
         };
+        if record::is_newer(&bytes) {
+            return Err(self.newer(&path.display().to_string()));
+        }
         // Going on without it could run a command in another directory.
         serde_json::from_slice(&bytes).map_err(|error| {
             let message = match voice::is_own() {
@@ -440,6 +447,22 @@ impl Session {
             };
             Error::new(ErrorCode::Session, message)
         })
+    }
+
+    fn newer(&self, what: &str) -> Error {
+        let name = voice::name();
+        let message = format!("only a newer version of {name} can read {what}");
+        Error::new(ErrorCode::Session, message)
+    }
+
+    /// Whether only a newer version knows what is in this session.
+    pub(crate) fn is_newer(&self) -> bool {
+        fs::read(self.folder.join(STATE)).is_ok_and(|bytes| record::is_newer(&bytes))
+    }
+
+    /// The same for a run, which has a record then.
+    pub(crate) fn has_newer(&self, run: u64) -> bool {
+        fs::read(self.record(run)).is_ok_and(|bytes| record::is_newer(&bytes))
     }
 
     /// Changes the state while no other call can, and creates the session if
@@ -558,6 +581,14 @@ impl Session {
         Record::load(&self.record(run))
     }
 
+    /// The same, with an error if a newer version could read it.
+    pub fn known(&self, run: u64) -> Result<Option<Record>, Error> {
+        match self.load(run) {
+            None if self.has_newer(run) => Err(self.newer(&format!("the record of run {run}"))),
+            record => Ok(record),
+        }
+    }
+
     /// The run that somebody has asked for, or the latest.
     pub fn find(&self, id: Option<&Id>) -> Result<Record, Error> {
         let name = &self.id;
@@ -585,7 +616,7 @@ impl Session {
                 None => return missing(format!("session {name} has no runs yet")),
             },
         };
-        match (self.load(number), self.latest()) {
+        match (self.known(number)?, self.latest()) {
             (Some(record), _) => Ok(record),
             (None, None) => missing(format!("session {name} has no runs yet")),
             (None, Some(latest)) => missing(format!(
@@ -632,7 +663,7 @@ impl Session {
         }
         // A call that still waits for its command uses it.
         let is_waited_for = |record: Record| record.job.name.is_none() && record.is_open();
-        !self.records().any(is_waited_for)
+        !self.is_newer() && !self.records().any(is_waited_for)
     }
 }
 

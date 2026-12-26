@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "session_id": "main",
+  "current": null,
+  "previous": null,
+  "slots": {},
+  "next_run": 7,
+  "first_run": 1,
+  "jobs": {},
+  "expired": null,
+  "ttl_ms": 0
+}

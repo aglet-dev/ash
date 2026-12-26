@@ -1,0 +1,185 @@
+{
+  "schema": 1,
+  "job": {
+    "run": 12,
+    "call": 11,
+    "name": "api",
+    "place": {
+      "label": "api",
+      "slot": "api",
+      "origin": "slot",
+      "dir": "/repo/api",
+      "env": {
+        "files": [
+          "/repo/.env"
+        ],
+        "vars": {
+          "MODE": "dev"
+        }
+      },
+      "own_env": {
+        "files": [
+          "/repo/api/.env"
+        ],
+        "vars": {
+          "PORT": "1",
+          "RAW": [
+            97,
+            255
+          ]
+        }
+      }
+    },
+    "script": {
+      "steps": [
+        {
+          "link": "always",
+          "source": "A=1 sort < in 2>&1 | tee out",
+          "commands": [
+            {
+              "env": [
+                [
+                  "A",
+                  "1"
+                ]
+              ],
+              "argv": [
+                "sort"
+              ],
+              "redirects": [
+                {
+                  "read": "in"
+                },
+                {
+                  "copy": {
+                    "stream": "err",
+                    "to": "out"
+                  }
+                }
+              ]
+            },
+            {
+              "env": [],
+              "argv": [
+                "tee",
+                "out"
+              ]
+            }
+          ]
+        },
+        {
+          "link": "if_ok",
+          "source": "a &> b",
+          "commands": [
+            {
+              "env": [],
+              "argv": [
+                "a"
+              ],
+              "redirects": [
+                {
+                  "write": {
+                    "streams": [
+                      "out",
+                      "err"
+                    ],
+                    "path": "b",
+                    "append": false
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "link": "if_failed",
+          "source": "exit 3",
+          "commands": [
+            {
+              "env": [],
+              "argv": [],
+              "shell": "exit 3"
+            }
+          ]
+        }
+      ]
+    },
+    "options": {
+      "max_chars": 500,
+      "max_total_chars": 900,
+      "concurrency": 2,
+      "detach_after": {
+        "secs": 1,
+        "nanos": 500000000
+      },
+      "timeout": {
+        "secs": 60,
+        "nanos": 0
+      },
+      "fail_fast": true
+    },
+    "timeout_ms": 60000,
+    "capture": "split",
+    "takes_stdin": true,
+    "log": "/state/logs/12.log",
+    "record": "/state/runs/12.json",
+    "log_limit": {
+      "rotate": 52428800
+    },
+    "ready": {
+      "port": 8080,
+      "pattern": "^up$",
+      "http": "http://127.0.0.1:8080/health",
+      "timeout_ms": 30000
+    },
+    "tag": "request-12",
+    "inherited": [
+      "HOME",
+      "PATH"
+    ]
+  },
+  "started_at": 1798269277116,
+  "supervisor": {
+    "pid": 24071,
+    "start_time": 509803
+  },
+  "boot": "b1a93c46-ac90-4653-bbb8-2efd8c623734",
+  "status": "signaled",
+  "exit_code": 137,
+  "signal": "SIGKILL",
+  "duration_ms": 202,
+  "masked_failures": [
+    {
+      "command": "false",
+      "exit_code": 1
+    }
+  ],
+  "notes": [
+    "command not found: x"
+  ],
+  "left": [
+    {
+      "group": 24101,
+      "supervisor": {
+        "pid": 24071,
+        "start_time": 509803
+      },
+      "members": [
+        {
+          "pid": 24101,
+          "start_time": 509809
+        }
+      ],
+      "detached": {
+        "mark": "fe00.c2008.18f4bc613e3568c5:12",
+        "name": "sleep"
+      }
+    }
+  ],
+  "groups": [
+    {
+      "pid": 24098,
+      "start_time": 509808
+    }
+  ]
+}

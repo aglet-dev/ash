@@ -46,6 +46,14 @@
 //!   [`Host::open`] starts a process for that, at most every 10 minutes.
 //! - No variable `ASH_...` changes any of this.
 //!
+//! # Several versions
+//!
+//! An older and a newer version of the program can use the same folder at the same
+//! time, from the first one that is released with this. Each can ask about what
+//! the other has started, and stop it. If a newer one ever has to write something
+//! that would mislead an older one, that says so with [`ErrorCode::Session`] and
+//! leaves it alone.
+//!
 //! # What the caller has to see to
 //!
 //! - The folder has to be on a disk of this machine. In one that several machines
@@ -481,7 +489,8 @@ impl Host {
     }
 
     fn record(&self, number: u64) -> Result<Record, Error> {
-        self.session.load(number).ok_or_else(|| {
+        let record = self.voice.speaks(|| self.session.known(number))?;
+        record.ok_or_else(|| {
             let message = match self.session.latest() {
                 Some(latest) => format!("there is no run {number}; the latest is {latest}"),
                 None => format!("there is no run {number}, and no other"),
@@ -492,12 +501,18 @@ impl Host {
 
     /// Every run that has a record, the latest first. If the process that wanted
     /// to start one is dead by now, that run is here or never will be.
-    pub fn runs(&self) -> Vec<Run> {
-        // A supervisor looks whether that process is alive and writes the record
-        // under this lock. Without a folder, nobody has got that far.
-        let _lock = self.session.exists().then(|| self.session.lock().ok());
-        let records = self.session.records();
-        records.map(|record| Run::of(&record)).collect()
+    ///
+    /// Fails rather than leave one out that only a newer version can read.
+    pub fn runs(&self) -> Result<Vec<Run>, Error> {
+        let session = &self.session;
+        self.voice.speaks(|| {
+            // A supervisor looks whether that process is alive and writes the
+            // record under this lock. Without a folder, nobody has got that far.
+            let _lock = session.exists().then(|| session.lock()).transpose()?;
+            let records = session.runs().into_iter();
+            let records = records.filter_map(|run| session.known(run).transpose());
+            records.map(|record| Ok(Run::of(&record?))).collect()
+        })
     }
 
     /// Waits for the end of a run, or until the limit, and tells how it stands

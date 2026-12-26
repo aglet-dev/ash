@@ -108,7 +108,7 @@ fn call(state: &Path, args: &[&str]) -> Result<String, Error> {
             json(&host.printed(run, lines, MAX_CHARS)?)
         }
         ["stop", run] => row(&host.stop(number(run)?, Duration::from_secs(5))?),
-        ["list"] => host.runs().iter().map(row).collect(),
+        ["list"] => host.runs()?.iter().map(row).collect(),
         _ => return Err(Error::usage("unknown command")),
     })
 }

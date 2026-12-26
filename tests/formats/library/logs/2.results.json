@@ -1,0 +1,1 @@
+[{"test":"HostTest > amount","line":3,"end":4,"message":"expected:<3> but was:<4>","at":null,"causes":[{"text":"java.lang.ArithmeticException: / by zero","at":"com.x.Host.amount(Host.java:12)"}]}]

@@ -458,7 +458,8 @@ cargo test --test maven -- --ignored --nocapture
 The library alone, as another program has it:
 
 ```sh
-cargo test --no-default-features --lib --examples --test embed --test embed_threads
+cargo build --no-default-features --example remote      # which the tests run
+cargo test --no-default-features --lib --test embed --test embed_threads --test format
 ```
 
 A log is read with the code in `vendor/ard`, a submodule. After an update of it, run the tests

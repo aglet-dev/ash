@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "session_id": "sample",
+  "current": {
+    "cwd": "@WORK@/work",
+    "cwd_slot": null,
+    "env": {
+      "files": [
+        "@WORK@/work/.env"
+      ],
+      "vars": {
+        "MODE": "dev"
+      }
+    }
+  },
+  "previous": null,
+  "slots": {
+    "web": {
+      "dir": "@WORK@/web",
+      "env": {
+        "vars": {
+          "PORT": "1"
+        }
+      }
+    }
+  },
+  "next_run": 16,
+  "first_run": 1,
+  "jobs": {
+    "api": 10,
+    "web-sleep-91a3": 15,
+    "web2": 11,
+    "work-sleep-944d": 14
+  },
+  "expired": null,
+  "ttl_ms": 43200000
+}

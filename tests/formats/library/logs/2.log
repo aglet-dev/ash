@@ -1,0 +1,11 @@
+> Task :test FAILED
+
+HostTest > amount FAILED
+    java.lang.AssertionError at HostTest.java:5
+
+1 test completed, 1 failed
+
+* What went wrong:
+Execution failed for task ':test'.
+> There were failing tests. See the report at: file://@WORK@/work/build/reports/tests/test/index.html
+

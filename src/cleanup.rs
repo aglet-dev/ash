@@ -390,6 +390,9 @@ fn clear(folder: &Path) {
 }
 
 fn sweep(session: &Session) {
+    if session.is_newer() {
+        return;
+    }
     if session.is_expired(None) {
         let _ = replace_with_note(session, None);
     } else if session.is_note_older_than(KEPT)
@@ -419,9 +422,12 @@ fn sweep(session: &Session) {
         if age(&file).is_none_or(|age| age < KEPT) {
             continue;
         }
-        let record = run_of(&file).and_then(|run| session.load(run));
-        let is_needed = |record: Record| record.is_open() || !record.left().is_empty();
-        if !record.is_some_and(is_needed) {
+        let is_needed = |run: u64| match session.load(run) {
+            Some(record) => record.is_open() || !record.left().is_empty(),
+            // A newer version knows whether it still runs, and cleans up as well.
+            None => session.has_newer(run),
+        };
+        if !run_of(&file).is_some_and(is_needed) {
             let _ = fs::remove_file(&file);
         }
     }

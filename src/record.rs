@@ -1,4 +1,22 @@
 //! What is known about a run, next to its log.
+//!
+//! Different versions of a program can share a folder: an older one may still look
+//! after a command that a newer one asks about, and the other way round. So this
+//! holds for records, for `session.json`, and for the files next to a log:
+//!
+//! - A field keeps its name, its type and its meaning, and one that was always
+//!   there stays.
+//! - A new field may be missing, and is only written if it says something. A
+//!   program that does not know it ignores it, and must still do nothing wrong.
+//! - Whatever else changes, such as another value of [`Status`], needs a higher
+//!   [`FORMAT`], in those records only that have it. An older program says that it
+//!   cannot read them, and leaves them and their logs alone.
+//! - The files next to a log have no such number, so they can only get new fields.
+//!   The name of each begins with the number of its run.
+//! - How to stop a run, by [`stop_file`] and a signal, is a part of this too.
+//!
+//! `tests/format.rs` holds this against records of older versions, and against a
+//! reader that knows nothing newer than the first format.
 
 use std::path::{Path, PathBuf};
 use std::{fs, io};
@@ -8,6 +26,20 @@ use serde::{Deserialize, Serialize};
 use crate::process::{self, Identity};
 use crate::protocol::{Job, Left, Outcome, Status};
 use crate::session::{now_ms, replace};
+
+/// The lowest that can read what this version writes, and the highest that it can
+/// read itself. Before it was a promise, 0.6.0 to 0.6.2 have already written 1.
+pub const FORMAT: u32 = 1;
+
+/// Whether only a newer version can read this, which is a record or the state of
+/// a session.
+pub fn is_newer(json: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Part {
+        schema: u32,
+    }
+    serde_json::from_slice(json).is_ok_and(|part: Part| part.schema > FORMAT)
+}
 
 /// Written by the supervisor, and read by every later call.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -33,7 +65,7 @@ impl Record {
     /// For a job of this process.
     pub fn new(job: &Job) -> Self {
         Self {
-            schema: 1,
+            schema: FORMAT,
             job: job.clone(),
             started_at: now_ms(),
             supervisor: Identity::own(),
@@ -44,11 +76,12 @@ impl Record {
     }
 
     /// Reads a record, with how the run stands at this moment. Nobody writes the
-    /// end of a run whose supervisor was killed.
+    /// end of a run whose supervisor was killed. Nothing if it is damaged or
+    /// [`is_newer`].
     pub fn load(path: &Path) -> Option<Self> {
         let read = || -> Option<Self> {
             let record: Self = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
-            Some(record.without_strangers())
+            (record.schema <= FORMAT).then(|| record.without_strangers())
         };
         let is_open = |record: &Self| record.outcome.status.is_open();
         let record = read()?;

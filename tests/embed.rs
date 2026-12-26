@@ -1,7 +1,11 @@
 //! `ash` inside another program, which is `examples/remote.rs`. It knows neither
 //! the program `ash` nor its scripts, so these also run without the feature
-//! `eval`:
-//! `cargo test --no-default-features --lib --examples --test embed --test embed_threads`
+//! `eval`, once that example is built without it:
+//!
+//! ```sh
+//! cargo build --no-default-features --example remote
+//! cargo test --no-default-features --lib --test embed --test embed_threads --test format
+//! ```
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -539,5 +543,145 @@ fn a_program_that_does_not_call_init_is_told_so() {
     let host = open().unwrap();
     let error = host.start(Command::line(&machine.root, "aid out x"));
     assert!(error.is_err());
-    assert!(host.runs().is_empty());
+    assert!(host.runs().unwrap().is_empty());
+}
+
+/// Files in the form in which the first version with this library has written
+/// them. Its service has not lived until now.
+#[test]
+fn what_an_older_version_has_left_can_be_used() {
+    fn copy(from: &Path, to: &Path, change: &dyn Fn(String) -> String) {
+        fs::create_dir_all(to).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let path = entry.unwrap().path();
+            let to = to.join(path.file_name().unwrap());
+            match path.is_dir() {
+                true => copy(&path, &to, change),
+                false => fs::write(to, change(fs::read_to_string(path).unwrap())).unwrap(),
+            }
+        }
+    }
+    let machine = Machine::new();
+    let main = machine.jobs().join("main");
+    let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/formats/library");
+    copy(&sample, &main, &|text| {
+        let text = text.replace("@FOLDER@", main.to_str().unwrap());
+        text.replace("@WORK@", machine.root.to_str().unwrap())
+    });
+
+    let rows = machine.call(&["list"]);
+    let rows: Vec<&str> = rows.lines().collect();
+    for (row, expected) in rows.iter().zip([
+        "6 exited=0 202ms sh -c ",
+        "5 stopped=143 4ms sleep 304",
+        "4 lost 0ms python3 -m http.server 45873",
+        "3 spawn_error=127 0ms no-such-program",
+        "2 exited=1 4ms sh -c ",
+        "1 exited=0 3ms echo one two && false; true",
+    ]) {
+        assert!(row.starts_with(expected), "{row}\n{expected}");
+    }
+    assert_eq!(rows.len(), 6, "{rows:?}");
+    assert_eq!(machine.json(&["json", "1"])["run"]["tag"], "request-1");
+    assert!(machine.call(&["log", "1"]).contains("one two\n"));
+    let text = machine.call(&["log", "2"]);
+    assert!(text.contains("[arc: result file] expected:<3>"), "{text}");
+    assert_eq!(machine.json(&["ready", "4", "1"])["state"], "ended");
+    machine.call(&["stop", "4"]);
+
+    // A log that has begun anew
+    let log = |name: &str, text: &str| {
+        let path = main.join("logs").join(name);
+        fs::write(&path, text).unwrap();
+        ash::process::folder_id(&path).unwrap()
+    };
+    let (older, newer) = (log("5.old.log", "a\nb\n"), log("5.log", "c\n"));
+    log(
+        "5.lines",
+        &serde_json::json!([[older, 7], [newer, 9]]).to_string(),
+    );
+    let text = machine.call(&["log", "5:8-9"]);
+    assert!(text.contains("b\nc\n"), "{text}");
+
+    let row = machine.call(&["start", ".", "60", "aid out x"]);
+    assert!(row.starts_with("7 running "), "{row}");
+}
+
+#[test]
+fn what_a_newer_version_has_written_is_left_to_it() {
+    let machine = Machine::new();
+    machine.call(&["start", ".", "-", "aid sleep 600000"]);
+    machine.call(&["start", ".", "60", "aid out x"]);
+    machine.call(&["wait", "2", "20"]);
+    let main = machine.jobs().join("main");
+    let age = || {
+        let long_ago = std::time::SystemTime::now() - Duration::from_secs(400 * 24 * 3600);
+        for file in [
+            "session.json",
+            "lock",
+            "runs/1.json",
+            "runs/2.json",
+            "logs/1.log",
+            "runs",
+        ] {
+            if let Ok(file) = fs::File::open(main.join(file)) {
+                file.set_modified(long_ago).unwrap();
+            }
+        }
+    };
+    let change = |file: &Path, name: &str, value: serde_json::Value| {
+        let text = fs::read(file).unwrap();
+        let mut json: serde_json::Value = serde_json::from_slice(&text).unwrap();
+        json[name] = value;
+        fs::write(file, json.to_string()).unwrap();
+        text
+    };
+    let refused = |args: &[&str], what: &str| {
+        let output = machine.try_call(args);
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        let expected = format!("[arc] only a newer version of arc can read {what}");
+        assert!(error.starts_with(&expected), "{error}");
+    };
+
+    // Neither forgotten nor taken for one that has ended
+    let record = machine.record(1);
+    let old = change(&record, "schema", 2.into());
+    change(&record, "status", "paused".into());
+    for args in [
+        &["list"][..],
+        &["log", "1"],
+        &["stop", "1"],
+        &["wait", "1", "1"],
+    ] {
+        refused(args, "the record of run 1");
+    }
+    assert!(machine.call(&["log", "2"]).contains("\nx\n"));
+    age();
+    sweep(&machine);
+    assert!(record.exists() && main.join("logs/1.log").exists());
+    assert!(!machine.record(2).exists());
+    fs::write(&record, old).unwrap();
+
+    // More fields are no reason for that, and stay where they are.
+    let state = main.join("session.json");
+    change(&record, "more", "x".into());
+    change(&state, "more", "x".into());
+    let row = machine.call(&["start", ".", "60", "aid out x"]);
+    assert!(row.starts_with("3 running "), "{row}");
+    assert!(
+        fs::read_to_string(&state)
+            .unwrap()
+            .contains("\"more\": \"x\"")
+    );
+    assert!(machine.call(&["stop", "1"]).starts_with("1 stopped=143 "));
+
+    // Although nothing runs any more
+    machine.call(&["wait", "3", "20"]);
+    change(&state, "schema", 2.into());
+    let text = fs::read(&state).unwrap();
+    refused(&["start", ".", "60", "aid out x"], state.to_str().unwrap());
+    age();
+    sweep(&machine);
+    assert_eq!(fs::read(&state).unwrap(), text);
 }

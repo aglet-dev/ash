@@ -86,9 +86,12 @@ jobs:
         if: success() || failure()
         run: |
           if cargo tree --locked --target "$TARGET" --no-default-features -e normal | grep rquickjs; then exit 1; fi
-          alone=(--locked --target "$TARGET" --no-default-features --lib --examples --test embed --test embed_threads)
+          alone=(--locked --target "$TARGET" --no-default-features)
+          # The tests run this program, which `cargo test` would leave as it was.
+          cargo build "${alone[@]}" --example remote
+          alone+=(--lib --test embed --test embed_threads --test format)
           cargo test --no-fail-fast "${alone[@]}"
-          cargo clippy "${alone[@]}" -- -D warnings
+          cargo clippy "${alone[@]}" --examples -- -D warnings
           RUSTDOCFLAGS="-D warnings" cargo doc --locked --target "$TARGET" --no-deps --lib
       # Here, the test is the first process, and nobody takes note of the end of
       # processes whose parent is gone. The rest of the system is BusyBox.
