@@ -69,8 +69,7 @@ What the script returns is printed as JSON, or else what it has written with `co
 
 ## Find, change, test
 
-`ard` reads code, and `aed` changes files. Most often, that takes two calls, since you have to see
-the code first:
+`ard` reads code, and `aed` changes files. Most often, that takes two calls:
 
 ```text
 ash eval - <<'EOF'
@@ -120,7 +119,7 @@ return (await ash.run(['curl', '-s', '-w', '\\n%{http_code}', url])).stdout;
 ```
 
 It ends with the script, however that ends. `keep: true` leaves it running. For the first of several
-jobs, use `Promise.race` with `ash.wait`: the others go on.
+jobs, use `Promise.race` with `ash.wait`.
 
 ## The end
 
