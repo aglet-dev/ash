@@ -15,11 +15,17 @@ use regex::bytes::{Regex, RegexBuilder};
 
 use crate::env_file;
 use crate::targets::Place;
+use crate::voice;
 
 /// Stands for a value.
 pub const HIDDEN: &str = "***";
 /// Told once to whoever sees that.
-pub const NOTE: &str = "*** stands for a value from --env-file; the log has it as it was printed";
+pub fn note() -> &'static str {
+    voice::either(
+        "*** stands for a value from --env-file; the log has it as it was printed",
+        "*** stands for a value from a file with variables",
+    )
+}
 
 /// A shorter value, such as a port, is most often no secret, and would take the
 /// place of too much.

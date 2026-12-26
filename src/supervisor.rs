@@ -211,6 +211,11 @@ fn serve(start: &Start, mut from: File, to: File, signals: PipeReader) {
         Some(entered) => entered,
         None => return refuse(start, to),
     };
+    if start.is_alone && process::is_hung_up(&from) {
+        // Whoever looks for the run after the death of its caller has to find it
+        // at once, or never.
+        return;
+    }
     let entry = |(job, files): (&Job, Files)| Entry {
         standing: Standing::Queued,
         record: Record::new(job),

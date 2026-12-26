@@ -11,6 +11,7 @@ use crate::cmdline::is_variable;
 use crate::model::{Error, ErrorCode};
 use crate::targets::{Env, Variables};
 use crate::text::Text;
+use crate::voice;
 
 /// Larger than any list of variables.
 const MAX_BYTES: u64 = 1 << 20;
@@ -36,24 +37,29 @@ pub fn paths(files: Vec<impl AsRef<Path>>, current: &Path) -> Vec<Text> {
 
 pub fn read(path: &Path) -> Result<Variables, Error> {
     let shown = path.display();
+    let file = voice::either("--env-file", "the file");
     let failed = |problem: String| Error::new(ErrorCode::EnvFile, problem);
-    let cannot = |error| failed(format!("cannot read --env-file {shown}: {error}"));
+    let cannot = |error| failed(format!("cannot read {file} {shown}: {error}"));
     let metadata = fs::metadata(path).map_err(cannot)?;
     // It is read each time, which a pipe does not allow.
     if !metadata.is_file() {
-        return Err(failed(format!("--env-file {shown} is no regular file")));
+        return Err(failed(format!("{file} {shown} is no regular file")));
     }
     if metadata.len() > MAX_BYTES {
-        return Err(failed(format!("--env-file {shown} is larger than 1 MB")));
+        return Err(failed(format!("{file} {shown} is larger than 1 MB")));
     }
     let bytes = fs::read(path).map_err(cannot)?;
     let text = String::from_utf8(bytes);
-    let text = text.map_err(|_| failed(format!("--env-file {shown} is no text in UTF-8")))?;
+    let text = text.map_err(|_| failed(format!("{file} {shown} is no text in UTF-8")))?;
     parse(&text).map_err(|(line, problem)| {
-        failed(format!(
-            "--env-file {shown}, line {line}: {problem}\nwhich forms it can have: {}",
-            crate::text::ash("skills run")
-        ))
+        let forms = match voice::is_own() {
+            true => format!(
+                "\nwhich forms it can have: {}",
+                crate::text::ash("skills run")
+            ),
+            false => String::new(),
+        };
+        failed(format!("{file} {shown}, line {line}: {problem}{forms}"))
     })
 }
 

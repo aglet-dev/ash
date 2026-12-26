@@ -21,10 +21,10 @@ mod sys;
 
 pub use sys::{
     Group, STOP_ALL, STOP_SIGNALS, STOP_SOME, Waiter, adopt_orphans, boot, detach_from_terminal,
-    end_group, end_groups, has_mark, is_named_pipe, is_plain_script, is_running, is_same_file,
-    keep_streams_private, kill, marked, members, null_device, own_program, own_streams, pipe,
-    private_file, signal, signal_name, stderr_as_stdin, stop_watching, was_broken_pipe,
-    watch_signals,
+    end_group, end_groups, has_mark, is_hung_up, is_named_pipe, is_plain_script, is_running,
+    is_same_file, keep_streams_private, kill, marked, members, null_device, own_program,
+    own_streams, pipe, private_file, signal, signal_name, stderr_as_stdin, stop_watching,
+    was_broken_pipe, watch_signals,
 };
 
 /// A process that is not mistaken for a later one with the same number.

@@ -4,11 +4,14 @@
 //! ```sh
 //! cargo build --no-default-features --example remote
 //! remote --state DIR start DIR LIMIT 'LINE'   # LIMIT in seconds, or - for a service
+//!     # with any of: --env-file FILE, --tag TEXT, --port N, --http URL, --pattern REGEX
+//! remote --state DIR ready 1 30               # as one of the last three tells
 //! remote --state DIR wait 1 10                # for 10 seconds
 //! remote --state DIR log 1
 //! remote --state DIR log 1:22-240
 //! remote --state DIR log 1 --tail 30
 //! remote --state DIR log 1 --raw
+//! remote --state DIR json 1                   # or 1:22-240, or 1 --tail 30
 //! remote --state DIR stop 1
 //! remote --state DIR list
 //! ```
@@ -21,7 +24,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use ash::embed::{self, Command, Error, Host, Lines, Run};
+use ash::embed::{self, Command, Error, Host, Lines, Ready, Run};
 
 const MAX_CHARS: usize = 8000;
 
@@ -53,14 +56,36 @@ fn call(state: &Path, args: &[&str]) -> Result<String, Error> {
         format!("arc {} linux#{}{}", hint.verb, hint.run, hint.rest)
     })?;
     Ok(match args {
-        ["start", dir, limit, line] => {
+        ["start", dir, limit, line, options @ ..] => {
             let mut command = Command::line(Path::new(dir), line);
             command.time_limit = match *limit {
                 "-" => None,
                 seconds => Some(Duration::from_secs(number(seconds)?)),
             };
             command.env = vec![("ARC_NODE".to_owned(), "linux".into())];
+            let mut ready = Ready::default();
+            for option in options.chunks(2) {
+                let [
+                    "--env-file" | "--tag" | "--port" | "--http" | "--pattern",
+                    value,
+                ] = option
+                else {
+                    return Err(Error::usage("unknown option"));
+                };
+                match option[0] {
+                    "--env-file" => command.env_files.push(value.into()),
+                    "--tag" => command.tag = Some((*value).to_owned()),
+                    "--port" => ready.port = Some(number(value)? as u16),
+                    "--http" => ready.http = Some((*value).to_owned()),
+                    _ => ready.pattern = Some((*value).to_owned()),
+                }
+            }
+            command.ready = Some(ready).filter(|ready| *ready != Ready::default());
             row(&host.start(command)?)
+        }
+        ["ready", run, seconds] => {
+            let limit = Duration::from_secs(number(seconds)?);
+            json(&host.wait_until_ready(number(run)?, Some(limit))?)
         }
         ["wait", run, seconds] => {
             let limit = Duration::from_secs(number(seconds)?);
@@ -78,10 +103,18 @@ fn call(state: &Path, args: &[&str]) -> Result<String, Error> {
                 (None, false) => host.text(run, MAX_CHARS)?,
             }
         }
+        ["json", which, options @ ..] => {
+            let (run, lines) = which_lines(which, options)?;
+            json(&host.printed(run, lines, MAX_CHARS)?)
+        }
         ["stop", run] => row(&host.stop(number(run)?, Duration::from_secs(5))?),
         ["list"] => host.runs().iter().map(row).collect(),
         _ => return Err(Error::usage("unknown command")),
     })
+}
+
+fn json(data: &impl serde::Serialize) -> String {
+    serde_json::to_string(data).expect("it has a form in JSON") + "\n"
 }
 
 /// `1 running 0ms cargo test`

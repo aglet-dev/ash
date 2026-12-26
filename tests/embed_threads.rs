@@ -8,7 +8,7 @@ use std::thread;
 use std::time::Duration;
 use std::{env, fs};
 
-use ash::embed::{self, Host};
+use ash::embed::{self, Host, Lines};
 
 const THREADS: usize = 8;
 const EACH: usize = 6;
@@ -25,6 +25,8 @@ fn main() {
     fs::create_dir_all(&root).unwrap();
     many_threads_start_commands(&root.join("many"));
     println!("test many_threads_start_commands ... ok");
+    a_program_can_say_the_command_itself(&root.join("many"));
+    println!("test a_program_can_say_the_command_itself ... ok");
     if cfg!(target_os = "linux") {
         // As after an update, which puts another file in its place.
         let copy = root.join("copy");
@@ -97,6 +99,18 @@ fn many_threads_start_commands(state: &Path) {
         !has_children()
     });
     assert!(is_tidy);
+}
+
+fn a_program_can_say_the_command_itself(state: &Path) {
+    let host = open(state);
+    let command = "[arc] Command: echo ";
+    let lines = Lines::Range(1, None);
+    assert!(host.text(1, 8000).unwrap().contains(command));
+    assert!(host.lines(1, lines, 8000).unwrap().contains(command));
+    let host = host.without_commands();
+    assert!(!host.text(1, 8000).unwrap().contains(command));
+    assert!(!host.lines(1, lines, 8000).unwrap().contains(command));
+    assert_eq!(host.count_lines(1).unwrap(), 1);
 }
 
 fn start_although_the_program_is_gone(state: &Path) {

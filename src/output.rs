@@ -221,12 +221,12 @@ impl Target {
     }
 
     /// Those that say something no other field says.
-    fn notes_in_json(&self, body: &Body) -> Vec<String> {
+    pub fn notes_in_json(&self, body: &Body) -> Vec<String> {
         let notes = self.outcome.notes.iter().cloned();
         let mut notes: Vec<String> = notes.chain(self.secrets.problems()).collect();
         notes.extend(body.problem.as_deref().map(plain));
         if self.secrets.was_seen() && body.text.contains(secrets::HIDDEN) {
-            notes.push(secrets::NOTE.to_owned());
+            notes.push(secrets::note().to_owned());
         }
         let hide = |note: String| self.secrets.hide(&note).into_owned();
         notes.into_iter().map(hide).collect()
@@ -267,7 +267,7 @@ impl Target {
         max: usize,
         render: impl FnOnce(usize) -> io::Result<String>,
     ) -> io::Result<String> {
-        let note = own_line(secrets::NOTE);
+        let note = own_line(secrets::note());
         if self.secrets.is_empty() || max < 4 * note.len() {
             return render(max);
         }
@@ -283,7 +283,7 @@ impl Target {
     /// The same note for an output that was printed as it is.
     pub fn raw_note(&self) -> String {
         match self.secrets.was_seen() {
-            true => own_line(secrets::NOTE),
+            true => own_line(secrets::note()),
             false => String::new(),
         }
     }
@@ -390,11 +390,7 @@ impl Target {
     /// Milliseconds since a command that runs has printed something.
     pub fn silent_ms(&self) -> Option<u64> {
         let runs = matches!(self.outcome.status, Status::Running | Status::Detached);
-        let written = |log: &Path| log.metadata().and_then(|log| log.modified()).ok();
-        let streams = STREAMS.map(|stream| written(&stream_log(&self.log, stream)));
-        let last = streams.into_iter().chain([written(&self.log)]).flatten();
-        let time = last.max().filter(|_| runs)?.elapsed().ok()?;
-        u64::try_from(time.as_millis()).ok()
+        silent_ms(&self.log).filter(|_| runs)
     }
 
     /// `no output for 1m35s`, if that is long enough to tell something.
@@ -495,7 +491,7 @@ impl Target {
     }
 
     /// The last lines of a log that still grows.
-    fn last_lines(&self, parts: &mut [Part], max: usize, extent: &Extent) -> io::Result<Body> {
+    pub fn last_lines(&self, parts: &mut [Part], max: usize, extent: &Extent) -> io::Result<Body> {
         let total = extent.last;
         let start = (total.saturating_sub(RUNNING_LINES) + 1).max(extent.first);
         let mut body = fold::part(parts, &self.secrets, (start, total), Keep::End, max)?;
@@ -508,6 +504,15 @@ impl Target {
         body.is_truncated |= !body.gaps.is_empty();
         Ok(body)
     }
+}
+
+/// Milliseconds since something was written to a log.
+pub fn silent_ms(log: &Path) -> Option<u64> {
+    let written = |log: &Path| log.metadata().and_then(|log| log.modified()).ok();
+    let streams = STREAMS.map(|stream| written(&stream_log(log, stream)));
+    let last = streams.into_iter().chain([written(log)]).flatten();
+    let time = last.max()?.elapsed().ok()?;
+    u64::try_from(time.as_millis()).ok()
 }
 
 /// A line of `ash` itself.

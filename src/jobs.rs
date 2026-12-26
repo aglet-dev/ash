@@ -126,6 +126,7 @@ pub fn start(run: Run, session: &Session, config: &Config, takes: Takes) -> Resu
         record: session.record(number).into(),
         log_limit: LogLimit::End(config::LOG_LIMIT),
         ready: None,
+        tag: None,
         inherited: Vec::new(),
     };
     let jobs: Vec<Job> = (first..).zip(run.places).map(job).collect();

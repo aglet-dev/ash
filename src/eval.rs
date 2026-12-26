@@ -224,7 +224,7 @@ fn without_secrets(mut outcome: Outcome, secrets: &Secrets) -> Outcome {
         command.command = secrets.hide(&command.command).into_owned();
     }
     if secrets.was_seen() {
-        outcome.notes.push(secrets::NOTE.to_owned());
+        outcome.notes.push(secrets::note().to_owned());
     }
     outcome
 }

@@ -70,7 +70,7 @@ thread_local! {
 
 static OF_PROCESS: OnceLock<String> = OnceLock::new();
 
-/// For a supervisor, which only writes the name and no commands.
+/// For a supervisor of another program, which writes no commands.
 pub fn use_name(name: &str) {
     let _ = OF_PROCESS.set(name.to_owned());
 }
@@ -84,7 +84,13 @@ pub fn name() -> String {
 
 /// Whether this is `ash` itself, with all of its commands and options.
 pub fn is_own() -> bool {
-    CURRENT.with_borrow(Option::is_none)
+    CURRENT.with_borrow(Option::is_none) && OF_PROCESS.get().is_none()
+}
+
+/// The first of these for `ash` itself, and the other for any other program,
+/// which need not have such an option.
+pub fn either<'a>(own: &'a str, other: &'a str) -> &'a str {
+    if is_own() { own } else { other }
 }
 
 /// A command to print, such as `ash log 12:22-240`.

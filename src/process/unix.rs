@@ -477,6 +477,18 @@ pub fn is_same_file(file: &File, path: &Path) -> bool {
     file_id(file).is_some_and(|id| folder_id(path) == Some(id))
 }
 
+/// Whether nobody can write to this pipe any more.
+pub fn is_hung_up(pipe: &File) -> bool {
+    let mut poll = libc::pollfd {
+        fd: pipe.as_raw_fd(),
+        events: 0,
+        revents: 0,
+    };
+    // SAFETY: the call reads and writes one structure.
+    let count = unsafe { libc::poll(&mut poll, 1, 0) };
+    count > 0 && poll.revents & libc::POLLHUP != 0
+}
+
 pub fn null_device() -> &'static Path {
     Path::new("/dev/null")
 }

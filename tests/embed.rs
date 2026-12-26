@@ -67,6 +67,10 @@ impl Machine {
         String::from_utf8(output.stdout).unwrap()
     }
 
+    fn json(&self, args: &[&str]) -> serde_json::Value {
+        serde_json::from_str(&self.call(args)).unwrap()
+    }
+
     /// `ash` has a part of its own in the folder of the program.
     fn jobs(&self) -> PathBuf {
         self.path("state/arc/jobs")
@@ -131,6 +135,7 @@ fn a_command_outlives_the_connection() {
 fn whenever_the_caller_dies_a_run_is_known_or_has_not_begun() {
     let machine = Machine::new();
     let count = 60;
+    let mut known_at_once = 0;
     for index in 0..count {
         let line = format!("aid out x >> ../begun-{index}");
         let mut start = machine.command(&["start", ".", "60", &line]);
@@ -138,6 +143,9 @@ fn whenever_the_caller_dies_a_run_is_known_or_has_not_begun() {
         thread::sleep(Duration::from_micros(index * 250));
         start.kill().unwrap();
         start.wait().unwrap();
+        // Whoever starts it again if it is not there starts it only once.
+        let rows = machine.call(&["list"]);
+        known_at_once += usize::from(rows.contains(&line));
     }
     // Those that were just about to begin
     thread::sleep(Duration::from_millis(500));
@@ -148,6 +156,7 @@ fn whenever_the_caller_dies_a_run_is_known_or_has_not_begun() {
         numbers.push(row.split(' ').next().unwrap().to_owned());
     }
     let known = numbers.len();
+    assert_eq!(known, known_at_once);
     numbers.dedup();
     assert_eq!(numbers.len(), known);
     for index in 0..count {
@@ -246,6 +255,154 @@ fn texts_are_in_the_name_of_the_program() {
         assert_eq!(words.filter(|word| *word == "ash").count(), 0, "{text}");
         assert!(!text.contains("--timeout sets"), "{text}");
     }
+}
+
+#[test]
+fn values_from_files_are_not_shown() {
+    let machine = Machine::new();
+    let file = machine.path("secrets.env");
+    fs::write(
+        &file,
+        "TOKEN=very-secret-1\nOTHER=very-secret-2\nARC_NODE=x\n",
+    )
+    .unwrap();
+    let file = file.to_str().unwrap();
+    let line = "printenv TOKEN && printenv ARC_NODE && aid out very-secret-2";
+    machine.call(&["start", ".", "60", line, "--env-file", file]);
+    let mut texts = vec![machine.call(&["wait", "1", "20"])];
+    // The variables of the call win.
+    assert!(texts[0].contains("\n***\nlinux\n***\n"), "{}", texts[0]);
+    assert!(texts[0].contains("[arc] *** stands for a value"));
+    texts.extend([
+        machine.call(&["log", "1:1-2"]),
+        machine.call(&["log", "1", "--raw"]),
+        machine.call(&["json", "1"]),
+        machine.call(&["json", "1:3"]),
+        machine.call(&["list"]),
+    ]);
+    for text in &texts {
+        assert!(!text.contains("very-secret"), "{text}");
+        assert!(!text.contains("--env-file"), "{text}");
+    }
+    let record = fs::read_to_string(machine.record(1)).unwrap();
+    assert!(record.contains(file) && !record.contains("very-secret-1"));
+    assert_eq!(texts[2], "***\nlinux\n***\n");
+
+    for (name, content) in [("gone.env", None), ("odd.env", Some("A=$B\n"))] {
+        let path = machine.path(name);
+        if let Some(content) = content {
+            fs::write(&path, content).unwrap();
+        }
+        let path = path.to_str().unwrap();
+        let output = machine.try_call(&["start", ".", "60", "aid out x", "--env-file", path]);
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(!output.status.success() && error.contains(path), "{error}");
+        assert!(
+            !error.contains("env-file") && !error.contains(" ash "),
+            "{error}"
+        );
+    }
+    assert_eq!(machine.call(&["list"]).lines().count(), 1);
+}
+
+#[test]
+fn a_tag_stays_with_its_run_and_is_shown_nowhere() {
+    let machine = Machine::new();
+    let tag = "tag-of-7 \"x\" \u{6f22}\n";
+    machine.call(&["start", ".", "60", "printenv", "--tag", tag]);
+    let text = machine.call(&["wait", "1", "20"]);
+    let raw = machine.call(&["log", "1", "--raw"]);
+    for text in [&text, &raw] {
+        assert!(!text.contains("tag-of-7"), "{text}");
+    }
+    assert_eq!(machine.json(&["json", "1"])["run"]["tag"], tag);
+    machine.call(&["start", ".", "60", "aid out x"]);
+    assert!(machine.json(&["json", "2"])["run"]["tag"].is_null());
+}
+
+#[test]
+fn a_service_is_ready_as_it_was_told() {
+    let machine = Machine::new();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken = port.local_addr().unwrap().port().to_string();
+    let output = machine.try_call(&["start", ".", "-", "aid out x", "--port", &taken]);
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("is already in use"), "{error}");
+    drop(port);
+    assert_eq!(machine.call(&["list"]), "");
+
+    let serve = format!("aid serve ../pids {taken} 700");
+    let options = ["--port", &taken, "--pattern", "^listening"];
+    machine.call(&[&["start", ".", "-", &serve][..], &options].concat());
+    // Each of these is another process.
+    let early = machine.json(&["ready", "1", "0"]);
+    assert_eq!(early["state"], "not_ready", "{early}");
+    let ready = machine.json(&["ready", "1", "20"]);
+    assert_eq!(ready["state"], "ready", "{ready}");
+    let pid = fs::read_to_string(machine.path("pids")).unwrap();
+    assert_eq!(ready["run"]["pid"].to_string(), pid.trim());
+    assert_eq!(machine.json(&["ready", "1", "20"])["state"], "ready");
+    let output = machine.try_call(&["start", ".", "-", "aid out x", "--port", &taken]);
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("to stop it: arc stop linux#1"), "{error}");
+    machine.call(&["stop", "1"]);
+
+    let url = format!("http://127.0.0.1:{taken}/");
+    machine.call(&["start", ".", "-", "aid out over", "--http", &url]);
+    let ended = machine.json(&["ready", "2", "20"]);
+    assert_eq!(ended["state"], "ended", "{ended}");
+    for options in [["--http", "https://example.com"], ["--pattern", "("]] {
+        let args = [&["start", ".", "-", "aid out x"][..], &options].concat();
+        let output = machine.try_call(&args);
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(!output.status.success() && !error.contains("--"), "{error}");
+    }
+    assert!(!machine.try_call(&["ready", "9", "1"]).status.success());
+    assert_eq!(machine.call(&["list"]).lines().count(), 2);
+}
+
+#[test]
+fn a_result_has_its_parts_apart() {
+    let machine = Machine::new();
+    let line = "aid out 'error: one' && seq 1 9000 && aid no";
+    machine.call(&["start", ".", "60", line]);
+    machine.call(&["wait", "1", "20"]);
+    let whole = machine.json(&["json", "1"]);
+    let output = whole["output"].as_str().unwrap();
+    assert!(!output.contains("[arc] "), "{output}");
+    assert!(output.contains("error: one\n") && output.chars().count() <= 8000);
+    assert_eq!(whole["run"]["exit_code"], 99);
+    assert_eq!(whole["run"]["command"], line);
+    assert_eq!(whole["truncated"], true);
+    assert_eq!(whole["error_lines"], whole["error_lines_shown"]);
+    let more = whole["more"].as_str().unwrap();
+    assert!(more.starts_with("arc log linux#1:"), "{more}");
+    let lines = machine.json(&["json", "1:3-5"]);
+    assert_eq!(lines["output"], "2\n3\n4\n");
+    assert_eq!((&lines["start"], &lines["end"]), (&3.into(), &5.into()));
+    assert!(lines["more"].is_null() && lines["next_line"].is_null());
+    // As many as fit, and where to go on
+    let long = machine.json(&["json", "1:3-"]);
+    let next = long["end"].as_u64().unwrap() + 1;
+    assert_eq!(long["more"], format!("arc log linux#1:{next}-"));
+
+    machine.call(&["start", ".", "60", "no-such-program"]);
+    machine.call(&["wait", "2", "20"]);
+    let missing = machine.json(&["json", "2"]);
+    assert_eq!(missing["notes"][0], "command not found: no-such-program");
+    machine.call(&[
+        "start",
+        ".",
+        "-",
+        "aid hold ../pids 600000",
+        "--pattern",
+        "^hold",
+    ]);
+    machine.json(&["ready", "3", "20"]);
+    let open = machine.json(&["json", "3"]);
+    assert_eq!(open["output"], "holding\n");
+    assert_eq!(open["next_line"], 2);
+    assert!(open["run"]["silent_ms"].is_number() && open["run"]["pid"].is_number());
 }
 
 /// The program can keep other things in its folder, and `ash` writes nowhere

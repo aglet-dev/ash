@@ -89,6 +89,9 @@ pub struct Job {
     /// Only for `ash start`: when it is ready.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready: Option<Ready>,
+    /// What a program that has `ash` as a library keeps with a run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
     /// Only for `ash start`: the names of the variables of its caller.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inherited: Vec<String>,
@@ -208,7 +211,7 @@ impl Left {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Masked {
     pub command: String,
     pub exit_code: i32,

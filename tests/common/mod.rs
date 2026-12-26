@@ -200,6 +200,7 @@ pub fn job(workspace: &Workspace, run: u64, line: &str, capture: Mode) -> Job {
         record: path(format!("{run}.json")).into(),
         log_limit: LogLimit::End(1 << 30),
         ready: None,
+        tag: None,
         inherited: Vec::new(),
     }
 }

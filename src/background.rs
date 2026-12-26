@@ -28,6 +28,7 @@ use crate::session::{Id, Session};
 use crate::supervisor::{LAST_WAIT, STOP_GRACE};
 use crate::targets::{Place, directory};
 use crate::text::ash;
+use crate::voice::{self, command};
 
 /// A command that cannot work often ends at once. To see that is worth a moment.
 const FIRST_LOOK: Duration = Duration::from_millis(300);
@@ -115,14 +116,7 @@ pub struct Launched {
 pub fn launch(new: NewJob, session: &Session, copy: bool) -> Result<Launched, Error> {
     let watch = Watch::new(new.ready.clone())?;
     check_variables([&new.place])?;
-    if let Some(port) = new.ready.ports().find(|port| accepts(*port)) {
-        let message =
-            format!("port {port} is already in use, so it could not tell when this is ready");
-        return Err(Error::new(
-            ErrorCode::Port,
-            message + &user_of(port, session),
-        ));
-    }
+    check_ports(&new.ready, session)?;
 
     // Until the record is there, no other call can take the name.
     let lock = session.lock()?;
@@ -153,6 +147,7 @@ pub fn launch(new: NewJob, session: &Session, copy: bool) -> Result<Launched, Er
             record: session.record(run).into(),
             log_limit: LogLimit::Rotate(ROTATE_AT),
             ready: Some(new.ready),
+            tag: None,
             inherited: inherited(),
         })
     })?;
@@ -182,6 +177,18 @@ pub fn launch(new: NewJob, session: &Session, copy: bool) -> Result<Launched, Er
     })
 }
 
+/// A port that another program has would tell nothing about a new one.
+pub fn check_ports(ready: &Ready, session: &Session) -> Result<(), Error> {
+    let Some(port) = ready.ports().find(|port| accepts(*port)) else {
+        return Ok(());
+    };
+    let message = format!("port {port} is already in use, so it could not tell when this is ready");
+    Err(Error::new(
+        ErrorCode::Port,
+        message + &user_of(port, session),
+    ))
+}
+
 /// Which job of this session has the port, if one of them was started for it.
 fn user_of(port: u16, session: &Session) -> String {
     let is_user = |record: &Record| {
@@ -192,7 +199,7 @@ fn user_of(port: u16, session: &Session) -> String {
         Some(record) => format!(
             "\nit is that of {}; to stop it: {}",
             record.title(),
-            ash(&format!("stop {}", record.job.run))
+            command("stop", record.job.run, "")
         ),
         None => String::new(),
     }
@@ -224,10 +231,11 @@ pub struct Watch {
 }
 
 impl Watch {
-    fn new(ready: Ready) -> Result<Self, Error> {
+    pub fn new(ready: Ready) -> Result<Self, Error> {
         let pattern = ready.pattern.as_deref().map(Regex::new).transpose();
         let pattern = pattern.map_err(|error| {
-            Error::usage(format!("--wait-pattern is no regular expression: {error}"))
+            let what = voice::either("--wait-pattern", "the pattern");
+            Error::usage(format!("{what} is no regular expression: {error}"))
         })?;
         Ok(Self {
             has_matched: pattern.is_none(),
@@ -249,7 +257,10 @@ impl Watch {
         let load = || {
             let record = Record::load(job.record.as_path());
             record.ok_or_else(|| {
-                Error::io("the record of the job is gone, as after 'ash end --delete-logs'")
+                Error::io(voice::either(
+                    "the record of the job is gone, as after 'ash end --delete-logs'",
+                    "the record of the run is gone",
+                ))
             })
         };
         let started_at = Instant::now();
