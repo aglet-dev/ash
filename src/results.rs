@@ -323,10 +323,10 @@ impl Sections {
             let cases = folders().flat_map(|folder| folder.named(name));
             named.extend(cases.map(|case| (class, case)));
         }
-        named.retain(|(_, case)| test.is_where(case));
+        // In a large project, many classes have tests of the same name.
         let whole = named
             .iter()
-            .filter(|(class, case)| is_class(class, &case.class));
+            .filter(|(class, case)| is_class(class, &case.class) && test.is_where(case));
         let whole: Vec<&Case> = whole.map(|(_, case)| *case).collect();
         if !whole.is_empty() {
             return (clone(whole), true);
@@ -335,7 +335,8 @@ impl Sections {
             return Default::default();
         }
         // The class can have a name for people.
-        let named: Vec<&Case> = named.into_iter().map(|(_, case)| case).collect();
+        let named = named.into_iter().map(|(_, case)| case);
+        let named: Vec<&Case> = named.filter(|case| test.is_where(case)).collect();
         if !named.is_empty() {
             return (clone(named), true);
         }
