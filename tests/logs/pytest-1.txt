@@ -1,0 +1,22 @@
+============================= test session starts ==============================
+platform linux -- Python 3.13.18, pytest-9.1.1, pluggy-1.6.0 -- /usr/bin/python3.13
+rootdir: /repo/py
+plugins: anyio-4.15.1
+collecting ... collected 3 items
+
+test_t.py::test_ok_0 PASSED                                              [ 33%]
+test_t.py::test_b PASSED                                                 [ 66%]
+test_t.py::test_c FAILED                                                 [100%]
+
+=================================== FAILURES ===================================
+____________________________________ test_c ____________________________________
+
+    def test_c():
+>       if n>=1: assert 3==4
+                 ^^^^^^^^^^^
+E       assert 3 == 4
+
+test_t.py:7: AssertionError
+=========================== short test summary info ============================
+FAILED test_t.py::test_c - assert 3 == 4
+========================= 1 failed, 2 passed in 0.02s ==========================

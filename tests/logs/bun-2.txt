@@ -1,0 +1,31 @@
+bun test v1.4.5 (a7733435c)
+
+a.test.js:
+1 | import {test,expect} from 'bun:test';import fs from 'fs';const n=+fs.readFileSync(process.env.NF,'utf8');
+2 | for(let i=0;i<1;i++)test('ok '+i,()=>{});
+3 | test('b',()=>{if(n>=2)expect(1).toBe(2)});
+                                    ^
+error: expect(received).toBe(expected)
+
+Expected: 2
+Received: 1
+
+      at <anonymous> (/repo/bn/a.test.js:3:33)
+(fail) b [0.14ms]
+1 | import {test,expect} from 'bun:test';import fs from 'fs';const n=+fs.readFileSync(process.env.NF,'utf8');
+2 | for(let i=0;i<1;i++)test('ok '+i,()=>{});
+3 | test('b',()=>{if(n>=2)expect(1).toBe(2)});
+4 | test('c',()=>{if(n>=1)expect(3).toBe(4)});
+                                    ^
+error: expect(received).toBe(expected)
+
+Expected: 4
+Received: 3
+
+      at <anonymous> (/repo/bn/a.test.js:4:33)
+(fail) c [0.02ms]
+
+ 1 pass
+ 2 fail
+ 2 expect() calls
+Ran 3 tests across 1 file. [4.00ms]

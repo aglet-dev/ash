@@ -1,0 +1,37 @@
+FAIL ./j.spec.js
+  ● b
+
+    expect(received).toBe(expected) // Object.is equality
+
+    Expected: 2
+    Received: 1
+
+      2 | const n=+fs.readFileSync(process.env.NF,'utf8');
+      3 | test('ok 0',()=>{});
+    > 4 | test('b',()=>{if(n>=2)expect(1).toBe(2)});
+        |                                 ^
+      5 | test('c',()=>{if(n>=1)expect(3).toBe(4)});
+      6 |
+
+      at Object.toBe (j.spec.js:4:33)
+
+  ● c
+
+    expect(received).toBe(expected) // Object.is equality
+
+    Expected: 4
+    Received: 3
+
+      3 | test('ok 0',()=>{});
+      4 | test('b',()=>{if(n>=2)expect(1).toBe(2)});
+    > 5 | test('c',()=>{if(n>=1)expect(3).toBe(4)});
+        |                                 ^
+      6 |
+
+      at Object.toBe (j.spec.js:5:33)
+
+Test Suites: 1 failed, 1 total
+Tests:       2 failed, 1 passed, 3 total
+Snapshots:   0 total
+Time:        0.294 s
+Ran all test suites matching j.spec.js.

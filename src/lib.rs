@@ -61,6 +61,7 @@ pub mod secrets;
 pub mod session;
 #[doc(hidden)]
 pub mod stats;
+mod summary;
 #[doc(hidden)]
 pub mod supervisor;
 #[doc(hidden)]

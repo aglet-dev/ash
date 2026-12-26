@@ -210,6 +210,8 @@ pub struct Finder {
     seen: HashMap<(usize, String), usize>,
     /// Of forms in which a name stands for one test: which one it was.
     known: HashMap<(usize, String), usize>,
+    /// Each line that names one of them, and which.
+    lines: Vec<(usize, usize)>,
     is_jest: bool,
     /// Of Maven, which runs tests of the same name in several.
     module: String,
@@ -345,6 +347,7 @@ impl Finder {
     ) -> usize {
         let new = self.found.len();
         let at = *self.index.entry((runner, key, nth)).or_insert(new);
+        self.lines.push((line, at));
         if at == new {
             self.found.push(Found {
                 runner,
@@ -392,6 +395,11 @@ impl Finder {
 
     /// In the order of the log.
     pub fn finish(self) -> Vec<Failed> {
+        self.finish_with_lines().0
+    }
+
+    /// The same, and for each line that names one of them, its index.
+    pub fn finish_with_lines(self) -> (Vec<Failed>, HashMap<usize, usize>) {
         let runners: HashSet<Runner> = self.found.iter().map(|found| found.runner).collect();
         let is_only_cross = runners.iter().all(|runner| *runner == Runner::Cross);
         let from = self.numbered_from.unwrap_or(usize::MAX);
@@ -409,10 +417,14 @@ impl Finder {
             Runner::Numbered => from != usize::MAX && (found.line > from || !has_later),
             _ => true,
         };
-        let mut failed: Vec<Failed> = self
-            .found
-            .iter()
-            .filter(|found| counts(found))
+        let mut counted: Vec<usize> = (0..self.found.len())
+            .filter(|at| counts(&self.found[*at]))
+            .collect();
+        counted.sort_by_key(|at| self.found[*at].line);
+        let mut places: HashMap<usize, usize> = HashMap::new();
+        places.extend(counted.iter().enumerate().map(|(index, at)| (*at, index)));
+        let failed = counted.iter().map(|at| &self.found[*at]);
+        let failed: Vec<Failed> = failed
             .map(|found| Failed {
                 name: crate::fold::cut(found.name.trim_end_matches(':'), MAX_NAME),
                 line: found.line,
@@ -420,8 +432,37 @@ impl Finder {
                 runner: found.runner,
             })
             .collect();
-        failed.sort_by_key(|failed| failed.line);
-        failed
+        // The others name one of these in another way.
+        let mut taken = HashSet::new();
+        for (at, found) in self.found.iter().enumerate() {
+            if places.contains_key(&at) {
+                continue;
+            }
+            let of = |rank| {
+                let mut fits = failed.iter().enumerate();
+                fits.find(|(index, failed)| {
+                    ends_with(&failed.name, &found.name) == Some(rank) && !taken.contains(index)
+                })
+            };
+            if let Some((index, _)) = of(0).or_else(|| of(1)).or_else(|| of(2)) {
+                taken.insert(index);
+                places.insert(at, index);
+            }
+        }
+        let lines = self.lines.iter();
+        let lines = lines.filter_map(|(line, at)| Some((*line, *places.get(at)?)));
+        (failed, lines.collect())
+    }
+}
+
+/// Whether the last part of a name is this one: 0 if it is the whole name, 1 if
+/// it is that of the innermost level, and 2 after a blank or a colon.
+fn ends_with(name: &str, last: &str) -> Option<u8> {
+    let before = name.strip_suffix(last)?;
+    match before.trim_end().chars().next_back() {
+        None => Some(0),
+        Some('>' | '›') => Some(1),
+        _ => before.ends_with([' ', ':']).then_some(2),
     }
 }
 

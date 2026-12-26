@@ -1,0 +1,17 @@
+test_b (ut.T.test_b) ... ok
+test_c (ut.T.test_c) ... FAIL
+test_ok_0 (ut.T.test_ok_0) ... ok
+
+======================================================================
+FAIL: test_c (ut.T.test_c)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/repo/py/ut.py", line 8, in test_c
+    if n>=1: self.assertEqual(3,4)
+             ~~~~~~~~~~~~~~~~^^^^^
+AssertionError: 3 != 4
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.000s
+
+FAILED (failures=1)

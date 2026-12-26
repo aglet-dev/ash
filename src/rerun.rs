@@ -2,8 +2,10 @@
 //! again.
 //!
 //! The unit is one failure: a line that is recognised as an error, with the
-//! lines that belong to it. Nobody knows whether the reader still sees what was
-//! printed before, so a report also names every failure that is as it was.
+//! lines that belong to it. A test that has failed is one, however often its name
+//! is printed. What only counts failures is none, but is shown as well. Nobody
+//! knows whether the reader still sees what was printed before, so a report also
+//! names every failure that is as it was.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write;
@@ -13,6 +15,7 @@ use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
 
+use crate::failures::{Failed, Finder, Runner};
 use crate::fold::{self, plural};
 use crate::model::{Error, ErrorCode};
 use crate::output::{Standing, Target};
@@ -21,6 +24,7 @@ use crate::record::Record;
 use crate::results::Shown as Reasons;
 use crate::secrets::Secrets;
 use crate::session::{Id, Position, Session, State};
+use crate::summary::{self, Summary};
 use crate::targets::{Origin, Place, directory};
 use crate::text::{ash, command_line};
 use crate::voice::name;
@@ -37,6 +41,8 @@ const MAX_REST: usize = 40;
 const MAX_GONE: usize = 20;
 /// Lines listed that are new, but belong to no failure.
 const MAX_OTHERS: usize = 10;
+/// Lines listed that only count failures.
+const MAX_SUMMARIES: usize = 10;
 /// Characters shown of a line of a new failure, and of the line that stands for
 /// a known one.
 const MAX_LINE: usize = 300;
@@ -167,40 +173,33 @@ pub fn place(job: &Job, state: &State) -> Result<Place, Error> {
 // ----- What has changed -----
 
 fn compare(old: &Log, new: &Log, before: u64) -> String {
-    let mut known: HashMap<&[String], VecDeque<&Failure>> = HashMap::new();
-    for failure in &old.failures {
-        known.entry(&failure.key).or_default().push_back(failure);
-    }
+    let twins = twins(old, new);
     let (mut changed, mut same) = (Vec::new(), Vec::new());
-    for failure in &new.failures {
-        let found = known.get_mut(&failure.key[..]);
-        match found.and_then(VecDeque::pop_front) {
-            None => changed.push(failure.lines.clone()),
-            Some(twin) => {
-                // What follows may hold the values that were compared.
-                let differs = |line: &Line| !old.seen.contains(&line.key);
-                let has_lost = |line: &Line| !new.seen.contains(&line.key);
+    for (failure, twin) in new.failures.iter().zip(&twins) {
+        // What follows may hold the values that were compared.
+        let differs = |line: &Line| !old.seen.contains(&line.key);
+        let has_lost = |line: &Line| !new.seen.contains(&line.key);
+        match twin.map(|at| &old.failures[at]) {
+            Some(twin) if twin.says_the_same(failure) => {
                 match failure.rest.iter().any(differs) || twin.rest.iter().any(has_lost) {
                     true => changed.push(failure.with_rest(differs)),
                     false => same.push(failure.title()),
                 }
             }
+            _ => changed.push(failure.whole()),
         }
     }
+    let has_twin: HashSet<usize> = twins.into_iter().flatten().collect();
     let gone: Vec<String> = old
         .failures
         .iter()
-        .filter(|failure| {
-            let left = known.get_mut(&failure.key[..]);
-            let left = left.filter(|left| left.iter().any(|other| std::ptr::eq(*other, *failure)));
+        .enumerate()
+        .filter(|(at, failure)| {
             // One that has only changed is among the new ones.
-            left.is_some()
-                && !new.seen.contains(&failure.key[0])
-                && !failure
-                    .result()
-                    .is_some_and(|result| new.seen.contains(&result))
+            !has_twin.contains(at)
+                && (failure.test.is_some() || !new.seen.contains(&failure.key[0]))
         })
-        .map(Failure::title)
+        .map(|(_, failure)| failure.title())
         .collect();
 
     let mut text = format!(
@@ -218,6 +217,18 @@ fn compare(old: &Log, new: &Log, before: u64) -> String {
             text.push('\n');
         }
     }
+    // They may count one more than were found.
+    let (as_before, summaries): (Vec<&Line>, Vec<&Line>) = new
+        .summaries
+        .iter()
+        .partition(|line| old.seen.contains(&line.key));
+    let texts = |lines: Vec<&Line>| -> Vec<String> {
+        lines.into_iter().map(|line| line.text.clone()).collect()
+    };
+    if !summaries.is_empty() {
+        text += "summary, which has changed:\n";
+        text += &list(&texts(summaries), MAX_SUMMARIES);
+    }
     // A tool may report a failure in a form that nobody knows.
     let others = new.others.iter();
     let others = others.filter(|line| !old.seen.contains(&line.key));
@@ -234,7 +245,39 @@ fn compare(old: &Log, new: &Log, before: u64) -> String {
         text += "not seen this time (fixed, or not reached):\n";
         text += &list(&gone, MAX_GONE);
     }
+    if !as_before.is_empty() {
+        let _ = writeln!(text, "summary, as in #{before}:");
+        text += &list(&texts(as_before), MAX_SUMMARIES);
+    }
     text
+}
+
+/// For each failure the one of the last time: first those that say the same, then
+/// those of the same test.
+fn twins(old: &Log, new: &Log) -> Vec<Option<usize>> {
+    let mut known: HashMap<(&Option<Test>, &[String]), VecDeque<usize>> = HashMap::new();
+    for (at, failure) in old.failures.iter().enumerate() {
+        let key = (&failure.test, &failure.key[..]);
+        known.entry(key).or_default().push_back(at);
+    }
+    let mut twins: Vec<Option<usize>> = Vec::new();
+    for failure in &new.failures {
+        let found = known.get_mut(&(&failure.test, &failure.key[..]));
+        twins.push(found.and_then(VecDeque::pop_front));
+    }
+    let taken: HashSet<usize> = twins.iter().copied().flatten().collect();
+    let mut left: HashMap<&Test, VecDeque<usize>> = HashMap::new();
+    for (at, failure) in old.failures.iter().enumerate() {
+        if let Some(test) = failure.test.as_ref().filter(|_| !taken.contains(&at)) {
+            left.entry(test).or_default().push_back(at);
+        }
+    }
+    for (failure, twin) in new.failures.iter().zip(&mut twins) {
+        if let Some(test) = failure.test.as_ref().filter(|_| twin.is_none()) {
+            *twin = left.get_mut(test).and_then(VecDeque::pop_front);
+        }
+    }
+    twins
 }
 
 /// One line for each, and equal ones only once.
@@ -267,6 +310,8 @@ fn list(lines: &[String], max: usize) -> String {
 
 struct Log {
     failures: Vec<Failure>,
+    /// Lines that only say how many failures there are, or where.
+    summaries: Vec<Line>,
     /// Lines that belong to none of them, apart from tests that have passed.
     others: Vec<Line>,
     /// Every line, in the form in which lines are compared.
@@ -274,6 +319,7 @@ struct Log {
     total: usize,
 }
 
+#[derive(Default)]
 struct Failure {
     lines: Vec<String>,
     /// The same lines, in the form in which they are compared.
@@ -284,6 +330,20 @@ struct Failure {
     /// Whether it starts with the name of a test. Then every error up to the
     /// next border belongs to it.
     has_heading: bool,
+    /// The number of its first line.
+    at: usize,
+    test: Option<Test>,
+    /// Other lines that name the same test, such as the list at the end.
+    also: Vec<Line>,
+}
+
+/// A test that has failed. Several can have the same name.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Test {
+    runner: Runner,
+    name: String,
+    /// Whether what it has to say stands in the lines of the failure.
+    has_details: bool,
 }
 
 struct Line {
@@ -293,8 +353,22 @@ struct Line {
 
 impl Failure {
     /// The line that stands for it: the first one, unless that is the same for
-    /// every error in Python.
+    /// every error in Python, or has only a part of the name.
     fn title(&self) -> String {
+        if let Some(test) = &self.test
+            && (!self.lines[0].contains(&test.name) || test.runner == Runner::Pytest)
+        {
+            // The list of pytest says the most in one line.
+            let is_listed = |line: &&Line| line.text.starts_with(&format!("FAILED {}", test.name));
+            if let Some(line) = self.also.iter().find(is_listed) {
+                return line.text.clone();
+            }
+            if self.lines[0].contains(&test.name) {
+                return self.lines[0].clone();
+            }
+            let whole = self.also.iter().find(|line| line.text.contains(&test.name));
+            return whole.map_or(&test.name, |line| &line.text).clone();
+        }
         let is_general = self.lines[0].trim_start().starts_with("Traceback (");
         let last = self.lines.last().filter(|_| is_general);
         self.result()
@@ -308,6 +382,32 @@ impl Failure {
         Some(format!("test {name} ... FAILED"))
     }
 
+    fn says_the_same(&self, other: &Self) -> bool {
+        let has_details = self.test.as_ref().is_none_or(|test| test.has_details);
+        let also = |failure: &Self| -> Vec<String> {
+            let keys = failure.also.iter().map(|line| line.key.clone());
+            keys.collect()
+        };
+        self.key == other.key && (has_details || also(self) == also(other))
+    }
+
+    /// Its lines, and the one with its whole name if that is not among them.
+    fn whole(&self) -> Vec<String> {
+        let mut lines = self.lines.clone();
+        if let Some(test) = &self.test {
+            let title = self.title();
+            let is_there = |line: &String| *line == title || line.contains(&test.name);
+            // All that is said of it may stand in the others.
+            let also = self.also.iter().map(|line| line.text.clone());
+            let also: Vec<String> = also.filter(|_| !test.has_details).collect();
+            lines.extend(also);
+            if !lines.iter().any(is_there) {
+                lines.push(title);
+            }
+        }
+        lines
+    }
+
     /// Its lines, and those after it up to the last one that differs.
     fn with_rest(&self, differs: impl Fn(&Line) -> bool) -> Vec<String> {
         let end = self.rest.iter().rposition(&differs).map_or(0, |at| at + 1);
@@ -319,11 +419,27 @@ impl Failure {
         };
         let more = chosen.len().saturating_sub(MAX_REST);
         let chosen = chosen.iter().take(MAX_REST).map(|line| line.text.clone());
-        let mut lines: Vec<String> = self.lines.iter().cloned().chain(chosen).collect();
+        let mut lines: Vec<String> = self.whole().into_iter().chain(chosen).collect();
         if more > 0 {
             lines.push(format!("[{}: {} left out]", name(), plural(more, "line")));
         }
         lines
+    }
+
+    fn starts_with(&self, start: &str) -> bool {
+        self.lines[0].trim_start().starts_with(start)
+    }
+
+    /// Takes over what stands before the name of a test, as Go prints it.
+    fn take_before(&mut self, before: Vec<Self>) {
+        for failure in before {
+            self.lines.extend(failure.lines);
+            self.key.extend(failure.key);
+            for line in failure.rest {
+                self.lines.push(line.text);
+                self.key.push(line.key);
+            }
+        }
     }
 }
 
@@ -340,7 +456,7 @@ enum Part {
 
 impl Log {
     /// `None` if the log is too long, no text, or without a line that is
-    /// recognised as an error.
+    /// recognised as an error and says what has failed.
     fn read(path: &Path, secrets: &Secrets, dir: &str) -> io::Result<Option<Self>> {
         let Some(mut lines) = fold::judged_lines(path, secrets, MAX_LOG_BYTES)? else {
             return Ok(None);
@@ -352,14 +468,22 @@ impl Log {
             let end = reason.end.min(lines.len());
             lines.splice(end..end, more);
         }
+        let mut finder = Finder::default();
+        for (at, (text, _)) in lines.iter().enumerate() {
+            finder.take(at, text);
+        }
+        let (tests, named) = finder.finish_with_lines();
         let mut log = Self {
             failures: Vec::new(),
+            summaries: Vec::new(),
             others: Vec::new(),
             seen: HashSet::new(),
             total,
         };
         let (mut part, mut has_gap, mut context) = (Part::Other, false, 0);
-        for (text, is_error) in lines {
+        // The failures from here on belong to the test of Go that runs.
+        let mut from = None;
+        for (at, (text, is_error)) in lines.into_iter().enumerate() {
             if text.trim().is_empty() {
                 has_gap = true;
                 continue;
@@ -367,17 +491,44 @@ impl Log {
             let has_gap = std::mem::take(&mut has_gap);
             let key = comparable(&text, dir);
             log.seen.insert(key.clone());
+            if text == RUST_NOTE {
+                continue;
+            }
+            if let Some(summary) = summary::of(&text) {
+                part = Part::Other;
+                if summary == Summary::Result {
+                    log.summaries.push(Line { text, key });
+                }
+                continue;
+            }
             let is_heading = HEADING.is_match(&text);
-            let is_error = is_error || is_heading;
+            let is_named = named.contains_key(&at);
+            // Bun names a test after what it has to say, and has no other word for it.
+            let is_bun = named
+                .get(&at)
+                .is_some_and(|test| tests[*test].runner == Runner::Bun);
+            let is_error = is_error || is_heading || is_bun;
             let is_border = is_heading || BORDER.is_match(&text);
+            if text.starts_with("=== RUN ") {
+                from = Some(log.failures.len());
+            } else if GO_PASSED.is_match(&text)
+                && let Some(from) = from.take()
+            {
+                // What a test has said that went well.
+                for failure in log.failures.split_off(from.min(log.failures.len())) {
+                    let lines = failure.lines.into_iter().zip(failure.key);
+                    let lines = lines.map(|(text, key)| Line { text, key });
+                    log.others.extend(lines.chain(failure.rest));
+                }
+            }
             let last = log.failures.last_mut();
-            if is_error && !BANNER.is_match(&text) {
+            if is_error {
                 let fits = |last: &Failure| match part {
                     Part::Failure => last.has_heading || !last.is_like(&text, &key),
                     Part::Rest => last.has_heading,
                     Part::Other => false,
                 };
-                match last.filter(|last| !is_border && fits(last)) {
+                match last.filter(|last| !is_border && !is_named && fits(last)) {
                     Some(last) => {
                         // What stands between them belongs to it too.
                         for line in last.rest.drain(..) {
@@ -387,15 +538,32 @@ impl Log {
                         last.lines.push(text);
                         last.key.push(key);
                     }
-                    None => log.failures.push(Failure {
-                        lines: vec![text],
-                        key: vec![key],
-                        rest: Vec::new(),
-                        has_heading: is_heading,
-                    }),
+                    None => {
+                        let mut failure = Failure {
+                            lines: vec![text],
+                            key: vec![key],
+                            has_heading: is_heading,
+                            at,
+                            ..Failure::default()
+                        };
+                        if failure.starts_with("--- FAIL: ")
+                            && let Some(from) = from.take()
+                        {
+                            let from = from.min(log.failures.len());
+                            failure.take_before(log.failures.split_off(from));
+                        }
+                        let before = log.failures.last();
+                        if is_bun && before.is_some_and(|before| !named.contains_key(&before.at)) {
+                            failure.take_before(log.failures.split_off(log.failures.len() - 1));
+                        }
+                        log.failures.push(failure);
+                    }
                 }
                 context = 0;
-                part = match is_border && !is_heading {
+                // What follows only belongs to the line where a test says why.
+                let is_other = named.get(&at).is_some_and(|test| tests[*test].line != at);
+                part = match (is_border || is_other) && !is_heading {
+                    _ if is_bun => Part::Other,
                     true => Part::Rest,
                     false => Part::Failure,
                 };
@@ -417,12 +585,193 @@ impl Log {
                 _ => {}
             }
         }
-        // Rust names a test twice: with its result, and before what it has said.
-        let details: HashSet<String> = log.failures.iter().filter_map(Failure::result).collect();
-        log.failures
-            .retain(|failure| failure.has_heading || !details.contains(&failure.key[0]));
+        log.name(&tests, &named);
+        log.drop_repeats();
         Ok((!log.failures.is_empty()).then_some(log))
     }
+
+    /// Makes one failure of all that name the same test.
+    fn name(&mut self, tests: &[Failed], named: &HashMap<usize, usize>) {
+        let is_best = |failure: &Failure| {
+            let index = named.get(&failure.at);
+            index.is_some_and(|index| tests[*index].line == failure.at)
+        };
+        let all = std::mem::take(&mut self.failures);
+        let mut best: HashMap<usize, usize> = HashMap::new();
+        for (at, failure) in all.iter().enumerate() {
+            if let Some(index) = named.get(&failure.at) {
+                let known = best.entry(*index).or_insert(at);
+                if is_best(failure) {
+                    *known = at;
+                }
+            }
+        }
+        let mut also: HashMap<usize, Vec<Line>> = HashMap::new();
+        let mut places: HashMap<usize, usize> = HashMap::new();
+        for (at, mut failure) in all.into_iter().enumerate() {
+            let index = named.get(&failure.at).copied();
+            if let Some(index) = index {
+                if best[&index] != at {
+                    let mut lines = failure.lines.into_iter().zip(failure.key);
+                    let mut line = || lines.next().map(|(text, key)| Line { text, key });
+                    also.entry(index).or_default().extend(line());
+                    // Most often what is said at the best place as well
+                    let more = std::iter::from_fn(line);
+                    self.others.extend(more.chain(failure.rest));
+                    continue;
+                }
+                let test = &tests[index];
+                failure.test = Some(Test {
+                    runner: test.runner,
+                    name: test.name.clone(),
+                    has_details: test.has_details,
+                });
+                places.insert(index, self.failures.len());
+            }
+            self.failures.push(failure);
+        }
+        for (index, lines) in also {
+            self.failures[places[&index]].also = lines;
+        }
+        // One that is only named in the list at the end of `cargo test`.
+        for (index, test) in tests.iter().enumerate() {
+            if places.contains_key(&index) || test.runner != Runner::Cargo {
+                continue;
+            }
+            let has_name = |line: &String| {
+                let mut words = line.split([' ', '\'', '(', ')']);
+                words.any(|word| word == test.name)
+            };
+            let mut unnamed = self.failures.iter_mut();
+            let found = unnamed
+                .find(|failure| failure.test.is_none() && failure.lines.iter().any(has_name));
+            let test = Test {
+                runner: test.runner,
+                name: test.name.clone(),
+                has_details: test.has_details,
+            };
+            let line = format!("test {} ... FAILED", test.name);
+            match found {
+                Some(found) => found.test = Some(test),
+                None => self.failures.push(Failure {
+                    key: vec![line.clone()],
+                    lines: vec![line],
+                    at: tests[index].line,
+                    test: Some(test),
+                    ..Failure::default()
+                }),
+            }
+        }
+    }
+
+    /// Takes out what is only there because of another failure, and names no
+    /// other one.
+    fn drop_repeats(&mut self) {
+        let all = std::mem::take(&mut self.failures);
+        // The first failure that has each line
+        let mut first: HashMap<String, usize> = HashMap::new();
+        for (at, failure) in all.iter().enumerate() {
+            for key in &failure.key {
+                first.entry(key.clone()).or_insert(at);
+            }
+        }
+        let repeats = (0..all.len()).map(|at| is_repeat(&all, at, &first));
+        let repeats: Vec<bool> = repeats.collect();
+        for (at, (mut failure, is_repeat)) in all.into_iter().zip(repeats).enumerate() {
+            if !is_repeat {
+                self.failures.push(failure);
+                continue;
+            }
+            // Of Gradle, the second line says which task it was.
+            let is_title = failure.starts_with("* What went wrong:");
+            // Another error may follow it, or the same ones once more.
+            let own = if is_title { 3 } else { 1 };
+            let more = failure.lines.split_off(own).into_iter();
+            let more = more.zip(failure.key.split_off(own));
+            let (lines, key): (Vec<_>, Vec<_>) = more.filter(|(_, key)| first[key] == at).unzip();
+            match lines.iter().any(|line| fold::is_error(line)) {
+                true => self.failures.push(Failure {
+                    lines,
+                    key,
+                    rest: failure.rest,
+                    at: failure.at + own,
+                    ..Failure::default()
+                }),
+                false => {
+                    let lines = lines.into_iter().zip(key);
+                    let lines = lines.map(|(text, key)| Line { text, key });
+                    self.others.extend(lines.chain(failure.rest));
+                }
+            }
+            let line = usize::from(is_title);
+            self.summaries.push(Line {
+                text: failure.lines.swap_remove(line),
+                key: failure.key.swap_remove(line),
+            });
+        }
+        // What a list says of a test stands above, where its lines are.
+        let tests = self
+            .failures
+            .iter()
+            .filter(|failure| failure.test.is_some());
+        let said: HashSet<&String> = tests.flat_map(|failure| &failure.lines).collect();
+        let is_new = |line: &Line| {
+            if said.contains(&line.text) {
+                return false;
+            }
+            let listed = MAVEN_LISTED.captures(&line.text);
+            let listed = listed.as_ref().and_then(|found| found.name("text"));
+            let text = match listed {
+                Some(text) => Some(text.as_str()),
+                // The reason that Vitest prints below a cross
+                None => line.text.trim_start().strip_prefix("→ "),
+            };
+            text.is_none_or(|text| !said.iter().any(|line| line.contains(text)))
+        };
+        self.summaries.retain(is_new);
+        self.others.retain(is_new);
+    }
+}
+
+/// Only stands below the first panic of a program, whichever test that is.
+const RUST_NOTE: &str =
+    "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace";
+
+/// Whether this one only tells that others have failed, and they are there.
+fn is_repeat(all: &[Failure], at: usize, first: &HashMap<String, usize>) -> bool {
+    let failure = &all[at];
+    let line = &*failure.lines[0];
+    let is_test = |other: &Failure| other.test.is_some();
+    if let Some(name) = MAVEN_LISTED.captures(line) {
+        // `HostTest.amount:7 ...` for the test `com.x.HostTest.amount`
+        let name = format!(".{}", &name["name"]);
+        return all[..at].iter().any(|other| {
+            let test = other.test.as_ref();
+            test.is_some_and(|test| {
+                let whole = test.name.split(['(', '{', '[']).next().unwrap_or_default();
+                test.runner == Runner::Maven && format!(".{whole}").ends_with(&name)
+            })
+        });
+    }
+    if line.starts_with("* What went wrong:") {
+        // The title, the task, and this
+        let reason = failure.lines.get(2);
+        return reason.is_some_and(|line| IS_ABOVE.is_match(line)) && at > 0;
+    }
+    if GO_PACKAGE.is_match(line) {
+        let before = all[..at].iter().rev();
+        let mut own = before.take_while(|other| !GO_PACKAGE.is_match(&other.lines[0]));
+        return own.any(|other| is_test(other) || PLACE.is_match(&other.key[0]));
+    }
+    if JEST_FILE.is_match(line) {
+        // Its tests follow.
+        return all.get(at + 1).is_some_and(is_test);
+    }
+    if line.starts_with("[ERROR] ") && failure.test.is_none() {
+        // Maven repeats the errors of the compiler.
+        return first[&failure.key[0]] < at;
+    }
+    false
 }
 
 impl Failure {
@@ -462,9 +811,23 @@ static BORDER: LazyLock<Regex> = LazyLock::new(|| {
     ))
 });
 
-/// Tells that something has failed, but not what.
-static BANNER: LazyLock<Regex> =
-    LazyLock::new(|| regex(r"^(?:={3,} (?:FAILURES|ERRORS) ={3,}|FAIL|FAILED|ERRORS?|failures:)$"));
+/// Go: the result of a package, whose tests stand before it.
+static GO_PACKAGE: LazyLock<Regex> =
+    LazyLock::new(|| regex(r"^FAIL\t\S+(?:\t[\d.]+s| \[(?:build|setup) failed\])$"));
+static GO_PASSED: LazyLock<Regex> = LazyLock::new(|| regex(r"^--- (?:PASS|SKIP): "));
+
+/// Jest: the file whose tests follow.
+static JEST_FILE: LazyLock<Regex> = LazyLock::new(|| regex(r"^\s*FAIL \S+(?: \([\d.]+ m?s\))?$"));
+
+/// Maven: a test in the list at the end of a module.
+static MAVEN_LISTED: LazyLock<Regex> = LazyLock::new(|| {
+    regex(r"^\[ERROR\] {2,}(?P<name>[\w$]+\.[\w$]+)(?::\d+|->| »)(?: (?P<text>\S.*))?")
+});
+
+/// Gradle: the reason why a task has failed stands in its output.
+static IS_ABOVE: LazyLock<Regex> = LazyLock::new(|| {
+    regex(r"^\s*> (?:There were failing tests\b|Compilation (?:failed; see|error\. See)\b)")
+});
 
 /// The start of `src/a.rs:N: ...`, once it can be compared.
 static PLACE: LazyLock<Regex> = LazyLock::new(|| regex(r"^\S+\.\w+(?::N|\(N)"));
@@ -505,9 +868,10 @@ static TEMPORARY: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 
-static VARIABLE: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
-    let time = r"\d+(?:\.\d+)?\s?(?:ns|µs|us|ms|s|m|secs?|seconds?|milliseconds|minutes?)\b";
-    [
+static VARIABLE: LazyLock<Vec<(Regex, &str)>> =
+    LazyLock::new(|| {
+        let time = r"\d+(?:\.\d+)?\s?(?:ns|µs|us|ms|s|m|secs?|seconds?|milliseconds|minutes?)\b";
+        [
         (r"\b0x[0-9a-fA-F]+", "0xN"),
         // A time at the start, as in most logs of servers
         (
@@ -516,6 +880,18 @@ static VARIABLE: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
         ),
         (r"(\bthread '[^']*') \(\d+\)", "$1 (N)"),
         (r"\b(goroutine|[Tt]hread[- #]|tid[ =:])\s?\d+\b", "${1}N"),
+        // Of a list, and how far the tests are
+        (r"^(\s*not ok) \d+\b", "$1 N"),
+        (r"^\s*\d+\) ", "N) "),
+        (r"(\.py::.*) \[ *\d+%\]$", "$1 [N%]"),
+        (r"^\[gw\d+\] \[ *\d+%\]", "[gwN]"),
+        (
+            &format!(r"^(\s*[A-Z][A-Za-z-]+) +\[ *{time}\](?: +\([ \d]+/\d+\))?"),
+            "$1 [TIME]",
+        ),
+        (&format!(r"^(\[(?:INFO|ERROR)\] .*) \[ *{time}\]$"), "$1 [TIME]"),
+        (&format!(r"\b(Time elapsed:) {time}"), "$1 TIME"),
+        (&format!(r"^(\(fail\) .*) \[{time}\]$"), "$1 [TIME]"),
         // `a.rs:3:5`, `a.ts(3,5)`, `line 3`, `3:5 error`, `3 | let x`
         (r"(\.[A-Za-z]\w*):\d+(?::\d+)?\b", "$1:N"),
         (r"(\.[A-Za-z]\w*)\(\d+(?:, ?\d+)?\)", "$1(N)"),
@@ -527,11 +903,13 @@ static VARIABLE: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
         (&format!(r"\((?:in )?{time}\)"), "(TIME)"),
         (&format!(r"\b(in|after|took) {time}"), "$1 TIME"),
         (&format!(r"\t{time}$"), "\tTIME"),
-        (&format!(r"^(\s*[✓✔✕✗✘√×] .*) {time}$"), "$1 TIME"),
+        (&format!(r"^(\s*[✓✔✕✗✘√×❯] .*) {time}$"), "$1 TIME"),
+        // Vitest: `Duration  142ms (tests 44%, import 29%)`, in any order
+        (&format!(r"^\s*Duration +{time} \(.*%.*\)$"), "Duration"),
     ]
     .map(|(pattern, by)| (regex(pattern), by))
     .into()
-});
+    });
 
 /// Lines that are only about times, such as `Time: 0.5 s, estimated 1 s`.
 static TIMES: LazyLock<Regex> =

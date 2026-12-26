@@ -1,0 +1,32 @@
+
+ RUN  v5.1.2 /repo/vi
+
+ ❯ a.test.js (3 tests | 1 failed) 6ms
+   × c 4ms
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  a.test.js > c
+AssertionError: expected 3 to be 4 // Object.is equality
+
+- Expected
++ Received
+
+- 4
++ 3
+
+ ❯ a.test.js:5:33
+      3| test('ok 0',()=>{});
+      4| test('b',()=>{if(n>=2)expect(1).toBe(2)});
+      5| test('c',()=>{if(n>=1)expect(3).toBe(4)});
+       |                                 ^
+      6|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯
+
+
+ Test Files  1 failed (1)
+      Tests  1 failed | 2 passed (3)
+   Start at  07:19:09
+   Duration  114ms (import 37%, tests 30%, transform 19%, worker 13%, environment 1%)
+

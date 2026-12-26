@@ -1,0 +1,52 @@
+
+ RUN  v5.1.2 /repo/vi
+
+ ❯ a.test.js (3 tests | 2 failed) 7ms
+   × b 4ms
+   × c 1ms
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 2 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  a.test.js > b
+AssertionError: expected 1 to be 2 // Object.is equality
+
+- Expected
++ Received
+
+- 2
++ 1
+
+ ❯ a.test.js:4:33
+      2| const n=+fs.readFileSync(process.env.NF,'utf8');
+      3| test('ok 0',()=>{});
+      4| test('b',()=>{if(n>=2)expect(1).toBe(2)});
+       |                                 ^
+      5| test('c',()=>{if(n>=1)expect(3).toBe(4)});
+      6|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/2]⎯
+
+ FAIL  a.test.js > c
+AssertionError: expected 3 to be 4 // Object.is equality
+
+- Expected
++ Received
+
+- 4
++ 3
+
+ ❯ a.test.js:5:33
+      3| test('ok 0',()=>{});
+      4| test('b',()=>{if(n>=2)expect(1).toBe(2)});
+      5| test('c',()=>{if(n>=1)expect(3).toBe(4)});
+       |                                 ^
+      6|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/2]⎯
+
+
+ Test Files  1 failed (1)
+      Tests  2 failed | 1 passed (3)
+   Start at  07:19:09
+   Duration  140ms (transform 48%, import 23%, tests 20%, worker 8%)
+

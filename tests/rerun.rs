@@ -119,7 +119,7 @@ fn a_report_says_what_is_new_and_what_is_gone() {
     );
     let lines = cargo_test(&now, 2).lines().count();
     let start = format!(
-        "[ash] same command as #1: 2 new, 7 unchanged, 2 not seen this time; {lines} lines\n"
+        "[ash] same command as #1: 1 new, 2 unchanged, 1 not seen this time; {lines} lines\n"
     );
     assert!(rest.starts_with(&start), "{rest}");
     let new = "---- gamma::reads_11 stdout ----\nthread 'gamma::reads_11' (4022) panicked at \
@@ -188,6 +188,184 @@ fn a_value_that_has_changed_is_shown() {
     assert!(output.out.contains(expected), "{}", output.out);
 }
 
+/// What the tool has printed for three tests: `b` and `c` have failed, or only
+/// `c`. That of Maven is put together from a longer output.
+fn printed(tool: &str, failed: u8) -> String {
+    let file = format!(
+        "{}/tests/logs/{tool}-{failed}.txt",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    // A short output is shown as a whole.
+    "one more line that says nothing\n".repeat(80) + &fs::read_to_string(file).unwrap()
+}
+
+/// Criterion 73: a test counts once, wherever its name is printed, and what only
+/// counts tests is none.
+#[test]
+fn each_test_counts_once_and_a_summary_does_not() {
+    let changes = [
+        ("left: 3", "left: 5"),
+        ("3 == 4", "5 == 4"),
+        ("expected 3 to be", "expected 5 to be"),
+        ("Received: 3", "Received: 5"),
+        ("got 3 want", "got 5 want"),
+        ("3 !== 4", "5 !== 4"),
+        ("3 != 4", "5 != 4"),
+        ("was: <4>", "was: <5>"),
+        ("AssertionError at", "IllegalStateException at"),
+    ];
+    let tools = [
+        ("bun", "1 fail"),
+        ("cargo", "test result: FAILED. 2 passed; 1 failed; "),
+        ("go", ""),
+        ("gradle", "3 tests completed, 1 failed"),
+        ("jest", "Tests:       1 failed, 2 passed, 3 total"),
+        ("maven", "[ERROR] Tests run: 3, Failures: 1, "),
+        ("mocha", "1 failing"),
+        ("node", "# fail 1"),
+        ("pytest", " 1 failed, 2 passed in "),
+        ("pytestq", "1 failed, 2 passed in "),
+        ("spec", "ℹ fail 1"),
+        ("unittest", "FAILED (failures=1)"),
+        ("vitest", "Tests  1 failed | 2 passed (3)"),
+    ];
+    let compared = |tool: &str, summary: &str| {
+        let workspace = Workspace::new();
+        let (two, one) = (printed(tool, 2), printed(tool, 1));
+        let run = |log: &str, expected: &str| {
+            let out = fail(&workspace, &[], log).out;
+            assert!(out.contains(expected), "{tool}, {expected}: {out}");
+            out
+        };
+        run(&two, " exit=101 ");
+        let out = run(&one, ": 0 new, 1 unchanged, 1 not seen this time; ");
+        assert!(!out.contains("new, but not recognised"), "{tool}: {out}");
+        if !summary.is_empty() {
+            let (_, changed) = out.split_once("summary, which has changed:\n").unwrap();
+            assert!(changed.contains(summary), "{tool}: {out}");
+        }
+        run(&two, ": 1 new, 1 unchanged, 0 not seen this time; ");
+        let out = run(&two, ": 0 new, 2 unchanged, 0 not seen this time; ");
+        assert!(!out.contains("has changed"), "{tool}: {out}");
+        run(&one, ": 0 new, 1 unchanged, 1 not seen this time; ");
+        let mut other = one.clone();
+        for (from, to) in changes {
+            other = other.replace(from, to);
+        }
+        assert_ne!(other, one, "{tool}");
+        let out = run(&other, ": 1 new, 0 unchanged, 0 not seen this time; ");
+        let (_, new) = out.split_once("\nnew:\n").unwrap();
+        assert!(
+            changes.iter().any(|(_, to)| new.contains(to)),
+            "{tool}: {out}"
+        );
+    };
+    // Some versions of Maven have another word before them.
+    let maven = printed("maven", 1).replace("[INFO] BUILD", "[ERROR] BUILD");
+    assert!(maven.contains("[ERROR] BUILD FAILURE"));
+    let workspace = Workspace::new();
+    let modules = |time| format!("[ERROR] x ....... FAILURE [  0.{time} s]\n{maven}");
+    fail(&workspace, &[], &modules(785));
+    let out = fail(&workspace, &[], &modules(1)).out;
+    assert!(out.contains(": 0 new, 1 unchanged, 0 not seen"), "{out}");
+    std::thread::scope(|scope| {
+        for (tool, summary) in tools {
+            scope.spawn(move || compared(tool, summary));
+        }
+    });
+}
+
+/// Criterion 73: what is taken for no failure is still shown.
+#[test]
+fn a_failure_that_only_a_summary_tells_is_not_lost() {
+    let workspace = Workspace::new();
+    let passing = "one more line that says nothing\n".repeat(80);
+    let run = |log: &str| fail(&workspace, &[], &(passing.clone() + log)).out;
+    // With nothing but a count, there is nothing to compare.
+    run("2 tests failed\n");
+    let out = run("1 test failed\n");
+    assert!(!out.contains("same command as"), "{out}");
+    assert!(out.contains("1 test failed\n"), "{out}");
+
+    // One in a form that nobody knows, next to one that is known
+    let known = "error: the first one\n\n";
+    run(&(known.to_owned() + "Tests:       1 failed, 1 total\n"));
+    let out = run(&format!(
+        "(!) second one\n{known}Tests:       2 failed, 2 total\n"
+    ));
+    for text in [
+        ": 0 new, 1 unchanged, 0 not seen",
+        "summary, which has changed:\n  Tests:       2 failed, 2 total\n",
+        "new, but not recognised as an error:\n  (!) second one\n",
+    ] {
+        assert!(out.contains(text), "{text}: {out}");
+    }
+    // The count alone says so as well.
+    let out = run(&(known.to_owned() + "Tests:       3 failed, 3 total\n"));
+    assert!(out.contains("  Tests:       3 failed, 3 total\n"), "{out}");
+    let out = run(&(known.to_owned() + "Tests:       3 failed, 3 total\n"));
+    assert!(
+        out.contains("summary, as in #5:\n  Tests:       3 failed, 3 total\n"),
+        "{out}"
+    );
+
+    // A package of Go, a file of Jest and a task of Gradle can fail without the
+    // name of a test.
+    let go = "--- FAIL: TestA (0.00s)\n    a_test.go:3: no\nFAIL\nFAIL\tdemo/a\t0.01s\n";
+    run(go);
+    let out = run(&(go.to_owned() + "exit status 3\nFAIL\tdemo/b\t0.01s\n"));
+    assert!(out.contains(": 1 new, 1 unchanged, "), "{out}");
+    assert!(out.contains("new:\nFAIL\tdemo/b\t0.01s\n"), "{out}");
+    let jest = "FAIL ./a.js\n  \u{25cf} adds\n\n    no\n\n";
+    run(jest);
+    let out = run(&(jest.to_owned() + "FAIL ./b.js\n\nTests: 1 failed, 1 total\n"));
+    assert!(out.contains(": 1 new, 1 unchanged, "), "{out}");
+    assert!(out.contains("new:\nFAIL ./b.js\n"), "{out}");
+    let wrong = "* What went wrong:\nExecution failed for task ':lint'.\n> ";
+    let start = format!("{known}> Task :lint FAILED\n\n{wrong}");
+    run(&(start.clone() + "3 files are not formatted\n"));
+    let out = run(&(start + "4 files are not formatted\n"));
+    assert!(out.contains(": 1 new, 1 unchanged, "), "{out}");
+    assert!(out.contains("> 4 files are not formatted\n"), "{out}");
+}
+
+/// Gradle 9 prints the errors of the compiler twice.
+#[test]
+fn an_error_of_the_compiler_counts_once() {
+    let workspace = Workspace::new();
+    let error =
+        "/w/Calc.java:1: error: incompatible types\npublic class Calc { }\n             ^\n";
+    let gradle = |error: &str| {
+        let indented: String = error.lines().map(|line| format!("  {line}\n")).collect();
+        let task = "> Task :compileJava UP-TO-DATE\n".repeat(80);
+        format!(
+            "{task}> Task :compileJava FAILED\n{error}1 error\n\nFAILURE: Build failed with an \
+             exception.\n\n* What went wrong:\nExecution failed for task ':compileJava' (registered \
+             by plugin class 'x').\n> Compilation failed; see the compiler output below.\n{indented}  \
+             1 error\n\n* Try:\n> Check your code and dependencies to fix the compilation \
+             error(s)\n\nBUILD FAILED in 735ms\n1 actionable task: 1 executed\n"
+        )
+    };
+    fail(&workspace, &[], &gradle(error));
+    let out = fail(&workspace, &[], &gradle(error)).out;
+    assert!(out.contains(": 0 new, 1 unchanged, 0 not seen"), "{out}");
+    let other = error.replace("types", "values");
+    let out = fail(&workspace, &[], &gradle(&other)).out;
+    assert!(out.contains(": 1 new, 0 unchanged, 1 not seen"), "{out}");
+}
+
+/// What a test of Go has said is no failure if the test has passed.
+#[test]
+fn only_tests_of_go_that_have_failed_count() {
+    let workspace = Workspace::new();
+    let passing = "=== RUN   TestX\n    a_test.go:3: tries\n--- PASS: TestX (0.00s)\n".repeat(40);
+    let failing = "=== RUN   TestA\n    a_test.go:7: no\n    a_test.go:8: nor this\n--- FAIL: \
+                   TestA (0.00s)\nFAIL\nFAIL\tdemo\t0.00s\n";
+    fail(&workspace, &[], &(passing.clone() + failing));
+    let out = fail(&workspace, &[], &(passing + failing)).out;
+    assert!(out.contains(": 0 new, 1 unchanged, 0 not seen"), "{out}");
+}
+
 /// Each test counts for itself, also if only its name differs.
 #[test]
 fn failures_of_gradle_are_told_apart() {
@@ -227,7 +405,7 @@ fn what_differs_each_time_is_no_change() {
     for seed in 2..5 {
         let output = fail(&workspace, &[], &cargo_test(&PARTS, seed));
         let expected = format!(
-            "same command as #{}: 0 new, 9 unchanged, 0 not seen",
+            "same command as #{}: 0 new, 3 unchanged, 0 not seen",
             seed - 1
         );
         assert!(output.out.contains(&expected), "{}", output.out);
@@ -246,7 +424,7 @@ fn a_build_that_breaks_off_does_not_look_like_a_fix() {
     assert!(
         output
             .out
-            .contains("1 new, 0 unchanged, 9 not seen this time"),
+            .contains("1 new, 0 unchanged, 3 not seen this time"),
         "{}",
         output.out
     );

@@ -88,4 +88,12 @@ fn reasons_of_a_build_with_maven() {
             assert_eq!(out.matches(&line).count(), 1, "{line}");
         }
     }
+    // Each of the eight tests counts once.
+    let line = "mvn -B -ntp -fae -Dmaven.repo.local=repository test";
+    let args = ["run", "--detach-after", "off", "--timeout", "10m", line];
+    let first = workspace.run(&args);
+    let second = workspace.run(&args);
+    println!("$ {line}\n{}\n$ {line}\n{}", first.out, second.out);
+    let counts = ": 0 new, 8 unchanged, 0 not seen this time; ";
+    assert!(second.out.contains(counts));
 }

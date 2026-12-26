@@ -1,0 +1,21 @@
+FAIL ./j.spec.js
+  ● c
+
+    expect(received).toBe(expected) // Object.is equality
+
+    Expected: 4
+    Received: 3
+
+      3 | test('ok 0',()=>{});
+      4 | test('b',()=>{if(n>=2)expect(1).toBe(2)});
+    > 5 | test('c',()=>{if(n>=1)expect(3).toBe(4)});
+        |                                 ^
+      6 |
+
+      at Object.toBe (j.spec.js:5:33)
+
+Test Suites: 1 failed, 1 total
+Tests:       1 failed, 2 passed, 3 total
+Snapshots:   0 total
+Time:        0.176 s, estimated 1 s
+Ran all test suites matching j.spec.js.

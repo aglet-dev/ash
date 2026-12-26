@@ -228,6 +228,8 @@ fn builds_of_gradle_and_their_daemon() {
     );
     let output = project.ash(&["again"]);
     assert_eq!(output.exit, 1);
+    let counts = ": 1 new, 14 unchanged, 1 not seen this time; ";
+    assert!(output.out.contains(counts));
     let (new, rest) = output.out.split_once("unchanged since #1").unwrap();
     let (_, gone) = rest.split_once("not seen this time").unwrap();
     assert!(new.contains(&format!("{failing}5")) && !new.contains(&format!("{failing}4")));
