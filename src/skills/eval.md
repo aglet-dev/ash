@@ -60,7 +60,7 @@ What the script returns is printed as JSON, or else what it has written with `co
   column }`, also titles and summaries. `moreErrors` counts the others. `file` is `null` unless the
   form is clear and the file is there, so use `errors.filter(e => e.file)`. Only `code` tells
   whether it was a success. `logLine` is for `ash log RUN:LINE`.
-- `reasons` says why tests of Gradle or Maven have failed, as `{ test, logLine, text }`, from their result files.
+- `reasons` has why tests of Gradle or Maven have failed, as `{ test, logLine, text }`.
 - Values from files with variables reach the script, but what it returns or prints has `***` instead.
 - `input` is a string that the command reads. It is not kept, so it can hold a secret.
 - With `detachAfterMs`, a command that takes longer goes on in the background: `status` is
@@ -95,13 +95,13 @@ return { code: test.code, errors: test.errors, diffs: edit.files.map(f => f.diff
 EOF
 ```
 
-If you know the change already, the second one is enough. `aed skills apply` explains the text.
+If you know the change, the second one is enough. `aed skills apply` explains the text.
 
 - The array has what stands after `ard` or `aed` on a command line, with their options, as in
   `ash.ard(['symbol', 'src/a.rs', 'open_file'])` or `ash.aed(['replace', 'old', 'new', 'a.rs'])`.
 - `--edit` names each file or directory that `ash.aed` may change, once for each: `--edit a.rs
-  --edit docs`. It counts from where you call `ash`, and paths in the script from `-C`. It shows
-  what will change, but is no protection: `ash.run` can still change any file.
+  --edit docs`. It counts from where you call `ash`, and paths in the script from `-C`. It
+  is no protection: `ash.run` can still change any file.
 - `ard read` returns `{ path, lines: [{ n, text }] }`, or `{ files }` with several of these. `aed`
   returns `{ files: [{ path, diff }], undo }` and more.
 - What a tool reports as an error is thrown, with its `code` and `data`. After `aed` has failed,
@@ -124,7 +124,7 @@ jobs, use `Promise.race` with `ash.wait`: the others go on.
 
 ## The end
 
-- All commands that still run then are ended, and `ash` names them. Do not forget `await`.
+- All commands that still run then are ended. Do not forget `await`.
 - After `--timeout`, 110 seconds by default, the script is ended with exit code 124. For long work,
   use `ash run`, or `detachAfterMs` and `ash.wait`.
 - The exit code is 0 even if commands have failed. To fail, `throw new Error('...')`: 1 stands for
