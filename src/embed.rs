@@ -409,8 +409,8 @@ impl Host {
     ///
     /// Once this returns, the run has its number and its record, and goes on
     /// whatever becomes of the caller. After an error, nothing runs. If the
-    /// caller is killed meanwhile, the run is among [`Host::runs`], or nothing
-    /// has started.
+    /// caller is killed meanwhile, the run is among [`Host::runs`] at once, or
+    /// nothing has started and nothing will.
     ///
     /// A program that is missing is no error here but the result of the run. The
     /// command has no input.
