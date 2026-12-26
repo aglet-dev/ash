@@ -256,8 +256,18 @@ impl Watch {
         let limit = Duration::from_millis(self.ready.timeout_ms);
         self.deadline = (!limit.is_zero()).then(|| started_at + limit);
         let beginning = self.wait(job.log.as_path(), || Ok(load()?.is_open()))?;
+        let mut record = load()?;
+        if beginning == Beginning::Runs && self.ready.has_condition() {
+            // Its process can be ready before the record has it, which takes some
+            // milliseconds on a slow disk.
+            let mut pause = Pause::default();
+            while record.pid().is_none() && record.is_open() && pause.start.elapsed() < FIRST_LOOK {
+                pause.take();
+                record = load()?;
+            }
+        }
         Ok(Started {
-            record: load()?,
+            record,
             beginning,
             waited: started_at.elapsed(),
             last_answer: self.last_answer.filter(|_| !self.has_answered),

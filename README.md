@@ -45,9 +45,8 @@ test result: ok. 12 passed; 0 failed
 **Status: in development.** All of this works, but options may still change before version 1.0.
 [REQ.md](REQ.md) (in Chinese) has the whole plan.
 
-**The only supported platform is macOS on Apple silicon (arm64).** The others come later.
-It is developed on Linux, where it works too, but nobody promises that. The code for Windows is
-not up to date and does not build.
+**It runs on macOS on Apple silicon (arm64), and on Linux on x86_64 and aarch64.** The others
+come later. The code for Windows is not up to date and does not build.
 
 It is the third tool of [aglet.dev](https://aglet.dev), after
 [ard](https://github.com/aglet-dev/ard) (read) and [aed](https://github.com/aglet-dev/aed)
@@ -112,7 +111,8 @@ This one leads to the others, so they do not have to be saved.
 
 ## Installing
 
-`ash` runs on macOS on Apple silicon. Download `ash-VERSION-aarch64-apple-darwin.tar.gz` from the
+There is a package for macOS on Apple silicon. Those for Linux come with the next release; until
+then, [build it](#building). Download `ash-VERSION-aarch64-apple-darwin.tar.gz` from the
 [releases](https://github.com/aglet-dev/ash/releases), unpack it and put the program `ash` on your
 `PATH`. It is not signed or notarized. After a download with a browser, macOS refuses to open it
 until you remove the mark: `xattr -d com.apple.quarantine ash`.
@@ -423,6 +423,24 @@ the time limit, all processes of the command are asked to end, and killed 2 seco
 - A process that clears its variables, or a program of macOS itself, is out of reach once it has left
   the command.
 
+- On Linux, some systems end everything of a user who logs out, such as systemd with
+  `KillUserProcesses=yes`. That also ends jobs in the background.
+- In a container without an init process, nobody takes note of the end of a supervisor. Start it with
+  `docker run --init`.
+
+## Use as a library
+
+Another program in Rust can start commands with `ash` that go on whatever becomes of it, such as after
+the end of an SSH connection. It has its own folder for the state, and its own name and commands
+in the texts. The module `ash::embed` is the whole interface, and its documentation says what holds:
+
+```toml
+ash = { path = "vendor/ash", default-features = false }
+```
+
+Without the default features, there is no script engine to build. [examples/remote.rs](examples/remote.rs) is a
+small program that does all of it.
+
 ## Developing
 
 ```sh
@@ -435,6 +453,12 @@ cargo test --release --test performance -- --ignored --nocapture
 ```sh
 cargo test --test gradle -- --ignored --nocapture --test-threads=1
 cargo test --test maven -- --ignored --nocapture
+```
+
+The library alone, as another program has it:
+
+```sh
+cargo test --no-default-features --lib --examples --test embed --test embed_threads
 ```
 
 A log is read with the code in `vendor/ard`, a submodule. After an update of it, run the tests

@@ -61,10 +61,12 @@ fn the_time_limit_ends_what_a_shell_has_started() {
     // A number that no other process has, to look for.
     let seconds = format!("30.{}", std::process::id());
     let count = || {
-        let output = std::process::Command::new("ps")
-            .args(["-axo", "args"])
-            .output()
-            .unwrap();
+        let ps = |args: &[&str]| std::process::Command::new("ps").args(args).output();
+        let mut output = ps(&["-axo", "args"]).unwrap();
+        if !output.status.success() {
+            // That of BusyBox always lists all.
+            output = ps(&["-o", "args"]).unwrap();
+        }
         let text = String::from_utf8_lossy(&output.stdout).into_owned();
         let wanted = format!("sleep {seconds}");
         text.lines().filter(|line| *line == wanted).count()

@@ -78,10 +78,14 @@ fn many_threads_start_commands(state: &Path) {
     assert_eq!(numbers, all.collect());
     // No supervisor that has ended waits for this process to take note of it.
     let has_children = || {
-        let output = Command::new("ps")
-            .args(["-A", "-o", "ppid=,stat="])
-            .output();
-        let output = String::from_utf8(output.unwrap().stdout).unwrap();
+        let ps = |args: &[&str]| Command::new("ps").args(args).output().unwrap();
+        let mut output = ps(&["-A", "-o", "ppid=,stat="]);
+        if !output.status.success() {
+            // That of BusyBox always lists all.
+            output = ps(&["-o", "ppid,stat"]);
+        }
+        assert!(output.status.success());
+        let output = String::from_utf8(output.stdout).unwrap();
         let own = std::process::id().to_string();
         output.lines().any(|line| {
             let mut words = line.split_ascii_whitespace();
