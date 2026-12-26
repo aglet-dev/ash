@@ -11,8 +11,7 @@ ash run -C api 'cargo build && cargo test'               # a command line
 ash run --shell 'for f in *.rs; do wc -l "$f"; done'     # a text for the shell
 ```
 
-- After `--`, everything is passed on as it is, even `'$HOME'`, `'&&'` or a single argument
-  with spaces. Only `KEY=VALUE` before the program sets a variable.
+- After `--`, everything is passed on as it is, even `'$HOME'` or `'&&'`. Only `KEY=VALUE` before the program sets a variable.
 - A single argument without `--` is a command line. `ash` reads it by itself, the same way on
   every system.
 - `--shell` runs `sh -c` on Unix and `cmd /C` on Windows.
@@ -40,7 +39,7 @@ ash run -C api -C web -- git status --short
 Each `-C` is a target. All are checked before anything runs. They run at the same time, 4 at
 most, and `-j 1` runs one after the other. The output comes in the order of the command
 line, never mixed. One failure does not stop the others, unless you add `--fail-fast`: then the
-others are ended or not started, and listed as `cancelled`.
+others are ended or not started.
 
 If `ash bind` has given directories names, `ash @api -- cargo test` runs in one of them with its
 variables, and `ash @all -- git status` in all. Options come before the command. `-s api` does
@@ -55,32 +54,30 @@ of `KEY=VALUE` before the command counts, then that of `--env-file`, then those 
 
 If the command prints a value from the file, `ash` shows `***`, also with `--raw`. It does not hide
 values of less than 8 characters, encoded ones, common words, existing paths or what you type. The log on
-this machine has the output as it was, also after `ash end`: `ash end --delete-logs` deletes it.
+this machine has the output as it was, until `ash end --delete-logs`.
 
 The file has lines such as `KEY=value`, `export KEY=value  # comment`, `KEY='as it is, $ and \ too'`
 and `KEY="a\tb"`, with `\n`, `\r`, `\t`, `\"`, `\\`, `\$` and `` \` ``. Values in quotes can have
-several lines. A `$` or a `\` elsewhere is refused, and nothing runs. The message has the number of the
-line, never what it says.
+several lines. A `$` or a `\` elsewhere is refused. The message has the number of the line.
 
 ## Output
 
 - Without `-C` or a name, the command runs in the directory of `ash use`, or else in the current one.
   The first line has the whole path.
-- Up to 2000 characters are shown whole, without colours and progress bars.
+- Up to 2000 characters are shown whole, without colours.
 - Of a longer failure, you see the lines that look like errors with what belongs to them, and the
-  end. If no line looks like one, `ash` says so. The reason may then be in what is left out.
-- Every failed test that the log names is shown, or listed with its line. If there is no room
-  for that, the last line says how many are missing.
-- `[ash: result file]` below a failed test of Gradle or Maven, and the lines with `|` that follow, have the
-  reason from the XML file of this run. They are not in the log. There is no need to open these files, unless a
-  line at the end says that they do not help.
+  end. If no line looks like one, `ash` says so.
+- Every failed test that the log names is shown, or listed with its line. If there is no room, the
+  last line says how many are missing.
+- `[ash: result file]` and the lines with `|` below it are not in the log. They have the reason from the
+  XML files of Gradle or Maven, so there is no need to open these.
 - A longer success is shown up to `--max-chars`, or else its last 20 lines.
 - `[ash: lines 22-240 left out]` marks what is missing. `ash log 12:22-240` prints it. Tests that
   have passed are only counted. `[ash: 24 more like this: src/a.rs:2:15, 3:15]` has the places of
   the same warning.
 - If the same command has failed here before, only the failures that are new or different are shown,
   and one line for each of the others. `--full` shows the output as usual.
-- `--raw` prints everything as it came. With one target, nothing else is on standard output.
+- `--raw` prints everything as it came.
 
 `exit=N` in the first line becomes `timeout`, `signal=SIGSEGV`, `spawn-error` (not found or
 not executable), `interrupted`, `stopped` (by `ash stop` or `ash end`),
