@@ -38,6 +38,8 @@ impl Supervisor {
                 is_locked: true,
                 concurrency,
                 fail_fast: false,
+                is_alone: false,
+                name: None,
             }),
         )
         .unwrap();

@@ -26,6 +26,7 @@ use crate::protocol::{Job, Left};
 use crate::record::Record;
 use crate::targets::{Env, Origin, Place};
 use crate::text::{Text, ash};
+use crate::voice;
 
 const MAX_ID: usize = 100;
 const STATE: &str = "session.json";
@@ -314,6 +315,9 @@ pub struct Session {
     pub id: String,
     pub(crate) root: PathBuf,
     pub(crate) folder: PathBuf,
+    /// Time after which it expires, if a program that has `ash` as a library has
+    /// set that. Variables do not count then. Zero stands for never.
+    pub(crate) own_ttl: Option<Duration>,
 }
 
 impl Session {
@@ -322,20 +326,40 @@ impl Session {
     /// was called.
     pub fn open(given: Option<&str>, dir: &Path) -> Result<Self, Error> {
         let id = id(given, variable, dir)?;
-        let root = root()?;
+        Self::open_in(root()?, id, None)
+    }
+
+    /// The same for a session below another folder, which only holds sessions.
+    pub(crate) fn open_in(
+        root: PathBuf,
+        id: String,
+        own_ttl: Option<Duration>,
+    ) -> Result<Self, Error> {
         private_folder(&root)?;
         let folder = root.join(&id);
-        let session = Self { id, root, folder };
+        let session = Self {
+            id,
+            root,
+            folder,
+            own_ttl,
+        };
         if session.exists() {
             private_folder(&session.folder)?;
-            let ttl = session_ttl(variable)?;
+            let ttl = session.ttl()?;
             if session.is_expired(ttl) {
                 cleanup::expire(&session, ttl)?;
             }
             session.touch();
         }
-        cleanup::sweep_if_due(&session.root);
+        cleanup::sweep_if_due(&session);
         Ok(session)
+    }
+
+    fn ttl(&self) -> Result<Option<Duration>, Error> {
+        match self.own_ttl {
+            Some(ttl) => Ok(Some(ttl)),
+            None => session_ttl(variable),
+        }
     }
 
     pub fn exists(&self) -> bool {
@@ -406,11 +430,14 @@ impl Session {
         };
         // Going on without it could run a command in another directory.
         serde_json::from_slice(&bytes).map_err(|error| {
-            let message = format!(
-                "the state of session {} is damaged: {error}\nto start it anew: {}",
-                self.id,
-                ash("end")
-            );
+            let message = match voice::is_own() {
+                true => format!(
+                    "the state of session {} is damaged: {error}\nto start it anew: {}",
+                    self.id,
+                    ash("end")
+                ),
+                false => format!("{} is damaged: {error}", path.display()),
+            };
             Error::new(ErrorCode::Session, message)
         })
     }
@@ -433,7 +460,7 @@ impl Session {
         let mut state = self.state()?;
         let result = change(&mut state)?;
         // The last one that was asked for stays.
-        if let Some(ttl) = session_ttl(variable)? {
+        if let Some(ttl) = self.ttl()? {
             state.ttl_ms = ttl.as_millis() as u64;
         }
         self.write(&state)?;

@@ -12,6 +12,12 @@ default-run = "ash"
 # The submodule is a package of its own.
 exclude = ["vendor"]
 
+[features]
+default = ["eval"]
+# `ash eval` and its script engine. The program always has it. Another program
+# that only wants to run commands leaves it out.
+eval = ["dep:rquickjs"]
+
 [dependencies]
 # Only what needs no grammar and no PDF: how it folds logs, cuts lines, writes
 # commands and finds similar names.
@@ -20,7 +26,7 @@ clap = { version = "4", default-features = false, features = ["std", "derive", "
 # The same as in ard.
 regex = "1"
 # QuickJS-NG, for `ash eval`.
-rquickjs = { version = "0.15", default-features = false, features = ["std"] }
+rquickjs = { version = "0.15", default-features = false, features = ["std"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 
@@ -33,12 +39,18 @@ strip = true
 [[bin]]
 name = "ash"
 path = "src/main.rs"
+required-features = ["eval"]
 
 # Small programs for the tests. No package contains it.
 [[bin]]
 name = "aid"
 path = "tests/common/aid.rs"
 test = false
+
+# This has a `main` of its own, as a program with `ash` in it.
+[[test]]
+name = "embed_threads"
+harness = false
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

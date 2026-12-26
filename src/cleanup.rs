@@ -148,7 +148,7 @@ fn rename(session: &Session) -> Result<PathBuf, Error> {
 /// about. The slow part is left to another process.
 pub fn expire(session: &Session, ttl: Option<Duration>) -> Result<(), Error> {
     if replace_with_note(session, ttl)? {
-        start_sweeper();
+        start_sweeper(session);
     }
     Ok(())
 }
@@ -328,30 +328,39 @@ fn wait_for_end(process: Identity, limit: Duration) -> bool {
 
 /// Looks for what nobody needs any more, once in a while and in a process of its
 /// own.
-pub fn sweep_if_due(root: &Path) {
-    let marker = root.join(SWEPT);
+pub fn sweep_if_due(session: &Session) {
+    let marker = session.root.join(SWEPT);
     if age(&marker).is_none_or(|age| age >= SWEEP_EVERY) && File::create(&marker).is_ok() {
-        start_sweeper();
+        start_sweeper(session);
     }
 }
 
-fn start_sweeper() {
-    let Ok(program) = std::env::current_exe() else {
+fn start_sweeper(session: &Session) {
+    let Ok(program) = process::own_program() else {
         return;
     };
     let mut command = Command::new(program);
     // Each session has its own limit, and this one is only for that of the call.
     command.arg(COMMAND).env_remove("ASH_SESSION_TTL");
+    command.arg(&session.root);
     command.env_remove(process::MARK);
     command.stdin(Stdio::null());
-    #[allow(clippy::zombie_processes, reason = "it outlives this process")]
-    let _ = command.stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let sweeper = command.stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    // It outlives a call of `ash`. Another program can run for long, and has to
+    // take note of its end.
+    if let Ok(mut sweeper) = sweeper
+        && session.own_ttl.is_some()
+    {
+        thread::spawn(move || sweeper.wait());
+    }
 }
 
 /// What fails is tried again later.
 pub fn main() -> io::Result<()> {
     process::detach_from_terminal();
-    let root = crate::session::root().map_err(io::Error::other)?;
+    // After the hidden command: the folder whose sessions to look at.
+    let root = std::env::args_os().nth(2).map(PathBuf::from);
+    let root = root.ok_or(io::ErrorKind::InvalidInput)?;
     private_folder(&root).map_err(io::Error::other)?;
     for folder in entries(&root).filter(|path| path.is_dir()) {
         let name = folder.file_name().unwrap_or_default().to_string_lossy();
@@ -367,6 +376,7 @@ pub fn main() -> io::Result<()> {
                 id: name.into_owned(),
                 root: root.clone(),
                 folder: folder.clone(),
+                own_ttl: None,
             };
             sweep(&session);
         }

@@ -23,6 +23,7 @@ use crate::secrets::Secrets;
 use crate::session::{Id, Position, Session, State};
 use crate::targets::{Origin, Place, directory};
 use crate::text::{ash, command_line};
+use crate::voice::name;
 
 /// Runs that are looked at to find the same command.
 const MAX_LOOKED_AT: usize = 200;
@@ -203,7 +204,8 @@ fn compare(old: &Log, new: &Log, before: u64) -> String {
         .collect();
 
     let mut text = format!(
-        "[ash] same command as #{before}: {} new, {} unchanged, {} not seen this time; {}\n",
+        "[{}] same command as #{before}: {} new, {} unchanged, {} not seen this time; {}\n",
+        name(),
         changed.len(),
         same.len(),
         gone.len(),
@@ -251,12 +253,12 @@ fn list(lines: &[String], max: usize) -> String {
     for (line, count) in counts.iter().take(max) {
         let times = match count {
             1 => String::new(),
-            count => format!(" [ash: {count} times]"),
+            count => format!(" [{}: {count} times]", name()),
         };
         let _ = writeln!(text, "  {}{times}", fold::cut(line, MAX_NAME));
     }
     if let Some(more) = counts.len().checked_sub(max).filter(|more| *more > 0) {
-        let _ = writeln!(text, "  [ash: {more} more]");
+        let _ = writeln!(text, "  [{}: {more} more]", name());
     }
     text
 }
@@ -319,7 +321,7 @@ impl Failure {
         let chosen = chosen.iter().take(MAX_REST).map(|line| line.text.clone());
         let mut lines: Vec<String> = self.lines.iter().cloned().chain(chosen).collect();
         if more > 0 {
-            lines.push(format!("[ash: {} left out]", plural(more, "line")));
+            lines.push(format!("[{}: {} left out]", name(), plural(more, "line")));
         }
         lines
     }

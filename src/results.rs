@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use crate::failures::{Failed, Finder, Runner, is_named};
 use crate::fold::{self, cut};
 use crate::secrets::Secrets;
+use crate::voice::name;
 use junit::Case;
 
 /// Bytes read of one file, and of all.
@@ -45,9 +46,7 @@ const MAX_BLOCK: usize = 200;
 /// The time of a file can be behind the clock by so much.
 const BEHIND: Duration = Duration::from_millis(20);
 
-/// Stands before a reason, which is no part of the log, and before each of its
-/// other lines.
-const MARK: &str = "  [ash: result file] ";
+/// Stands before each line of a reason but the first, which says where it is from.
 const MORE: &str = "  | ";
 /// Fewer characters of a longer reason would say too little.
 const MIN_SHOWN: usize = 160;
@@ -730,10 +729,11 @@ impl Shown {
             }
         };
         let texts: Vec<Text> = load(log).into_iter().map(text).collect();
+        let ash = name();
         let title = match texts.iter().filter(|text| text.line == 0).count() {
             0 => String::new(),
-            1 => "[ash: 1 failed test that only a result file names]\n".to_owned(),
-            count => format!("[ash: {count} failed tests that only the result files name]\n"),
+            1 => format!("[{ash}: 1 failed test that only a result file names]\n"),
+            count => format!("[{ash}: {count} failed tests that only the result files name]\n"),
         };
         Self::new(texts, title)
     }
@@ -827,7 +827,8 @@ impl Reason {
 
     /// The same, where each line says that it is not from the log.
     fn text(&self) -> String {
-        let marks = [MARK].into_iter().chain(std::iter::repeat(MORE));
+        let mark = format!("  [{}: result file] ", name());
+        let marks = [&*mark].into_iter().chain(std::iter::repeat(MORE));
         let lines = marks.zip(self.lines());
         lines
             .map(|(mark, line)| format!("{mark}{line}\n"))
@@ -837,23 +838,23 @@ impl Reason {
 
 /// The first lines, with a mark if something is missing.
 fn shortened(text: &str, max: usize) -> String {
-    const CUT: &str = "  | [ash: cut]\n";
+    let mark = format!("{MORE}[{}: cut]\n", name());
     if text.chars().count() <= max {
         return text.to_owned();
     }
     let mut short = String::new();
-    let mut left = max.saturating_sub(CUT.len());
+    let mut left = max.saturating_sub(mark.len());
     for line in text.split_inclusive('\n') {
         match left.checked_sub(line.chars().count()) {
             Some(rest) => left = rest,
             None if short.is_empty() => {
                 // Its mark takes some room as well.
-                const NOTE: usize = " [ash: 9999 characters left out]\n".len();
-                return cut(line.trim_end(), max.saturating_sub(NOTE)) + "\n";
+                let room = " [: 9999 characters left out]\n".len() + name().len();
+                return cut(line.trim_end(), max.saturating_sub(room)) + "\n";
             }
             None => break,
         }
         short += line;
     }
-    short + CUT
+    short + &mark
 }

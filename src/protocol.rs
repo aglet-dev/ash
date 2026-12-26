@@ -55,6 +55,14 @@ pub struct Start {
     pub concurrency: usize,
     /// Whether the first failure ends the others.
     pub fail_fast: bool,
+    /// Whether the jobs go on alone from the beginning, whatever becomes of the
+    /// process that has started them. The answer is `Detached`, once every other
+    /// call can find them.
+    #[serde(default)]
+    pub is_alone: bool,
+    /// The name in which to write, if that is not `ash`.
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 /// One command in one directory.

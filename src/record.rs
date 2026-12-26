@@ -17,6 +17,10 @@ pub struct Record {
     /// In milliseconds since 1970.
     pub started_at: u64,
     pub supervisor: Identity,
+    /// The start of the system that the processes belong to, if their times
+    /// count from there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boot: Option<String>,
     #[serde(flatten)]
     pub outcome: Outcome,
     /// The first process of each group that it has started. Only kept up to
@@ -33,6 +37,7 @@ impl Record {
             job: job.clone(),
             started_at: now_ms(),
             supervisor: Identity::own(),
+            boot: process::boot().map(str::to_owned),
             outcome: Outcome::new(Status::Queued, None),
             groups: Vec::new(),
         }
@@ -41,7 +46,10 @@ impl Record {
     /// Reads a record, with how the run stands at this moment. Nobody writes the
     /// end of a run whose supervisor was killed.
     pub fn load(path: &Path) -> Option<Self> {
-        let read = || -> Option<Self> { serde_json::from_slice(&fs::read(path).ok()?).ok() };
+        let read = || -> Option<Self> {
+            let record: Self = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+            Some(record.without_strangers())
+        };
         let is_open = |record: &Self| record.outcome.status.is_open();
         let record = read()?;
         if !is_open(&record) || process::is_running(record.supervisor) {
@@ -53,6 +61,17 @@ impl Record {
             record.outcome.status = Status::Lost;
         }
         Some(record)
+    }
+
+    /// Forgets processes from before the system has started anew. Others can have
+    /// their numbers now, and with much bad luck even their times.
+    fn without_strangers(mut self) -> Self {
+        if self.boot.is_some() && self.boot.as_deref() != process::boot() {
+            self.supervisor.start_time = 0;
+            self.groups.clear();
+            self.outcome.left.clear();
+        }
+        self
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {

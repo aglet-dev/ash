@@ -32,6 +32,7 @@ use crate::results;
 use crate::session::{LOCK, first_run, now_ms};
 use crate::targets::Variables;
 use crate::text::Text;
+use crate::voice;
 
 /// The hidden command that runs `main`.
 pub const COMMAND: &str = "__supervise";
@@ -56,6 +57,9 @@ pub fn main() -> io::Result<()> {
     let signals = process::watch_signals(&[STOP_ALL, STOP_SOME], false)?;
     let (mut from, to) = process::own_streams()?;
     if let Some(Request::Start(start)) = receive(&mut from)? {
+        if let Some(name) = &start.name {
+            voice::use_name(name);
+        }
         serve(&start, from, to, signals);
     }
     Ok(())
@@ -220,12 +224,18 @@ fn serve(start: &Start, mut from: File, to: File, signals: PipeReader) {
     }
     jobs.iter().for_each(Entry::save);
     drop(lock_of_session);
-    let shared = Mutex::new(Shared {
+    let mut shared = Shared {
         to,
         phase: Phase::Attached,
         jobs,
         folder: start.folder,
-    });
+    };
+    if start.is_alone {
+        // Before anything runs, so that an error over there means that nothing
+        // has.
+        shared.detach(Vec::new());
+    }
+    let shared = Mutex::new(shared);
     let next = AtomicUsize::new(0);
     let work = || {
         loop {

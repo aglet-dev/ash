@@ -16,7 +16,7 @@ const DEFAULT_CONCURRENCY: usize = 4;
 /// A command that takes longer goes on in the background.
 const DEFAULT_DETACH_AFTER: Duration = Duration::from_secs(15);
 /// For a command that can go on in the background.
-const DEFAULT_JOB_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+pub const DEFAULT_JOB_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// For one that cannot. Below the 120 seconds after which some hosts stop a
 /// command, so that `ash` is first, says so and shows the output.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(110);

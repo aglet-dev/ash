@@ -12,6 +12,7 @@ use crate::model::exit;
 use crate::protocol::{Job, Left, Masked, Outcome, Status};
 use crate::secrets::{self, Secrets};
 use crate::text::{ash, ash_words};
+use crate::voice::{self, command, name};
 
 /// A longer note is cut, such as one with a whole command line.
 const MAX_NOTE: usize = 600;
@@ -172,7 +173,10 @@ impl Target {
             && let Some(limit) = self.timeout_ms
         {
             let limit = duration(limit);
-            notes.push(format!("ended after {limit}; --timeout sets another limit"));
+            notes.push(match voice::is_own() {
+                true => format!("ended after {limit}; --timeout sets another limit"),
+                false => format!("ended after {limit}, its time limit"),
+            });
         }
         if self.outcome.status == Status::OutputLimit {
             notes.push("ended because its log has reached the limit".to_owned());
@@ -184,26 +188,29 @@ impl Target {
             (self.outcome.left.iter()).partition(|left| left.detached.is_some());
         if !detached.is_empty() {
             let name = |left: &&Left| {
-                let name = left.detached.as_ref().map(|detached| &*detached.name);
-                format!("{} (pgid {})", name.unwrap_or_default(), left.group)
+                let program = left.detached.as_ref().map(|detached| &*detached.name);
+                format!("{} (pgid {})", program.unwrap_or_default(), left.group)
             };
-            let names: Vec<String> = detached.iter().map(name).collect();
+            let names = detached.iter().map(name).collect::<Vec<_>>().join(", ");
+            let stop = command("stop", self.run, "");
+            let how = match voice::is_own() {
+                true => format!("{} ends it, and to end it now: {stop}", ash("end")),
+                false => format!("to end it: {stop}"),
+            };
             notes.push(format!(
-                "left running in the background, in a session of its own: {}; {} ends it, and to end \
-                 it now: {}",
-                names.join(", "),
-                ash("end"),
-                ash(&format!("stop {}", self.run)),
+                "left running in the background, in a session of its own: {names}; {how}"
             ));
         }
         for left in left {
             let count = plural(left.members.len(), "process");
+            let next = match voice::is_own() {
+                true => format!("; next time, {} keeps the output too", ash("start NAME")),
+                false => String::new(),
+            };
             notes.push(format!(
-                "left running in the background: {count} (group {}); to end: {}; next time, \
-                 {} keeps the output too",
+                "left running in the background: {count} (group {}); to end: {}{next}",
                 left.group,
-                ash(&format!("stop {}", self.run)),
-                ash("start NAME")
+                command("stop", self.run, ""),
             ));
         }
         let cut = |note: String| {
@@ -239,8 +246,8 @@ impl Target {
             let command = self.secrets.hide(command).replace('\n', " ");
             let command = ard::budget::elide_middle(&command, MAX_NOTE);
             head += &match self.repeats {
-                Some(run) => format!("[ash] again #{run}: {command}\n"),
-                None => format!("[ash] Command: {command}\n"),
+                Some(run) => own_line(&format!("again #{run}: {command}")),
+                None => own_line(&format!("Command: {command}")),
             };
         }
         head
@@ -260,7 +267,7 @@ impl Target {
         max: usize,
         render: impl FnOnce(usize) -> io::Result<String>,
     ) -> io::Result<String> {
-        let note = format!("[ash] {}\n", secrets::NOTE);
+        let note = own_line(secrets::NOTE);
         if self.secrets.is_empty() || max < 4 * note.len() {
             return render(max);
         }
@@ -276,18 +283,18 @@ impl Target {
     /// The same note for an output that was printed as it is.
     pub fn raw_note(&self) -> String {
         match self.secrets.was_seen() {
-            true => format!("[ash] {}\n", secrets::NOTE),
+            true => own_line(secrets::NOTE),
             false => String::new(),
         }
     }
 
     fn render_ended(&self, max: usize) -> String {
         let notes = self.notes().into_iter();
-        let notes: String = notes.map(|note| format!("[ash] {note}\n")).collect();
+        let notes: String = notes.map(|note| own_line(&note)).collect();
         let text = self.render_log(max, &notes);
         if let Some(changes) = &self.changes {
-            let log = ash(&format!("log {}", self.run));
-            let report = self.head() + changes + &notes + &format!("[ash] full log: {log}\n");
+            let log = own_line(&format!("full log: {}", command("log", self.run, "")));
+            let report = self.head() + changes + &notes + &log;
             let chars = chars_of(&report);
             // What has changed is worth more than a few characters, but never
             // more than the output itself.
@@ -313,7 +320,7 @@ impl Target {
             false => 0,
         });
         let problem = body.problem.take();
-        let problem = problem.map(|problem| format!("[ash] {}\n", plain(&problem)));
+        let problem = problem.map(|problem| own_line(&plain(&problem)));
         let hint = match body.is_truncated {
             true => self.hint(&body) + "\n",
             false => String::new(),
@@ -340,7 +347,7 @@ impl Target {
     fn render_open(&self, max: usize, has_hints: bool) -> io::Result<String> {
         let mut head = self.head();
         for note in self.notes() {
-            head += &format!("[ash] {note}\n");
+            head += &own_line(&note);
         }
         // Before the output, so that nothing gets lost between both.
         let (mut parts, extent) = self.extent()?;
@@ -360,8 +367,8 @@ impl Target {
     /// How to read on in a log that still grows, and what the beginning of the
     /// next line is.
     pub fn later(&self, extent: &Extent) -> String {
-        let next = ash(&format!("log {}:{}-", self.run, extent.last + 1));
-        format!("{}[ash] New lines later: {next}\n", unfinished(extent))
+        let next = command("log", self.run, &format!(":{}-", extent.last + 1));
+        unfinished(extent) + &own_line(&format!("New lines later: {next}"))
     }
 
     /// The log, and the lines that it has so far.
@@ -398,35 +405,34 @@ impl Target {
 
     /// How to go on with a command that still runs.
     pub fn open_hints(&self, extent: Option<&Extent>) -> String {
-        let name = match &self.job {
-            Some(job) => job.clone(),
-            None => self.run.to_string(),
+        // A run without a name is known by its number.
+        let of_job = |verb: &str, rest: &str| match &self.job {
+            Some(job) => ash(&format!("{verb} {job}{rest}")),
+            None => command(verb, self.run, rest),
         };
         let what = match self.outcome.status {
             Status::Queued => "Command waits for its turn in the background.",
             _ => "Command still running in background.",
         };
-        let logs = match extent {
+        let mut logs = of_job("log", " --tail 30");
+        if let Some(extent) = extent
+            && self.outcome.status != Status::Queued
+        {
             // By its number: the name can stand for another run by then.
-            Some(extent) if self.outcome.status != Status::Queued => {
-                let next = extent.last + 1;
-                let next = ash(&format!("log {}:{next}-", self.run));
-                format!(
-                    "{}`, new lines: `{next}",
-                    ash(&format!("log {name} --tail 30"))
-                )
-            }
-            _ => ash(&format!("log {name} --tail 30")),
-        };
-        let wait = ash(&format!("wait {name} --timeout 60s"));
-        let stop = ash(&format!("stop {name}"));
-        format!("[ash] {what}\n      Logs: `{logs}`\n      Wait: `{wait}`\n      Stop: `{stop}`\n")
+            let next = command("log", self.run, &format!(":{}-", extent.last + 1));
+            logs += &format!("`, new lines: `{next}");
+        }
+        let wait = of_job("wait", " --timeout 60s");
+        let stop = of_job("stop", "");
+        let what = own_line(what);
+        format!("{what}      Logs: `{logs}`\n      Wait: `{wait}`\n      Stop: `{stop}`\n")
     }
 
     /// Only the header and where to find the rest.
     fn smallest(&self, max: usize) -> String {
         let header = self.header();
-        let hint = format!("\n[ash] Full log: {}\n", ash(&format!("log {}", self.run)));
+        let log = command("log", self.run, "");
+        let hint = "\n".to_owned() + &own_line(&format!("Full log: {log}"));
         let room = max.saturating_sub(hint.len());
         if room >= 40 {
             ard::budget::elide_middle(&header, room).into_owned() + &hint
@@ -439,10 +445,10 @@ impl Target {
     /// `[ash] 2 error lines recognised, all shown. Full log: ash log 12:22-240`
     fn hint(&self, body: &Body) -> String {
         if body.is_binary {
-            return format!("[ash] Full log: {}", self.log.display());
+            return format!("[{}] Full log: {}", name(), self.log.display());
         }
-        let log = ash(&format!("log {}", self.run));
-        let mut text = "[ash] ".to_owned();
+        let log = |rest: &str| command("log", self.run, rest);
+        let mut text = format!("[{}] ", name());
         text += &match (body.error_lines, self.kind()) {
             (0, Kind::Failure) => {
                 "No error line recognised, which does not prove success. ".to_owned()
@@ -466,7 +472,10 @@ impl Target {
             // With some room for what they say
             let max = (chars_of(&body.text) + body.unlisted_chars) * 4 / 3 + 1000;
             let max = max.next_multiple_of(1000);
-            text += &format!("Not listed: {tests}, see {log} --max-chars {max}. ");
+            text += &format!(
+                "Not listed: {tests}, see {}. ",
+                log(&format!(" --max-chars {max}"))
+            );
         }
         if body.reasons_left_out > 0 {
             let reasons = plural(body.reasons_left_out, "reason");
@@ -474,12 +483,13 @@ impl Target {
             let max = (chars_of(&body.text) * 3 / 2 + body.reason_chars).max(body.reason_chars * 2);
             let max = (max + 1000).next_multiple_of(1000);
             text += &format!(
-                "Cut or left out: {reasons} from result files, see {log} --max-chars {max}. "
+                "Cut or left out: {reasons} from result files, see {}. ",
+                log(&format!(" --max-chars {max}"))
             );
         }
         text += &match body.gap() {
-            Some((start, end)) => format!("Full log: {log}:{start}-{end}"),
-            None => format!("Full log: {log} --raw"),
+            Some((start, end)) => format!("Full log: {}", log(&format!(":{start}-{end}"))),
+            None => format!("Full log: {}", log(" --raw")),
         };
         text
     }
@@ -500,10 +510,18 @@ impl Target {
     }
 }
 
+/// A line of `ash` itself.
+pub fn own_line(text: &str) -> String {
+    format!("[{}] {text}\n", name())
+}
+
 /// Says that the lines were not chosen, but only taken as they came.
 fn plain(problem: &str) -> String {
     let problem = ard::budget::elide_middle(problem, 200).replace('\n', " ");
-    format!("this is not folded as usual, because of an error in ash: {problem}")
+    format!(
+        "this is not folded as usual, because of an error in {}: {problem}",
+        name()
+    )
 }
 
 /// The last line if it has no end, such as a question.
@@ -513,7 +531,7 @@ pub fn unfinished(extent: &Extent) -> String {
     };
     let line = extent.last + 1;
     let text = fold::cut(text, MAX_UNFINISHED);
-    format!("[ash] line {line} has no end yet: {text}\n")
+    own_line(&format!("line {line} has no end yet: {text}"))
 }
 
 fn chars_of(text: &str) -> usize {
@@ -553,7 +571,7 @@ pub fn text(targets: &[Target], config: &Config) -> io::Result<String> {
     let groups = by_standing(targets);
     // First a place for each, and then the output of those that have failed. If
     // there are too many, there has to be room to say so.
-    let unlisted = |count| format!("[ash] {} not listed\n\n", plural(count, "target"));
+    let unlisted = |count| own_line(&format!("{} not listed", plural(count, "target"))) + "\n";
     let is_too_much = least.iter().sum::<usize>() + targets.len() > room;
     let reserved = if is_too_much {
         unlisted(targets.len()).len()
@@ -657,7 +675,7 @@ pub fn summary(targets: &[Target], max: usize) -> String {
         let cancelled = count(&cancelled, "cancelled", has_names);
         let open = count(&open, "in background", has_names);
         let all = targets.len();
-        format!("[ash] {all} targets: {ok} ok{failed}{cancelled}{open}\n")
+        own_line(&format!("{all} targets: {ok} ok{failed}{cancelled}{open}"))
     };
     // Nobody could go on without this line.
     let wait = match open.is_empty() {
@@ -665,7 +683,7 @@ pub fn summary(targets: &[Target], max: usize) -> String {
         false => format!("      Wait:   `{}`\n", wait_words(&open).join(" ")),
     };
     let logs = failed.iter().take(MAX_NAMED);
-    let logs = logs.map(|target| format!("`{}`", ash(&format!("log {}", target.run))));
+    let logs = logs.map(|target| format!("`{}`", command("log", target.run, "")));
     let logs = match failed.is_empty() {
         true => String::new(),
         false => {

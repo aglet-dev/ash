@@ -371,6 +371,30 @@ fn name_of(pid: u32) -> String {
     String::from_utf8_lossy(&name[..length]).into_owned()
 }
 
+/// Tells the time since the system has started from any other. `None` where the
+/// start time of a process is a date, which never comes twice.
+pub fn boot() -> Option<&'static str> {
+    static BOOT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let read = || {
+        let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+        Some(id.trim_end().to_owned())
+    };
+    let boot = BOOT.get_or_init(|| read().filter(|_| cfg!(target_os = "linux")));
+    boot.as_deref()
+}
+
+/// The program that this process runs, to start it again.
+pub fn own_program() -> io::Result<std::path::PathBuf> {
+    let program = std::env::current_exe()?;
+    // Another version may have taken its place, which need not understand this
+    // one.
+    let own = Path::new("/proc/self/exe");
+    Ok(match cfg!(target_os = "linux") && !program.exists() {
+        true => own.to_owned(),
+        false => program,
+    })
+}
+
 /// Whether this very process still runs.
 pub fn is_running(identity: Identity) -> bool {
     start_time(identity.pid).is_some_and(|time| time == identity.start_time)

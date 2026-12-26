@@ -6,6 +6,8 @@
 
 use std::borrow::Cow;
 
+use crate::voice::name;
+
 /// Characters and lines that are kept of one message.
 const MAX_MESSAGE: usize = 4000;
 const MAX_LINES: usize = 40;
@@ -142,9 +144,9 @@ fn short(message: &str) -> String {
     let mut text = lines[..lines.len() - more].join("\n");
     if let Some((end, _)) = text.char_indices().nth(MAX_MESSAGE) {
         text.truncate(end);
-        text += " [ash: cut]";
+        text += &format!(" [{}: cut]", name());
     } else if more > 0 {
-        text += &format!("\n[ash: {more} more lines]");
+        text += &format!("\n[{}: {more} more lines]", name());
     }
     text
 }

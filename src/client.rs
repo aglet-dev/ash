@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::model::Error;
+use crate::model::{Error, ErrorCode};
 use crate::process::{self, Identity, STOP_SIGNALS};
 use crate::protocol::{Job, Outcome, Reply, Request, Start, State, Status, receive, send};
 use crate::record::Record;
@@ -92,7 +92,9 @@ impl Connection {
         let failed = |error: io::Error| Error::io(format!("cannot start the supervisor: {error}"));
         let records: Vec<_> = start.jobs.iter().map(|job| job.record.clone()).collect();
         process::keep_streams_private();
-        process::adopt_orphans();
+        if !start.is_alone {
+            process::adopt_orphans();
+        }
         let Spawned {
             supervisor,
             mut to,
@@ -154,6 +156,41 @@ impl Connection {
             at: Instant::now(),
             names: &mut names,
         }));
+    }
+
+    /// Starts jobs that need this process no more, with `is_alone` set. Once this returns, they go on
+    /// whatever becomes of it. After an error, nothing runs.
+    pub fn start_alone(start: Start) -> Result<(), Error> {
+        let mut connection = Self::open(start, Takes::default())?;
+        let until = Instant::now() + PATIENCE;
+        let states = loop {
+            if let Some(states) = connection.states.take() {
+                break states;
+            }
+            match receive_until(&connection.messages, Some(until)) {
+                Ok(Message::Reply(reply)) => connection.take(reply),
+                Ok(Message::Cancelled(_)) => {}
+                Ok(Message::Gone) | Err(_) => {
+                    connection.supervisor.kill();
+                    let records = connection.records.iter();
+                    let records = records.filter_map(|path| Record::load(path.as_path()));
+                    let groups: Vec<_> = records.flat_map(|record| record.groups).collect();
+                    process::end_groups(&groups, GRACE);
+                    connection.supervisor.wait();
+                    let message = "the process that looks after the command did not answer, so \
+                                   nothing was left running";
+                    return Err(Error::io(message));
+                }
+            }
+        };
+        let mut supervisor = connection.supervisor;
+        // This process can run for long, and has to take note of its end.
+        thread::spawn(move || supervisor.wait());
+        let refused = states.into_iter().find_map(|state| match state {
+            State::Ended(outcome) => Some(outcome.notes.join("; ")),
+            State::Queued | State::Running => None,
+        });
+        refused.map_or(Ok(()), |reason| Err(Error::new(ErrorCode::Session, reason)))
     }
 
     fn take(&mut self, reply: Reply) {
@@ -303,7 +340,7 @@ fn spawn(given: Option<Input>, copy: bool) -> io::Result<Spawned> {
     }
     // Its place is taken by what the commands read.
     let error = given.map_or_else(Stdio::null, Stdio::from);
-    let mut command = Command::new(std::env::current_exe()?);
+    let mut command = Command::new(process::own_program()?);
     command
         .arg(supervisor::COMMAND)
         // It belongs to no command, not even to the one that has called `ash`.
@@ -320,7 +357,7 @@ fn spawn(given: Option<Input>, copy: bool) -> io::Result<Spawned> {
         command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
     }
     Ok(Spawned {
-        supervisor: Supervisor::Program(command.spawn()?),
+        supervisor: Supervisor::Program(process::spawn(&mut command)?),
         to,
         from,
     })

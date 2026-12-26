@@ -162,6 +162,8 @@ pub fn launch(new: NewJob, session: &Session, copy: bool) -> Result<Launched, Er
         is_locked: true,
         concurrency: 1,
         fail_fast: false,
+        is_alone: false,
+        name: None,
     };
     let mut connection = Connection::open(
         start,

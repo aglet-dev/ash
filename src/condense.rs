@@ -10,6 +10,8 @@ use std::sync::LazyLock;
 use ard::digest::recognise::gist;
 use regex::Regex;
 
+use crate::voice::name;
+
 /// If fewer tests have passed, their lines stay as they are.
 const MIN_PASSED: usize = 4;
 /// From so many on, findings of one kind are put together.
@@ -313,7 +315,8 @@ fn mark(first: &Finding, others: &[(usize, Finding)]) -> String {
         0 => String::new(),
         more => format!(" and {more} more"),
     };
-    format!("[ash: {} more like this: {places}{more}]", others.len())
+    let ash = name();
+    format!("[{ash}: {} more like this: {places}{more}]", others.len())
 }
 
 #[cfg(test)]

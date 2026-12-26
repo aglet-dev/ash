@@ -1,7 +1,7 @@
 //! Starts processes so that they can be ended together with all they start.
 
 use std::ffi::OsString;
-use std::io::{PipeReader, Read};
+use std::io::{self, PipeReader, Read};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -20,10 +20,11 @@ pub use sys::{Copy, FileId, copy, file_id, folder_id, is_from, unnamed_file};
 mod sys;
 
 pub use sys::{
-    Group, STOP_ALL, STOP_SIGNALS, STOP_SOME, Waiter, adopt_orphans, detach_from_terminal,
+    Group, STOP_ALL, STOP_SIGNALS, STOP_SOME, Waiter, adopt_orphans, boot, detach_from_terminal,
     end_group, end_groups, has_mark, is_named_pipe, is_plain_script, is_running, is_same_file,
-    keep_streams_private, kill, marked, members, null_device, own_streams, pipe, private_file,
-    signal, signal_name, stderr_as_stdin, stop_watching, was_broken_pipe, watch_signals,
+    keep_streams_private, kill, marked, members, null_device, own_program, own_streams, pipe,
+    private_file, signal, signal_name, stderr_as_stdin, stop_watching, was_broken_pipe,
+    watch_signals,
 };
 
 /// A process that is not mistaken for a later one with the same number.
@@ -110,6 +111,12 @@ pub fn on_first_signal(mut signals: PipeReader, first: impl FnOnce(i32) + Send +
             std::process::exit(exit::SIGNAL_BASE + i32::from(signal[0]));
         }
     });
+}
+
+/// Starts another process of `ash` itself.
+pub fn spawn(command: &mut std::process::Command) -> io::Result<std::process::Child> {
+    let _lock = spawn_lock();
+    command.spawn()
 }
 
 /// Held while pipes are made and processes start. Not every system can create a

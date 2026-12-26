@@ -659,6 +659,8 @@ fn a_log_that_is_full_ends_the_command() {
         is_locked: true,
         concurrency: 1,
         fail_fast: false,
+        is_alone: false,
+        name: None,
     };
     send(&mut to, &Request::Start(start)).unwrap();
     let mut outcomes = None;

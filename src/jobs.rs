@@ -135,6 +135,8 @@ pub fn start(run: Run, session: &Session, config: &Config, takes: Takes) -> Resu
         is_locked: false,
         concurrency: config.concurrency,
         fail_fast: config.fail_fast,
+        is_alone: false,
+        name: None,
     };
     let connection = Connection::open(start, takes)?;
     Ok(Started {

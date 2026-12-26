@@ -11,13 +11,19 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FILE = os.path.join(ROOT, "THIRD-PARTY-LICENSES")
-TARGET = "aarch64-apple-darwin"
+TARGETS = (
+    "aarch64-apple-darwin",
+    "aarch64-unknown-linux-musl",
+    "x86_64-unknown-linux-musl",
+)
 # Where a package has the choice, `ash` takes the MIT license.
 OTHER_CHOICES = ("APACHE", "UNLICENSE", "COPYING", "COPYRIGHT")
 # Code in these folders is only for WebAssembly.
 NOT_BUILT = ("wasi-libc", "wasm-stdlib")
 # These come without a file, but from the same project as another one.
 SAME_AS = {"rquickjs-core": "rquickjs", "Rust standard library": "libc"}
+# Only the programs for Linux contain it, and Cargo does not know of it.
+MUSL = os.path.join(ROOT, "tools", "musl.txt")
 
 HEAD = """\
 ash contains code of the projects below. Each license stands under the names of
@@ -25,10 +31,10 @@ those that it is for. tools/notices.py writes this file.
 """
 
 
-def packages():
+def packages(target):
     """What ends up in the program: no build scripts, macros and tests."""
     command = ["cargo", "metadata", "--locked", "--format-version", "1"]
-    command += ["--filter-platform", TARGET]
+    command += ["--filter-platform", target]
     data = json.loads(subprocess.check_output(command, cwd=ROOT))
     by_id = {package["id"]: package for package in data["packages"]}
     nodes = {node["id"]: node for node in data["resolve"]["nodes"]}
@@ -61,8 +67,10 @@ def licenses(package):
 
 def text():
     names = {}
-    for package in packages():
+    for package in (package for target in TARGETS for package in packages(target)):
         names[package["name"]] = list(licenses(package))
+    with open(MUSL, encoding="utf-8") as file:
+        names["musl"] = [file.read().strip("\n")]
     for name, other in SAME_AS.items():
         names[name] = names[other]
     missing = [name for name, found in names.items() if not found]

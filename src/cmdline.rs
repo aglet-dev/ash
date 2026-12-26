@@ -9,6 +9,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::text::{Text, command_line};
+use crate::voice::renamed;
 
 /// What a run executes: pipelines, one after the other.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,7 +193,7 @@ impl fmt::Display for Problem {
         if self.line > 1 {
             write!(f, "line {}, ", self.line)?;
         }
-        write!(f, "column {}: {}", self.column, self.reason)
+        write!(f, "column {}: {}", self.column, renamed(&self.reason))
     }
 }
 

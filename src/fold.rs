@@ -22,6 +22,7 @@ use crate::failures::Finder;
 use crate::focus::{self, Whole};
 use crate::results::{Shown as Reasons, Text as ReasonText};
 use crate::secrets::Secrets;
+use crate::voice::name;
 
 /// Of a longer line, the rest is only counted.
 const MAX_LINE_BYTES: usize = 1 << 20;
@@ -97,7 +98,8 @@ impl Body {
         if passed > 0 {
             what += &format!(", {}", plural(passed, "passed test"));
         }
-        self.text += &format!("[ash: {lines} left out{what}]\n");
+        let ash = name();
+        self.text += &format!("[{ash}: {lines} left out{what}]\n");
         self.is_truncated = true;
     }
 
@@ -121,7 +123,8 @@ impl Body {
     /// The same for tests that have passed, with others between them.
     pub fn push_passed(&mut self, (start, end): (usize, usize), count: usize) {
         let tests = plural(count, "passed test");
-        self.text += &format!("[ash: {tests} in lines {start}-{end} left out]\n");
+        let ash = name();
+        self.text += &format!("[{ash}: {tests} in lines {start}-{end} left out]\n");
         self.is_truncated = true;
     }
 }
@@ -195,7 +198,7 @@ pub fn fold(
     }
     if is_binary(log)? {
         let size = log.metadata()?.len();
-        let text = format!("[ash: binary output, {size} bytes]\n");
+        let text = format!("[{}: binary output, {size} bytes]\n", name());
         return Ok(Body {
             text: if text.len() <= max {
                 text
@@ -367,7 +370,7 @@ fn read_whole(log: &Path, secrets: &Secrets) -> io::Result<Option<Whole>> {
             };
         }
         if line.dropped_chars > 0 {
-            text += &format!(" [ash: {} characters left out]", line.dropped_chars);
+            text += &left_out(line.dropped_chars);
         }
         whole.errors.push(is_error(&text));
         whole.lines.push(text);
@@ -489,8 +492,13 @@ pub fn cut(line: &str, max: usize) -> String {
     let clipped = clip_line(line, max);
     match clipped.truncated_chars {
         0 => line.to_owned(),
-        cut => format!("{} [ash: {cut} characters left out]", clipped.text),
+        cut => clipped.text.to_owned() + &left_out(cut),
     }
+}
+
+/// Marks a line of which a part is missing.
+fn left_out(chars: usize) -> String {
+    format!(" [{}: {chars} characters left out]", name())
 }
 
 /// Whether the line has a form that tools use to report an error.
@@ -553,11 +561,12 @@ impl ChosenLine {
     pub fn shown(&self) -> String {
         let mut shown = String::new();
         if self.col > 1 {
-            shown += &format!("[ash: {} characters left out] ", self.col - 1);
+            shown += left_out(self.col - 1).trim_start();
+            shown.push(' ');
         }
         shown += &self.text;
         if self.truncated_chars > 0 {
-            shown += &format!(" [ash: {} characters left out]", self.truncated_chars);
+            shown += &left_out(self.truncated_chars);
         }
         shown.push('\n');
         shown
@@ -623,7 +632,7 @@ fn lay_out(data: Chosen, before: usize) -> Body {
         body.text += &shown;
         let more = line.count - 1;
         let number = before + line.n;
-        let note = format!("[ash: line {number} repeated {more} more times]\n");
+        let note = format!("[{}: line {number} repeated {more} more times]\n", name());
         if more > 0 && note.len() < more * shown.len() {
             body.text += &note;
         } else {
@@ -728,7 +737,7 @@ impl Shown {
         let cut = clipped.truncated_chars + line.dropped_chars;
         let mut text = clipped.text.to_owned();
         if cut > 0 {
-            text += &format!(" [ash: {cut} characters left out]");
+            text += &left_out(cut);
         }
         Self {
             is_cut: cut > 0,

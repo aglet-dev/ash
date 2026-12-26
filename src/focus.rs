@@ -15,6 +15,7 @@ use crate::condense::{Item, condense};
 use crate::failures::{self, Failed, Finder};
 use crate::fold::{self, Body, Chosen, MARK, MAX_LINE_CHARS, SUCCESS_LINES, plural};
 use crate::results::{Shown as Reasons, Text as Reason};
+use crate::voice::name;
 
 /// Lines shown of the end of a failure whose errors are known.
 const LAST_LINES: usize = 10;
@@ -275,7 +276,8 @@ impl Whole {
             let has_mark = (first..last).any(|item| items[item].alike.is_some());
             let more = line.count - 1;
             let note = format!(
-                "[ash: line {} repeated {more} more times]\n",
+                "[{}: line {} repeated {more} more times]\n",
+                name(),
                 self.number(items[first].first)
             );
             if more > 0 && is_together && !has_mark && note.len() < more * shown.len() {
@@ -654,7 +656,10 @@ pub fn list(failed: &[Failed], shown: &HashSet<usize>, reasons: &Reasons, max: u
     let more = if shown.is_empty() { "" } else { "more " };
     let count = plural(failed.len(), &format!("{more}failed test"));
     let mut names = Names {
-        text: format!("[ash: {count}, each with the number of its line in the log]\n"),
+        text: format!(
+            "[{}: {count}, each with the number of its line in the log]\n",
+            name()
+        ),
         ..Names::default()
     };
     let mut left = max.checked_sub(length(&names.text));

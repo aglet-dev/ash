@@ -19,13 +19,21 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # The only supported platform. The others come later.
   test:
-    name: aarch64-apple-darwin
-    runs-on: macos-latest
-    timeout-minutes: 30
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        # Each target runs on a machine of its own kind. The programs for Linux
+        # have musl inside, so that they run on every distribution.
+        include:
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
     env:
-      TARGET: aarch64-apple-darwin
+      TARGET: ${{ matrix.target }}
     defaults:
       run:
         shell: bash
@@ -34,31 +42,72 @@ jobs:
         with:
           # ard is in vendor/ard.
           submodules: true
+      # The code in C of the script engine and of ard needs a compiler.
+      - name: Install the target
+        if: runner.os == 'Linux'
+        run: |
+          rustup target add "$TARGET"
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
       # Scripts start both, and the tests with them.
       - name: Install ard and aed
         run: |
           mkdir "$RUNNER_TEMP/tools"
           cd "$RUNNER_TEMP/tools"
-          while read -r tool version sum; do
-            name=$tool-$version-$TARGET
+          pwd >> "$GITHUB_PATH"
+          while read -r tool version target sum; do
+            [ "$target" = "$TARGET" ] || continue
+            name=$tool-$version-$target
             curl -fsSLO --retry 3 "https://github.com/aglet-dev/$tool/releases/download/v$version/$name.tar.gz"
             echo "$sum  $name.tar.gz" | shasum -a 256 -c -
             tar -xzf "$name.tar.gz" --strip-components=1 "$name/$tool"
           done <<'END'
-          ard 0.7.0 b4677ae309e5057a6c10a1128b57267f74606af9d97f7a384163ec43ec126a69
-          aed 0.3.0 0469ce69cee7760c2d463b8ba087ee66b1d779281163cf730037bd44841e6afb
+          ard 0.7.0 aarch64-apple-darwin b4677ae309e5057a6c10a1128b57267f74606af9d97f7a384163ec43ec126a69
+          aed 0.3.0 aarch64-apple-darwin 0469ce69cee7760c2d463b8ba087ee66b1d779281163cf730037bd44841e6afb
+          ard 0.7.0 x86_64-unknown-linux-musl ae4328ed7d6abbcdc82c149577b7acbf41d0b42616eed7ce7387ab0826175930
+          aed 0.3.0 x86_64-unknown-linux-musl 163d25dcbe57f57842d6cf5c69cfe01e4fa3d039781699183ca4c7cc54dc515b
           END
-          pwd >> "$GITHUB_PATH"
+      # There is no release of these two for it.
+      - name: Build ard and aed
+        if: matrix.target == 'aarch64-unknown-linux-musl'
+        run: |
+          git clone --branch v0.3.0 --recurse-submodules https://github.com/aglet-dev/aed "$RUNNER_TEMP/aed"
+          test "$(git -C "$RUNNER_TEMP/aed" rev-parse HEAD)" = de6bbbf24a7ffe972cba07fdc61aa3a8e2bd488539442e3d7a549aa449e8d9cf
+          export CARGO_TARGET_DIR=$RUNNER_TEMP/build
+          cargo build --locked --manifest-path vendor/ard/Cargo.toml --bin ard
+          cargo build --locked --manifest-path "$RUNNER_TEMP/aed/Cargo.toml" --bin aed
+          cp "$CARGO_TARGET_DIR"/debug/{ard,aed} "$RUNNER_TEMP/tools/"
       - run: cargo fmt --check
       - run: python3 tools/notices.py --check
       - if: success() || failure()
         run: cargo test --locked --no-fail-fast --target "$TARGET"
+      # As in another program, which does not build the script engine.
+      - name: Test the library alone
+        if: success() || failure()
+        run: |
+          if cargo tree --locked --target "$TARGET" --no-default-features -e normal | grep rquickjs; then exit 1; fi
+          alone=(--locked --target "$TARGET" --no-default-features --lib --examples --test embed --test embed_threads)
+          cargo test --no-fail-fast "${alone[@]}"
+          cargo clippy "${alone[@]}" -- -D warnings
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked --target "$TARGET" --no-deps --lib
+      # Here, the test is the first process, and nobody takes note of the end of
+      # processes whose parent is gone. The rest of the system is BusyBox.
+      - name: Test in a container without init
+        if: runner.os == 'Linux' && (success() || failure())
+        run: |
+          tests=(--test background --test embed --test embed_threads --test ending --test session)
+          cargo test --locked --target "$TARGET" "${tests[@]}" --no-run --message-format=json \
+            | jq -r 'select(.profile.test and .executable) | .executable' | tee executables
+          test "$(wc -l < executables)" = 5
+          while read -r executable; do
+            docker run --rm -v "$PWD:$PWD" -w "$PWD" alpine:3 "$executable" < /dev/null
+          done < executables
       # Also if a test has failed, to see all there is to see at once.
       - if: success() || failure()
         run: cargo clippy --all-targets --locked --target "$TARGET" -- -D warnings
       - run: cargo build --release --locked --target "$TARGET" --bin ash
       - run: cargo test --release --locked --target "$TARGET" --test performance -- --ignored --nocapture --test-threads=1
-      # The runner has both. This one takes JUnit from Maven Central.
+      # The runners have both. This one takes JUnit from Maven Central.
       - name: Try Gradle and its daemon
         run: |
           gradle --version
@@ -88,10 +137,16 @@ jobs:
           test "$(tar -tzf "../dist/$NAME.tar.gz" | LC_ALL=C sort | xargs)" = "$NAME/ $NAME/LICENSE $NAME/README.md $NAME/THIRD-PARTY-LICENSES $NAME/ash"
           ash=$PWD/$NAME/ash
           test "$("$ash" --version)" = "ash $VERSION"
-          test "$(lipo -archs "$ash")" = arm64
-          # Nothing that a Mac does not have by itself.
-          if otool -L "$ash" | tail -n +2 | grep -vE '^\s+(/usr/lib/|/System/)'; then exit 1; fi
-          otool -l "$ash" | grep -A3 LC_BUILD_VERSION
+          if [ "$RUNNER_OS" = macOS ]; then
+            test "$(lipo -archs "$ash")" = arm64
+            # Nothing that a Mac does not have by itself.
+            if otool -L "$ash" | tail -n +2 | grep -vE '^\s+(/usr/lib/|/System/)'; then exit 1; fi
+            otool -l "$ash" | grep -A3 LC_BUILD_VERSION
+          else
+            file "$ash" | tee /dev/stderr | grep -qE 'static(ally|-pie) linked'
+            # It needs nothing at all of the system.
+            test "$(docker run --rm -v "$ash:/ash" alpine:3 /ash run 'echo a | wc -l' | tail -n 1 | xargs)" = 1
+          fi
           export ASH_SESSION=package
           "$ash" use "$NAME"
           "$ash" run 'head -n 1 README.md && ls | sort' | tee output
@@ -102,6 +157,6 @@ jobs:
           "$ash" end
       - uses: actions/upload-artifact@v7
         with:
-          name: package
+          name: package-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error

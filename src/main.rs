@@ -10,7 +10,6 @@ use std::time::Instant;
 use ash::config::Overrides;
 use ash::model::{Envelope, Error, exit};
 use ash::text::use_session_option;
-use ash::{cleanup, supervisor};
 use clap::Command;
 use clap::error::ErrorKind;
 use cli::{Cli, Given, Subcommand};
@@ -18,21 +17,8 @@ use commands::{Context, Response};
 
 fn main() -> ExitCode {
     let called_at = Instant::now();
+    ash::embed::init();
     let mut args: Vec<OsString> = std::env::args_os().collect();
-    // What `ash` starts of itself.
-    let hidden = args.get(1).and_then(|arg| arg.to_str());
-    let hidden = match hidden {
-        Some(supervisor::COMMAND) => Some(supervisor::main()),
-        Some(cleanup::COMMAND) => Some(cleanup::main()),
-        _ => None,
-    };
-    if let Some(result) = hidden {
-        return match result {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(_) => ExitCode::FAILURE,
-        };
-    }
-
     args = cli::replace_slot(args);
     let mut definition = Cli::definition();
     let given = cli::given_command(&definition, &args);
