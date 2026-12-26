@@ -34,6 +34,8 @@ new:
 ---- parse_header stdout ----
 thread 'parse_header' panicked at src/a.rs:40:5:
 assertion `left == right` failed
+summary, which has changed:
+  test result: FAILED. 211 passed; 3 failed; 0 ignored; finished in 9.80s
 unchanged since #12, first line of each:
   test read_block ... FAILED
   test write_block ... FAILED
@@ -47,6 +49,8 @@ whether you use `ash again` or write the same command again.
 
 - `new` has every failure that is new or that says something else, such as another value.
   Line numbers, times and the order do not count.
+- Each failed test counts once. `summary` has the lines in which the tool itself counts. If it counts
+  more than there are here, read the log: a failure may have a form that `ash` does not know.
 - `unchanged` names the others. `ash log 14` shows them with all details.
 - `not seen this time` is no proof: a build that breaks off early reaches fewer tests.
 - The first line, the exit code and the numbers are always there. Zero new failures with exit

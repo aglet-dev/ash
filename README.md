@@ -176,7 +176,10 @@ with `--raw`. This is against accidents, and no protection against somebody who 
 
 - A value of less than 8 characters is shown, such as a port, and so are common words like
   `production`, paths that exist, and addresses of this machine without a login.
-- A value that is encoded, split or cut is not recognised, nor one that the file does not have any more.
+- In Base64, in hexadecimal and with `%2F` as in an address, a value is hidden too, also if it was
+  encoded together with something else, as in `Authorization: Basic`, or goes over several lines.
+- A value that is split, cut, encrypted, compressed, encoded twice or encoded in any other way is not
+  recognised, nor one that the file does not have any more.
 - What you type as `KEY=VALUE` or with `--env` is not hidden.
 - The log on your machine has the output as it was. Scripts get the real values from `ash.run`.
 
@@ -205,8 +208,12 @@ that of the last time:
 [ash] same command as #12: 1 new, 2 unchanged, 1 not seen this time; 320 lines
 ```
 
+A failed test counts once, however often its name is printed. A line that only counts, such as `test
+result: FAILED. 211 passed; 3 failed`, is no failure. It has a place of its own in the report, so that you
+see it if the tool counts more than `ash` has recognised.
+
 New is every failure that says something else than before. Only line numbers, times, addresses,
-numbers of threads, temporary paths and the order do not count. A failure that is missing may be
+numbers of threads and of items in a list, temporary paths and the order do not count. A failure that is missing may be
 fixed, or a build may have broken off before it, so `ash` does not call it fixed. Each report
 stands for itself: it names all failures that are left. It is only used if it is shorter than
 the usual output, or short and less than the command has printed, and never with `--json`, `--raw` or `--full`.

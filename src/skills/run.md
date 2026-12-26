@@ -52,9 +52,9 @@ path is recorded, and the file is read at each start. Of two values, that
 of `KEY=VALUE` before the command counts, then that of `--env-file`, then those of `ash use` or
 `ash bind`, and then those that `ash` itself has.
 
-If the command prints a value from the file, `ash` shows `***`, also with `--raw`. It does not hide
-values of less than 8 characters, encoded ones, common words, existing paths or what you type. The log on
-this machine has the output as it was, until `ash end --delete-logs`.
+Values from the file are shown as `***`, also in Base64, in hexadecimal or with `%2F` as in an address, but
+not if they are split or encoded in another way. Values of less than 8 characters, common words,
+existing paths and what you type are shown. The log has all, until `ash end --delete-logs`.
 
 The file has lines such as `KEY=value`, `export KEY=value  # comment`, `KEY='as it is, $ and \ too'`
 and `KEY="a\tb"`, with `\n`, `\r`, `\t`, `\"`, `\\`, `\$` and `` \` ``. Values in quotes can have
