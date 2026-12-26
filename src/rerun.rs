@@ -43,12 +43,15 @@ const MAX_NAME: usize = 120;
 /// Finds out for each target what has changed. Without that, its output is
 /// shown.
 pub fn compare_all(targets: &mut [Target], session: &Session) {
+    let Ok(State { first_run, .. }) = session.state() else {
+        return;
+    };
     for target in targets {
         if target.standing() == Standing::Failed
             && let Some(record) = session.load(target.run)
         {
             let secrets = &target.secrets;
-            let changes = report(&record, session, secrets);
+            let changes = report(&record, session, first_run, secrets);
             target.changes = changes.ok().flatten();
         }
     }
@@ -56,7 +59,12 @@ pub fn compare_all(targets: &mut [Target], session: &Session) {
 
 /// What has changed since the last run of the same command. `None` if there is
 /// nothing to compare with, or not for sure.
-fn report(record: &Record, session: &Session, secrets: &Secrets) -> io::Result<Option<String>> {
+fn report(
+    record: &Record,
+    session: &Session,
+    first_run: u64,
+    secrets: &Secrets,
+) -> io::Result<Option<String>> {
     let has_failed = |record: &Record| {
         record.outcome.status == Status::Exited && record.outcome.exit_code != Some(0)
     };
@@ -65,7 +73,7 @@ fn report(record: &Record, session: &Session, secrets: &Secrets) -> io::Result<O
     }
     // One that has been stopped or that went well says nothing about the
     // failures of this one.
-    let Some(before) = before(record, session).filter(has_failed) else {
+    let Some(before) = before(record, session, first_run).filter(has_failed) else {
         return Ok(None);
     };
     let dir = record.job.place.dir.shown();
@@ -76,10 +84,12 @@ fn report(record: &Record, session: &Session, secrets: &Secrets) -> io::Result<O
     Ok(Some(compare(&old, &new, before.job.run)))
 }
 
-/// The latest earlier run of the same command that has ended.
-fn before(record: &Record, session: &Session) -> Option<Record> {
+/// The latest earlier run of the same command that has ended. Whoever goes on
+/// after the end of a session has most likely not seen what was before.
+fn before(record: &Record, session: &Session, first_run: u64) -> Option<Record> {
     let job = &record.job;
-    let runs = session.runs().into_iter().filter(|run| *run < job.run);
+    let runs = session.runs().into_iter();
+    let runs = runs.filter(|run| (first_run..job.run).contains(run));
     let mut records = runs.take(MAX_LOOKED_AT).filter_map(|run| session.load(run));
     let is_same = |other: &Record| {
         other.job.script == job.script
@@ -92,10 +102,18 @@ fn before(record: &Record, session: &Session) -> Option<Record> {
 
 // ----- ash again -----
 
-/// The runs that `ash again` repeats: that one, or all of the latest call.
-pub fn chosen(id: Option<&Id>, session: &Session) -> Result<Vec<Record>, Error> {
+/// The runs that `ash again` repeats: that one, or all of the latest call since
+/// the session has begun. An older one may belong to another task.
+pub fn chosen(id: Option<&Id>, session: &Session, first_run: u64) -> Result<Vec<Record>, Error> {
     let last = session.find(id)?;
     let Job { run, call, .. } = last.job;
+    if id.is_none() && run < first_run {
+        let message = format!(
+            "nothing has run since the session has ended\nto repeat an earlier run: {}",
+            ash(&format!("again {run}"))
+        );
+        return Err(Error::new(ErrorCode::NotFound, message));
+    }
     if id.is_some() || call == run {
         return Ok(vec![last]);
     }

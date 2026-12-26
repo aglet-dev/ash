@@ -39,7 +39,7 @@ pub struct Call {
 }
 
 impl Call {
-    /// Whether the session was ended since the last look. The files that have
+    /// Whether the session was deleted since the last look. The files that have
     /// the names of the logs then may belong to other runs.
     pub fn has_lost_logs(&mut self, session: &Session) -> bool {
         if session.folder_id() == self.folder {
@@ -49,7 +49,7 @@ impl Call {
         let mut has_lost = false;
         for target in self.targets.iter_mut().filter(with_log) {
             target.log = PathBuf::new();
-            let note = "the session was ended meanwhile, and the output with it";
+            let note = "the session was deleted meanwhile, and the output with it";
             target.outcome.notes.push(note.to_owned());
             has_lost = true;
         }
@@ -157,7 +157,8 @@ impl Started {
         let mut names = Vec::new();
         let mut name_jobs = || {
             let name = |state: &mut session::State| {
-                if session.folder_id() != folder {
+                let has_ended = jobs.iter().any(|job| job.run < state.first_run);
+                if has_ended || session.folder_id() != folder {
                     return Err(Error::new(ErrorCode::Session, "the session has ended"));
                 }
                 let names = jobs.iter().map(|job| state.name_job(job));

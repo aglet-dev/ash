@@ -441,12 +441,14 @@ fn the_end_leaves_nothing() {
         "{status}"
     );
 
-    let folder = workspace.session();
-    let output = workspace.run(&["end", "--keep-logs"]);
+    let output = workspace.run(&["end"]);
     assert_eq!(output.exit, 0, "{output:?}");
     assert!(output.out.contains("ended (stopped #3 "), "{}", output.out);
     assert!(
-        output.out.contains(", #4 a, deleted 3 logs)\n"),
+        output.out.ends_with(
+            ", #4 a)\n[ash] 4 logs stay for 7 days after the run, as in: ash log 4; to delete all: \
+             ash end --delete-logs\n"
+        ),
         "{}",
         output.out
     );
@@ -459,27 +461,166 @@ fn the_end_leaves_nothing() {
             .contains(" stopped (")
     );
     assert!(!workspace.path("no").exists());
-    assert!(!folder.exists());
-    let kept = output
-        .out
-        .split("logs of failed runs: ")
-        .nth(1)
-        .unwrap()
-        .trim();
-    let logs: Vec<_> = std::fs::read_dir(kept).unwrap().flatten().collect();
-    assert_eq!(logs.len(), 1);
-    assert_eq!(std::fs::read_to_string(logs[0].path()).unwrap(), "reason\n");
 
-    // As if `use` had never been called, and numbers start again.
+    // Every log is there, and those before the end are no part of the session.
+    assert!(workspace.run(&["log", "2"]).out.ends_with("\nreason\n"));
+    assert_eq!(workspace.run(&["log", "1:1"]).body(), "x\n");
+    assert_eq!(workspace.run(&["log", "2", "--raw"]).out, "reason\n");
+    let expected = "[ash] session=test cwd: the current directory, until 'ash use DIR'\n\
+                    older: 4 runs from before the last end, as in: ash log 4\n";
+    assert_eq!(workspace.run(&["status"]).out, expected);
+
+    // As if `use` had never been called, but no number comes twice.
     let output = workspace.aid(&["pwd"]);
-    assert!(output.out.contains("] #1 "), "{}", output.out);
+    assert!(output.out.contains("] #5 "), "{}", output.out);
     assert_eq!(output.body().trim(), shown(&workspace.root));
-    assert_eq!(workspace.run(&["end"]).exit, 0);
+    let folder = workspace.session();
+    let json = workspace.run(&["end", "--json"]).json();
+    assert_eq!(
+        (&json["data"]["logs"], &json["data"]["logs_kept"]),
+        (&5.into(), &shown(&folder.join("logs")).into())
+    );
+    // An old option says what happens anyway.
+    let output = workspace.run(&["end", "--keep-logs"]);
+    assert!(
+        output.out.contains("ended\n[ash] 5 logs stay"),
+        "{output:?}"
+    );
+    assert_eq!(
+        workspace.run(&["end", "--keep-logs", "--delete-logs"]).exit,
+        125
+    );
+
+    let output = workspace.run(&["end", "--delete-logs"]);
+    assert_eq!(output.out, "[ash] session=test ended (deleted 5 logs)\n");
+    assert!(!folder.exists());
+    assert_eq!(workspace.run(&["log", "2"]).exit, 125);
+    // Nothing of a session without a run is worth keeping.
+    workspace.run(&["use", "a"]);
     let output = workspace.run(&["end"]);
     assert_eq!(
         (output.exit, &*output.out),
         (0, "[ash] session=test ended\n")
     );
+    assert!(!folder.exists());
+}
+
+/// What was forgotten is not used by accident, but every run can be named.
+#[test]
+fn runs_from_before_the_end() {
+    let workspace = Workspace::new();
+    workspace.run(&["use", "a", "--env", "X=1"]);
+    workspace.run(&["bind", "web", "b"]);
+    let test = ["--", "aid", "fail", "3", "error: x"];
+    workspace.run(&[&["run"], &test[..]].concat());
+    workspace.run(&[&["@web"], &test[..]].concat());
+    workspace.run(&["start", "srv", "--", "aid", "out", "served"]);
+    workspace.run(&["end"]);
+
+    // A name stands for a new job, so it does not lead to an old one.
+    for command in ["log", "wait", "stop", "restart", "status"] {
+        let output = workspace.run(&[command, "srv"]);
+        assert_eq!(output.exit, 125, "{command}");
+        assert_eq!(
+            output.error,
+            "[ash] session test has no job 'srv' any more; it was #3, before the session has \
+             ended\nto see its log: ash log 3\n",
+            "{command}"
+        );
+    }
+    assert!(workspace.run(&["log", "3"]).out.contains("served\n"));
+    assert_eq!(workspace.run(&["wait", "1"]).exit, 3);
+
+    let output = workspace.run(&["again"]);
+    assert_eq!(output.exit, 125);
+    assert!(
+        output.error.ends_with(
+            "nothing has run since the session has ended\nto repeat an earlier run: ash again 3\n"
+        ),
+        "{}",
+        output.error
+    );
+    // The same command again is shown as if it were the first time.
+    let output = workspace.run(&[&["run", "-C", "a"], &test[..]].concat());
+    assert!(!output.out.contains("same command"), "{}", output.out);
+    // A run that is named runs where it did, with the variables of then.
+    let output = workspace.run(&["again", "1"]);
+    assert!(output.out.starts_with("[a] #5 "), "{}", output.out);
+    assert!(output.out.contains("[ash] again #1: "), "{}", output.out);
+    let output = workspace.run(&["again", "2"]);
+    assert!(
+        output.error.contains("ran in ") && output.error.contains("a name that is gone"),
+        "{}",
+        output.error
+    );
+    // The name is free for a new job, and an old one can take it.
+    let output = workspace.run(&["restart", "3"]);
+    assert!(output.out.contains("] #6 "), "{output:?}");
+    assert!(workspace.run(&["log", "srv"]).out.contains("] #6 "));
+    let status = workspace.run(&["status"]).out;
+    assert!(status.contains("jobs:  srv #6 exit=0\n"), "{status}");
+    assert!(
+        status.contains("\nolder: 3 runs from before the last end, as in: ash log 3\n"),
+        "{status}"
+    );
+    let jobs = workspace.run(&["eval", "return (await ash.status()).map(job => job.run)"]);
+    assert_eq!(jobs.out, "[6]\n");
+}
+
+/// The end of a session was interrupted, or nobody has come back to it.
+#[test]
+fn what_an_end_has_left_over_is_cleaned_up() {
+    let workspace = Workspace::new();
+    workspace.run(&["start", "old", "--", "aid", "hold", "old", "60000"]);
+    let old = workspace.noted("old", 1);
+    let path = workspace.session().join("session.json");
+    let mut state = state(&workspace);
+    state["first_run"] = 2.into();
+    state["jobs"] = Value::Object(Default::default());
+    std::fs::write(&path, state.to_string()).unwrap();
+    workspace.run(&["start", "new", "--", "aid", "hold", "new", "60000"]);
+    let new = workspace.noted("new", 1);
+    let sweep = || {
+        std::fs::remove_file(
+            workspace
+                .path("tmp")
+                .read_dir()
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path()
+                .join(".swept"),
+        )
+        .unwrap();
+        let other = [("ASH_SESSION", "other")];
+        run_with(&workspace, &other, &["status"]);
+    };
+    sweep();
+    assert!(all_gone(&old, Duration::from_secs(5)));
+    assert!(is_running(&new[0]));
+    let start = Instant::now();
+    while !workspace.run(&["log", "1"]).out.contains(" stopped ") {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // Once its last log is gone, so is the session.
+    workspace.run(&["end"]);
+    let folder = workspace.session();
+    let old = std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 3600);
+    for name in ["logs", "runs"] {
+        for entry in std::fs::read_dir(folder.join(name)).unwrap().flatten() {
+            let file = std::fs::File::options().write(true).open(entry.path());
+            file.unwrap().set_modified(old).unwrap();
+        }
+    }
+    sweep();
+    let start = Instant::now();
+    while folder.exists() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Nothing is ended that only has the number of a process of `ash`.
@@ -498,12 +639,15 @@ fn a_process_with_a_used_number_is_left_alone() {
     changed["left"][0]["supervisor"]["pid"] = 1.into();
     std::fs::write(&record, changed.to_string()).unwrap();
     assert!(!workspace.run(&["status"]).out.contains("left:"));
-    // `end` deletes the record, so another session has to have it as well.
+    // Another session has the right record.
     let copy = workspace.session().with_file_name("copy");
     std::fs::create_dir_all(copy.join("runs")).unwrap();
     std::fs::write(copy.join("runs").join("1.json"), &text).unwrap();
     let output = workspace.run(&["end"]);
-    assert_eq!(output.out, "[ash] session=test ended (deleted 1 log)\n");
+    assert!(
+        output.out.starts_with("[ash] session=test ended\n"),
+        "{output:?}"
+    );
     assert!(processes.iter().all(is_running));
     let output = run_with(&workspace, &[("ASH_SESSION", "copy")], &["end"]);
     assert!(output.out.contains("(stopped #1 "), "{}", output.out);
@@ -569,7 +713,9 @@ fn a_session_without_a_directory_just_starts_again() {
     thread::sleep(Duration::from_millis(1200));
     let output = run(&["run", "--", "aid", "pwd"]);
     assert_eq!(output.body().trim(), shown(&workspace.root));
-    assert!(output.out.contains("] #1 "), "{}", output.out);
+    // The log of the first one is still there.
+    assert!(output.out.contains("] #2 "), "{}", output.out);
+    assert_eq!(run(&["log", "1:1"]).body(), "x\n");
 }
 
 #[test]

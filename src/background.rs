@@ -246,7 +246,9 @@ impl Watch {
     pub fn begin(mut self, job: &Job) -> Result<Started, Error> {
         let load = || {
             let record = Record::load(job.record.as_path());
-            record.ok_or_else(|| Error::io("the record of the job is gone, as after 'ash end'"))
+            record.ok_or_else(|| {
+                Error::io("the record of the job is gone, as after 'ash end --delete-logs'")
+            })
         };
         let started_at = Instant::now();
         let limit = Duration::from_millis(self.ready.timeout_ms);
@@ -442,8 +444,10 @@ pub fn restart(record: Record, session: &Session) -> Result<Restarted, Error> {
         let message = format!("{title} has read an input, which is not kept");
         return Err(Error::usage(message));
     }
-    let latest = session.find(Some(&Id::Name(name.clone())))?;
-    if latest.job.run != job.run && latest.is_open() {
+    // After the end of the session, no job has the name.
+    let latest = session.state()?.jobs.get(&name).copied();
+    let latest = latest.and_then(|run| session.load(run));
+    if let Some(latest) = latest.filter(|latest| latest.job.run != job.run && latest.is_open()) {
         let message = format!(
             "{name} is now #{}\nto restart that one: {}",
             latest.job.run,
@@ -529,7 +533,7 @@ pub fn wait(
             let now = session.load(record.job.run);
             let now = now.filter(|now| now.supervisor == record.supervisor);
             *record = now.ok_or_else(|| {
-                let message = "the session has ended meanwhile, and with it everything in it";
+                let message = "the session was deleted meanwhile, and with it everything in it";
                 Error::new(ErrorCode::Session, message)
             })?;
         }

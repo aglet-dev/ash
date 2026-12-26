@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::model::Error;
 
 const DEFAULT_MAX_CHARS: usize = 8000;
+/// For lines of a log that somebody has asked for by their numbers.
+pub const RANGE_MAX_CHARS: usize = 30_000;
 const DEFAULT_MAX_TOTAL_CHARS: usize = 24_000;
 const DEFAULT_CONCURRENCY: usize = 4;
 /// A command that takes longer goes on in the background.
@@ -97,12 +99,7 @@ impl Config {
         given: &Overrides,
         env: impl Fn(&str) -> Option<OsString>,
     ) -> Result<Self, Error> {
-        let number = |given: Option<NonZeroUsize>, name: &str, default: usize| match given {
-            Some(value) => Ok(value.get()),
-            None => from_env(&env, name, default, |text| {
-                parse_limit(text).map(NonZeroUsize::get)
-            }),
-        };
+        let number = |given, name: &str, default: usize| number_or(given, name, default, &env);
         let is_set = |duration: &Duration| !duration.is_zero();
         let detach_after = match given.detach_after {
             Some(time) => time,
@@ -126,6 +123,29 @@ impl Config {
             timeout: Some(timeout).filter(is_set),
             fail_fast: given.fail_fast,
         })
+    }
+}
+
+/// Characters shown of a target, with another default than usual.
+pub fn max_chars(
+    given: &Overrides,
+    env: impl Fn(&str) -> Option<OsString>,
+    default: usize,
+) -> Result<usize, Error> {
+    number_or(given.max_chars, "ASH_MAX_CHARS", default, env)
+}
+
+fn number_or(
+    given: Option<NonZeroUsize>,
+    name: &str,
+    default: usize,
+    env: impl Fn(&str) -> Option<OsString>,
+) -> Result<usize, Error> {
+    match given {
+        Some(value) => Ok(value.get()),
+        None => from_env(env, name, default, |text| {
+            parse_limit(text).map(NonZeroUsize::get)
+        }),
     }
 }
 

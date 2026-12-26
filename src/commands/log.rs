@@ -4,15 +4,14 @@ use std::io::{self, Seek, Write};
 use std::num::NonZeroUsize;
 
 use ash::capture::Part;
-use ash::config::Config;
-use ash::config::variable;
+use ash::config::{self, Config, RANGE_MAX_CHARS, variable};
 use ash::fold::{self, Extent, Keep, plural};
 use ash::jobs;
 use ash::model::{Envelope, Error};
 use ash::output::{self, Target};
 use ash::protocol::Status;
 use ash::secrets::Secrets;
-use ash::text::ash;
+use ash::text::{ash, ash_words};
 use serde::Serialize;
 
 use super::run::copy;
@@ -59,9 +58,13 @@ pub fn log(context: &Context, args: LogArgs) -> Result<Response, Error> {
 }
 
 fn answer(context: &Context, args: LogArgs) -> Result<Response, Error> {
-    let config = Config::resolve(&context.limits, variable)?;
+    let mut config = Config::resolve(&context.limits, variable)?;
     let session = context.session()?;
     let which = args.which.unwrap_or_default();
+    if which.lines.is_some() {
+        // Whoever names the lines wants to see them all.
+        config.max_chars = config::max_chars(&context.limits, variable, RANGE_MAX_CHARS)?;
+    }
     let tail = args.tail.map(NonZeroUsize::get);
     if which.lines.is_some() && tail.is_some() {
         return Err(Error::usage("give either a range of lines or --tail"));
@@ -119,7 +122,12 @@ fn answer(context: &Context, args: LogArgs) -> Result<Response, Error> {
         true => target.later(&log.extent),
         false => String::new(),
     };
+    let cut = |line: usize| {
+        let whole = ash(&format!("log {}:{line} --raw", target.run));
+        format!("[ash] Line {line} is too long and was cut; all of it: {whole}\n")
+    };
     let used = "[ash] Lines 99999999-99999999 of 99999999\n".len() + more.len();
+    let used = used + cut(99_999_999).len();
     let used = used + (head.clone() + &gone + &later).chars().count();
     let room = config.max_chars.saturating_sub(used);
     let body =
@@ -138,6 +146,9 @@ fn answer(context: &Context, args: LogArgs) -> Result<Response, Error> {
         head += &format!("[ash] {lines} of {}\n", part.total);
     }
     let mut text = head + &body.text;
+    if let Some(line) = body.cut_line {
+        text += &cut(line);
+    }
     let gap = body.gaps.first().copied();
     if let Some((start, end)) = gap {
         // With what comes until then, if that was asked for
@@ -239,7 +250,14 @@ fn log_json(
     };
     let envelope = Envelope {
         truncated: body.is_truncated,
-        next: body.is_truncated.then(|| output::next(target.run, body)),
+        next: body.is_truncated.then(|| match body.cut_line {
+            Some(line) if body.gaps.is_empty() => {
+                let words = ash_words().into_iter().chain(["log".to_owned()]);
+                let rest = [format!("{}:{line}", target.run), "--raw".to_owned()];
+                words.chain(rest).collect()
+            }
+            _ => output::next(target.run, body),
+        }),
         ..Envelope::new("log", true, data)
     };
     Response::json(&envelope, 0)

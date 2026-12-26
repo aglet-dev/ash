@@ -91,7 +91,7 @@ fn execute(cli: Cli, given: Option<Given>, args: &[OsString], called_at: Instant
         Subcommand::Status { job: Some(id) } => commands::background::status(&context, &id),
         Subcommand::Bind(args) => commands::session::bind(&context, args),
         Subcommand::Unbind { name } => commands::session::unbind(&context, &name),
-        Subcommand::End { keep_logs } => commands::session::end(&context, keep_logs),
+        Subcommand::End { delete_logs, .. } => commands::session::end(&context, delete_logs),
         Subcommand::Stats => commands::stats::stats(&context),
         Subcommand::Skills { command } => skill(command.as_deref(), cli.json),
     };

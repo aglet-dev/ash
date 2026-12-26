@@ -572,7 +572,8 @@ fn a_port_is_free_after_the_end_of_its_job() {
     let output = workspace.run(&["end"]);
     assert_eq!(
         output.out,
-        "[ash] session=test ended (stopped srv #2, deleted 2 logs)\n"
+        "[ash] session=test ended (stopped srv #2)\n[ash] 2 logs stay for 7 days after the run, \
+         as in: ash log 2; to delete all: ash end --delete-logs\n"
     );
     assert!(can_listen(port));
 

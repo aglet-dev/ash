@@ -734,8 +734,11 @@ impl Host {
 
     fn status(&mut self, args: &mut Args) -> Result<Answer, Failure> {
         if args.values.iter().all(Value::is_null) {
-            let records = self.session.records();
-            let jobs = records.filter(|record| record.job.name.is_some() || record.is_open());
+            let first = self.session.state()?.first_run;
+            let is_job = |record: &Record| {
+                record.job.name.is_some() && record.job.run >= first || record.is_open()
+            };
+            let jobs = self.session.records().filter(is_job);
             let jobs: Vec<_> = jobs.map(|record| job_value(&record)).collect();
             return Ok(Answer::Now(json(&jobs)));
         }

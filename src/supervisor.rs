@@ -27,7 +27,7 @@ use crate::protocol::{
     Detached, Job, Left, Masked, Outcome, Reply, Request, Start, State, Status, receive, send,
 };
 use crate::record::{Record, stop_file};
-use crate::session::{LOCK, now_ms};
+use crate::session::{LOCK, first_run, now_ms};
 use crate::targets::Variables;
 use crate::text::Text;
 
@@ -85,8 +85,8 @@ struct Entry {
 }
 
 /// Where a job writes, seen from the current directory. That is the folder of
-/// the records, so the paths stay right when the session ends and its folder
-/// gets another name. A new session may have the old one by then.
+/// the records, so the paths stay right when the session is deleted, for which
+/// its folder gets another name. A new session may have the old one by then.
 #[derive(Clone)]
 struct Files {
     log: PathBuf,
@@ -107,8 +107,12 @@ fn enter_folder(start: &Start) -> Option<(Vec<Files>, Option<File>)> {
         }
     };
     let session = folder.parent()?;
-    if start.folder.is_some() && process::folder_id(session) != start.folder {
-        return None;
+    if start.folder.is_some() {
+        let is_there = process::folder_id(session) == start.folder;
+        let has_ended = |job: &Job| first_run(Path::new("..")).is_some_and(|first| job.run < first);
+        if !is_there || start.jobs.first().is_some_and(has_ended) {
+            return None;
+        }
     }
     let files = |job: &Job| {
         let log = job.log.as_path().strip_prefix(session).ok()?;

@@ -59,6 +59,8 @@ pub struct Body {
     pub unlisted: usize,
     /// Characters that it would take to list these too.
     pub unlisted_chars: usize,
+    /// The first line of which only a part is shown, if a range was asked for.
+    pub cut_line: Option<usize>,
     /// Why this is not what it should be, if choosing the lines has failed.
     pub problem: Option<String>,
 }
@@ -719,6 +721,8 @@ pub fn part(
         ..Body::default()
     };
     lines.iter().for_each(|line| line.push(&mut body));
+    let cut = lines.iter().position(|line| line.is_cut);
+    body.cut_line = cut.map(|index| first + index);
     body.error_lines = errors;
     let (last, end) = (first + lines.len(), end.min(total));
     if first > start {

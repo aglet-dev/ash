@@ -21,7 +21,7 @@ pub fn again(context: &Context, args: AgainArgs, called_at: Instant) -> Result<R
     let given = args.how.limits(&context.limits)?;
     let session = context.session()?;
     let state = session.state()?;
-    let jobs = rerun::chosen(args.run.as_ref(), &session)?;
+    let jobs = rerun::chosen(args.run.as_ref(), &session, state.first_run)?;
     let jobs: Vec<Job> = jobs.into_iter().map(|record| record.job).collect();
     let places = jobs.iter().map(|job| rerun::place(job, &state));
     let mut places = places.collect::<Result<Vec<_>, _>>()?;

@@ -96,10 +96,15 @@ pub enum Subcommand {
         #[arg(value_parser = parse_slot)]
         name: String,
     },
-    /// End everything that the session has started, and forget it
+    /// End everything that the session has started, and forget its directory and
+    /// names
     End {
-        /// Keep the logs of runs that have failed, and print where they are
+        /// Delete the logs too. Without this, `ash log` can print them for 7 days
         #[arg(long)]
+        delete_logs: bool,
+
+        /// What `ash` does anyway since 0.6.2
+        #[arg(long, hide = true, conflicts_with = "delete_logs")]
         keep_logs: bool,
     },
     /// Show how much of what commands have printed was shown

@@ -74,7 +74,7 @@ fn lines_by_their_numbers() {
 
     // More than fits: the last line continues.
     let output = workspace.run(&["log", "1:1-3000"]);
-    assert!(output.out.chars().count() <= 8000);
+    assert!((29_000..=30_000).contains(&output.out.chars().count()));
     let next = output.out.lines().last().unwrap();
     let next = next.strip_prefix("[ash] More: ash log ").unwrap();
     let (start, end) = next.strip_prefix("1:").unwrap().split_once('-').unwrap();
@@ -87,6 +87,81 @@ fn lines_by_their_numbers() {
     );
     let output = workspace.run(&["log", next]);
     assert!(output.body().starts_with(&numbered(start..=start)));
+}
+
+/// Whoever follows the commands that are printed sees each line once.
+#[test]
+fn a_range_is_read_to_its_end() {
+    let workspace = Workspace::new();
+    // Lines of any length, empty ones, and one that never fits.
+    let line = |n: usize| match n {
+        700 => format!("{n}{}", "x".repeat(40_000)),
+        _ => format!("{n}{}", "é ".repeat(n * 37 % 90)),
+    };
+    let lines: Vec<String> = (1..=1100).map(line).collect();
+    let file = workspace.put("lines", lines.join("\n") + "\n\n\nlast");
+    workspace.run(&["run", "--", "aid", "print", &file, "1"]);
+
+    let follow = |first: &str, more: &[&str], vars: &[(&str, &str)], max: usize| {
+        let (mut next, mut seen, mut calls) = (first.to_owned(), Vec::new(), 0);
+        loop {
+            let args = [&["log", &next], more].concat();
+            let mut command = workspace.command(&args);
+            command.envs(vars.iter().copied());
+            let output = finish(command, "");
+            assert_eq!(output.exit, 0, "{output:?}");
+            assert!(output.out.chars().count() <= max, "{next}");
+            calls += 1;
+            let is_own = |line: &&str| !line.starts_with('[');
+            seen.extend(output.out.lines().filter(is_own).map(str::to_owned));
+            let more = output.out.lines().last().unwrap();
+            match more.strip_prefix("[ash] More: ash log ") {
+                Some(more) => next = more.split(" (").next().unwrap().to_owned(),
+                None => return (seen, calls),
+            }
+        }
+    };
+    for (more, vars, max, most) in [
+        (&[][..], &[][..], 30_000, 6),
+        (
+            &["--max-chars", "8000"],
+            &[("ASH_MAX_CHARS", "500")],
+            8000,
+            20,
+        ),
+        (&[], &[("ASH_MAX_CHARS", "5000")], 5000, 30),
+    ] {
+        let (seen, calls) = follow("1:1-", more, vars, max);
+        assert!(calls <= most, "{calls}");
+        assert_eq!(seen.len(), 1103);
+        for (n, (seen, line)) in seen.iter().zip(&lines).enumerate() {
+            match n + 1 {
+                700 => assert!(seen.starts_with("700xxx") && seen.ends_with(" left out]")),
+                _ => assert_eq!(seen, line),
+            }
+        }
+        let (seen, _) = follow("1:20-650", more, vars, max);
+        assert_eq!(seen, lines[19..650]);
+    }
+
+    // The long one says how to get all of it.
+    let output = workspace.run(&["log", "1:700-701"]);
+    let whole = "[ash] Line 700 is too long and was cut; all of it: ash log 1:700 --raw\n";
+    assert!(output.out.contains(whole), "{}", output.out);
+    assert_eq!(
+        workspace.run(&["log", "1:700", "--raw"]).out,
+        lines[699].clone() + "\n"
+    );
+    let json = workspace.run(&["log", "1:700", "--json"]).json();
+    assert_eq!(json["next"].as_array().unwrap()[2], "1:700");
+    // The whole log and its end have the usual limit.
+    for args in [&["log", "1"][..], &["log", "1", "--tail", "1000"]] {
+        let output = workspace.run(args);
+        assert!(output.out.chars().count() <= 8000, "{args:?}");
+    }
+    let json = workspace.run(&["log", "1:1-690", "--json"]).json();
+    let shown = json["data"]["output"].as_str().unwrap().chars().count();
+    assert!((29_000..=30_000).contains(&shown), "{shown}");
 }
 
 #[test]

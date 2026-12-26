@@ -2,7 +2,9 @@
 //! numbers of runs, their logs and their records.
 //!
 //! Each session has a folder of its own below one that only the user can read.
-//! How it ends is in `cleanup`.
+//! Its end forgets everything but the runs, whose logs stay for a while. So the
+//! numbers go on, and one never means two runs. How a session ends is in
+//! `cleanup`.
 
 use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
@@ -45,6 +47,10 @@ pub struct State {
     #[serde(default)]
     pub slots: BTreeMap<String, Slot>,
     pub next_run: u64,
+    /// Runs with a lower number are from before the last end of the session. They
+    /// only have their logs.
+    #[serde(default)]
+    pub first_run: u64,
     /// The run that each name of a job stands for.
     #[serde(default)]
     pub jobs: BTreeMap<String, u64>,
@@ -102,10 +108,20 @@ impl State {
             previous: None,
             slots: BTreeMap::new(),
             next_run: 1,
+            first_run: 1,
             jobs: BTreeMap::new(),
             expired: None,
             ttl_ms: default_ttl_ms(),
         }
+    }
+
+    /// Whether nothing was done since the session has ended, or ever.
+    pub fn is_unused(&self) -> bool {
+        self.current.is_none()
+            && self.previous.is_none()
+            && self.slots.is_empty()
+            && self.jobs.is_empty()
+            && self.first_run == self.next_run
     }
 
     /// Where a command runs that names no directory. `called_in` is where `ash`
@@ -383,7 +399,7 @@ impl Session {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let mut state = State::new(&self.id);
                 // No number is given out twice.
-                state.next_run = self.latest().map_or(1, |run| run + 1);
+                state.next_run = self.unused_number();
                 return Ok(state);
             }
             Err(error) => return Err(self.failed(&error)),
@@ -460,6 +476,34 @@ impl Session {
         Err(Error::new(ErrorCode::Session, message))
     }
 
+    /// Forgets the directory, the names and the jobs. What follows gets higher
+    /// numbers, the first of which is returned. The caller has the lock.
+    pub(crate) fn begin_anew(&self, note: Option<Expired>) -> Result<u64, Error> {
+        let next_run = match self.state() {
+            Ok(state) => state.next_run,
+            // It is damaged.
+            Err(_) => self.unused_number(),
+        };
+        let mut state = State::new(&self.id);
+        (state.first_run, state.next_run) = (next_run, next_run);
+        if let Some(note) = &note {
+            state.ttl_ms = note.ttl_ms;
+        }
+        state.expired = note;
+        self.write(&state)?;
+        Ok(next_run)
+    }
+
+    fn unused_number(&self) -> u64 {
+        self.latest().map_or(1, |run| run + 1)
+    }
+
+    /// Whether there is no log and no record.
+    pub(crate) fn is_empty(&self) -> bool {
+        let entries = ["logs", "runs"].map(|name| fs::read_dir(self.folder.join(name)));
+        entries.into_iter().flatten().flatten().next().is_none()
+    }
+
     /// The highest number that has a record.
     pub fn latest(&self) -> Option<u64> {
         self.runs().into_iter().next()
@@ -495,7 +539,19 @@ impl Session {
             Some(Id::Number(number)) => *number,
             Some(Id::Name(job)) => match self.state()?.jobs.get(job) {
                 Some(number) => *number,
-                None => return missing(format!("session {name} has no job '{job}'")),
+                None => {
+                    let mut message = format!("session {name} has no job '{job}'");
+                    let is_it = |record: &Record| record.job.name.as_ref() == Some(job);
+                    if let Some(old) = self.records().find(is_it) {
+                        let run = old.job.run;
+                        let log = ash(&format!("log {run}"));
+                        message += &format!(
+                            " any more; it was #{run}, before the session has ended\nto see its \
+                             log: {log}"
+                        );
+                    }
+                    return missing(message);
+                }
             },
             None => match self.latest() {
                 Some(latest) => latest,
@@ -515,16 +571,6 @@ impl Session {
     fn touch(&self) {
         let lock = OpenOptions::new().write(true).open(self.folder.join(LOCK));
         let _ = lock.and_then(|lock| lock.set_modified(SystemTime::now()));
-    }
-
-    /// Stands in the place of this session until it is used again. The caller
-    /// has the lock of the one that was there.
-    pub(crate) fn leave_note(&self, note: Expired) -> Result<(), Error> {
-        private_folder(&self.folder)?;
-        let mut state = State::new(&self.id);
-        state.ttl_ms = note.ttl_ms;
-        state.expired = Some(note);
-        self.write(&state)
     }
 
     pub(crate) fn is_note_older_than(&self, limit: Duration) -> bool {
@@ -553,13 +599,26 @@ impl Session {
         };
         let state = self.state().ok();
         let ttl = ttl(state.as_ref());
-        if ttl.is_zero() || age <= ttl || state.is_some_and(|state| state.expired.is_some()) {
+        let is_over = |state: State| state.expired.is_some() || state.is_unused();
+        if ttl.is_zero() || age <= ttl || state.is_some_and(is_over) {
             return false;
         }
         // A call that still waits for its command uses it.
         let is_waited_for = |record: Record| record.job.name.is_none() && record.is_open();
         !self.records().any(is_waited_for)
     }
+}
+
+/// Runs with a lower number belong to a session that has ended. `None` if the
+/// folder has no state.
+pub(crate) fn first_run(folder: &Path) -> Option<u64> {
+    #[derive(Deserialize)]
+    struct Part {
+        #[serde(default)]
+        first_run: u64,
+    }
+    let part: Part = serde_json::from_slice(&fs::read(folder.join(STATE)).ok()?).ok()?;
+    Some(part.first_run)
 }
 
 /// The folder of all sessions of this user.

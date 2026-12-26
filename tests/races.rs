@@ -38,19 +38,22 @@ fn record(workspace: &Workspace, run: u64) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
 
-/// Numbers begin anew after `ash end`, and must not be mixed up.
+/// Numbers begin anew once the session is deleted, and must not be mixed up.
 #[test]
 fn a_call_that_waits_does_not_take_the_result_of_another_run() {
     let workspace = Workspace::new();
     workspace.run(&["start", "old", "--", "aid", "hold", "old", "60000"]);
     let (waited, ()) = at_the_same_time(&workspace, &["wait", "1"], || {
         thread::sleep(Duration::from_millis(300));
-        workspace.run(&["end"]);
+        workspace.run(&["end", "--delete-logs"]);
         let new = workspace.run(&["run", "--", "aid", "fail", "9", "NEW"]);
         assert!(new.exit == 9 && new.out.contains("] #1 "), "{new:?}");
     });
     assert_eq!((waited.exit, &*waited.out), (125, ""), "{waited:?}");
-    assert!(waited.error.contains("the session has ended"), "{waited:?}");
+    assert!(
+        waited.error.contains("the session was deleted"),
+        "{waited:?}"
+    );
 
     // The same for a call that runs a command
     let (first, second) = at_the_same_time(
@@ -58,7 +61,7 @@ fn a_call_that_waits_does_not_take_the_result_of_another_run() {
         &["run", "--", "aid", "hold", "run", "60000"],
         || {
             wait_for(&workspace, "run");
-            workspace.run(&["end"]);
+            workspace.run(&["end", "--delete-logs"]);
             workspace.aid(&["out", "SECOND"])
         },
     );
@@ -66,33 +69,66 @@ fn a_call_that_waits_does_not_take_the_result_of_another_run() {
     assert_ne!(first.exit, 0);
     assert!(!first.out.contains("SECOND"), "{first:?}");
     assert!(
-        first.out.contains("the session was ended meanwhile"),
+        first.out.contains("the session was deleted meanwhile"),
         "{first:?}"
     );
 }
 
-/// A supervisor that still ends its command writes nothing into the session
-/// that has taken the place of its own.
+/// A session that only ends keeps what other calls wait for.
+#[test]
+fn a_call_that_waits_gets_what_was_printed_until_the_end() {
+    let workspace = Workspace::new();
+    let line = "aid out before && aid hold run 60000";
+    let (first, ()) = at_the_same_time(&workspace, &["run", line], || {
+        wait_for(&workspace, "run");
+        let waiting = || workspace.run(&["wait", "1"]);
+        let (waited, ended) = thread::scope(|scope| {
+            let waited = scope.spawn(waiting);
+            thread::sleep(Duration::from_millis(200));
+            let ended = workspace.run(&["end"]);
+            (waited.join().unwrap(), ended)
+        });
+        assert!(ended.out.contains("(stopped #1 "), "{ended:?}");
+        assert_eq!(waited.exit, 143, "{waited:?}");
+        assert!(waited.out.contains("before\n"), "{waited:?}");
+    });
+    assert_eq!(first.exit, 143, "{first:?}");
+    assert!(first.out.contains("before\n"), "{first:?}");
+    assert!(workspace.run(&["log", "1"]).out.contains("before\n"));
+}
+
+/// A supervisor that still ends its command touches nothing of the session that
+/// has taken the place of its own.
 #[test]
 fn a_new_session_is_not_mixed_with_the_old_one() {
+    for (args, new) in [
+        (&["end"][..], "new #2"),
+        (&["end", "--delete-logs"], "new #1"),
+    ] {
+        is_not_mixed(args, new);
+    }
+}
+
+fn is_not_mixed(end: &[&str], title: &str) {
     let workspace = Workspace::new();
     let slow = "trap 'sleep 1; exit 0' TERM; echo > slow; while :; do sleep 0.05; done";
     workspace.run(&["start", "old", "--shell", slow]);
     wait_for(&workspace, "slow");
-    let (ended, ()) = at_the_same_time(&workspace, &["end"], || {
+    let (ended, ()) = at_the_same_time(&workspace, end, || {
         thread::sleep(Duration::from_millis(300));
         workspace.run(&["start", "new", "--", "aid", "hold", "new", "60000"]);
     });
     assert_eq!(ended.exit, 0, "{ended:?}");
     let status = workspace.run(&["status"]);
-    assert!(status.out.contains("new #1 running"), "{}", status.out);
+    let running = format!("jobs:  {title} running");
+    assert!(status.out.contains(&running), "{}", status.out);
     let new = workspace.noted("new", 1);
     assert!(is_running(&new[0]));
     assert!(
         workspace
             .run(&["stop", "new"])
             .out
-            .contains("stopped new #1")
+            .contains(&format!("stopped {title}"))
     );
     assert!(all_gone(&new, Duration::ZERO));
 }
@@ -101,8 +137,9 @@ fn a_new_session_is_not_mixed_with_the_old_one() {
 fn many_calls_that_run_and_end_do_not_fail() {
     let workspace = Workspace::new();
     let results: Vec<Output> = thread::scope(|scope| {
-        let run = |n: usize| match n % 6 {
+        let run = |n: usize| match n % 12 {
             5 => workspace.run(&["end"]),
+            11 => workspace.run(&["end", "--delete-logs"]),
             _ => workspace.aid(&["fail", "3", "text"]),
         };
         let calls: Vec<_> = (0..36).map(|n| scope.spawn(move || run(n))).collect();
@@ -114,7 +151,9 @@ fn many_calls_that_run_and_end_do_not_fail() {
             continue;
         }
         // It has run, or was ended, and says so if its output is gone.
-        let is_ended = result.out.contains("the session was ended");
+        let is_ended = result.out.contains("the session was ended")
+            || result.out.contains("the session was deleted")
+            || result.exit == 143;
         assert!(is_ended || result.exit == 3, "{result:?}");
         assert!(is_ended || result.out.contains("text"), "{result:?}");
     }

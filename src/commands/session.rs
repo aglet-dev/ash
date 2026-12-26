@@ -231,12 +231,17 @@ struct EndData {
     session: String,
     stopped: Vec<String>,
     logs_deleted: usize,
+    /// The folder with the logs, if there are any, and how many.
     logs_kept: Option<PathBuf>,
+    logs: usize,
 }
 
-pub fn end(context: &Context, keeps_logs: bool) -> Result<Response, Error> {
+pub fn end(context: &Context, deletes_logs: bool) -> Result<Response, Error> {
     let session = context.session()?;
-    let ended = cleanup::end(&session, keeps_logs)?;
+    let ended = match deletes_logs {
+        true => cleanup::delete(&session)?,
+        false => cleanup::end(&session)?,
+    };
     let mut done = Vec::new();
     if !ended.stopped.is_empty() {
         done.push(format!("stopped {}", ended.stopped.join(", ")));
@@ -249,16 +254,24 @@ pub fn end(context: &Context, keeps_logs: bool) -> Result<Response, Error> {
         false => format!(" ({})", done.join(", ")),
     };
     let mut text = format!("[ash] session={} ended{done}\n", session.id);
-    if let Some(folder) = &ended.logs_kept {
-        text += &format!("[ash] logs of failed runs: {}\n", folder.display());
-    } else if keeps_logs {
-        text += "[ash] no run has failed, so no log was kept\n";
+    if let Some(latest) = ended.latest {
+        let stay = match ended.logs_kept {
+            1 => "1 log stays".to_owned(),
+            count => format!("{count} logs stay"),
+        };
+        text += &format!(
+            "[ash] {stay} for 7 days after the run, as in: {}; to delete all: {}\n",
+            ash(&format!("log {latest}")),
+            ash("end --delete-logs")
+        );
     }
+    let folder = session.log(0).parent().map(PathBuf::from);
     let data = EndData {
         session: session.id,
         stopped: ended.stopped,
         logs_deleted: ended.logs_deleted,
-        logs_kept: ended.logs_kept,
+        logs_kept: folder.filter(|_| ended.logs_kept > 0),
+        logs: ended.logs_kept,
     };
     Ok(context.respond("end", data, text))
 }
@@ -278,6 +291,8 @@ struct StatusData {
     jobs: Vec<RunData>,
     left: Vec<LeftData>,
     runs: Vec<RunData>,
+    /// How many there are from before the last end, which only have their logs.
+    ended_runs: usize,
     /// What the session was about before it expired.
     expired: Option<Expired>,
 }
@@ -315,7 +330,10 @@ pub fn status(context: &Context) -> Result<Response, Error> {
     let state = session.state()?;
     let records: Vec<Record> = session.records().collect();
     let left = left(&session, &records);
-    let text = status_text(&session, &state, &records, &left, config.max_chars);
+    // They come after the others.
+    let is_new = |record: &Record| record.job.run >= state.first_run;
+    let (new, ended) = records.split_at(records.partition_point(is_new));
+    let text = status_text(&session, &state, (new, ended), &left, config.max_chars);
     let place = state.place(&context.current).ok();
     let left = left.into_iter().map(|(record, left)| LeftData {
         run: record.job.run,
@@ -331,8 +349,9 @@ pub fn status(context: &Context) -> Result<Response, Error> {
         env_files: place.map_or(Vec::new(), |place| place.env.paths()),
         slots: slots(&state),
         left: left.collect(),
-        jobs: jobs(&records).map(run_data).collect(),
-        runs: runs(&records).map(run_data).collect(),
+        jobs: jobs(new).map(run_data).collect(),
+        runs: runs(new).map(run_data).collect(),
+        ended_runs: ended.len(),
         session: session.id,
         expired: state.expired,
     };
@@ -395,7 +414,7 @@ fn left<'a>(session: &Session, records: &'a [Record]) -> Vec<(&'a Record, Left)>
 fn status_text(
     session: &Session,
     state: &State,
-    records: &[Record],
+    (records, ended): (&[Record], &[Record]),
     left: &[(&Record, Left)],
     max: usize,
 ) -> String {
@@ -463,6 +482,14 @@ fn status_text(
         ("runs", runs.collect()),
     ] {
         text += &output::list(name, &items, max.saturating_sub(text.chars().count()));
+    }
+    if let Some(latest) = ended.first() {
+        let count = plural(ended.len(), "run");
+        let log = ash(&format!("log {}", latest.job.run));
+        let line = format!("older: {count} from before the last end, as in: {log}\n");
+        if text.chars().count() + line.chars().count() <= max {
+            text += &line;
+        }
     }
     text
 }
