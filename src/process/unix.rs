@@ -454,12 +454,45 @@ pub fn unnamed_file(path: &Path, content: &[u8]) -> io::Result<File> {
 pub type FileId = (u64, u64, u64);
 
 pub fn folder_id(path: &Path) -> Option<FileId> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        if let Some(id) = id_at(libc::AT_FDCWD, &name, 0) {
+            return Some(id);
+        }
+    }
     id_of(&path.metadata().ok()?)
 }
 
 /// The same for a file that is open.
 pub fn file_id(file: &File) -> Option<FileId> {
+    #[cfg(target_os = "linux")]
+    if let Some(id) = id_at(file.as_raw_fd(), c"", libc::AT_EMPTY_PATH) {
+        return Some(id);
+    }
     id_of(&file.metadata().ok()?)
+}
+
+/// With musl, the standard library does not tell when a file was created.
+#[cfg(target_os = "linux")]
+fn id_at(folder: libc::c_int, name: &std::ffi::CStr, flags: libc::c_int) -> Option<FileId> {
+    // SAFETY: zeros are a value of this structure.
+    let mut found: libc::statx = unsafe { std::mem::zeroed() };
+    let wanted = libc::STATX_INO | libc::STATX_BTIME;
+    // SAFETY: the name ends with a zero, and the call only writes the structure.
+    let result = unsafe { libc::statx(folder, name.as_ptr(), flags, wanted, &mut found) };
+    // An old container may refuse the call.
+    if result != 0 {
+        return None;
+    }
+    // Not every file system knows it.
+    let is_known = found.stx_mask & libc::STATX_BTIME != 0;
+    let time = Duration::new(found.stx_btime.tv_sec as u64, found.stx_btime.tv_nsec);
+    let created = if is_known { time.as_nanos() as u64 } else { 0 };
+    let device = libc::makedev(found.stx_dev_major, found.stx_dev_minor);
+    Some((device, found.stx_ino, created))
 }
 
 fn id_of(metadata: &std::fs::Metadata) -> Option<FileId> {

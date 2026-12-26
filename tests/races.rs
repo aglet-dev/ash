@@ -133,6 +133,26 @@ fn is_not_mixed(end: &[&str], title: &str) {
     assert!(all_gone(&new, Duration::ZERO));
 }
 
+/// The next folder often gets the number of one that was just deleted.
+#[test]
+fn a_folder_is_not_taken_for_an_earlier_one() {
+    use ash::process::{file_id, folder_id};
+
+    let workspace = Workspace::new();
+    let path = workspace.path("again");
+    let mut ids = std::collections::HashSet::new();
+    for _ in 0..20 {
+        std::fs::create_dir(&path).unwrap();
+        let id = folder_id(&path).unwrap();
+        assert_eq!(file_id(&std::fs::File::open(&path).unwrap()), Some(id));
+        assert_ne!(id.2, 0, "when it was created is not known");
+        assert!(ids.insert(id), "{ids:?}");
+        std::fs::remove_dir(&path).unwrap();
+        // The system counts time in steps of up to 10 ms.
+        thread::sleep(Duration::from_millis(11));
+    }
+}
+
 #[test]
 fn many_calls_that_run_and_end_do_not_fail() {
     let workspace = Workspace::new();
