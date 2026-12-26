@@ -833,6 +833,8 @@ pub fn part(
 /// One line as a terminal would show it.
 struct Line<'a> {
     text: Cow<'a, str>,
+    /// Whether something was taken out of what the command has written.
+    is_cleaned: bool,
     /// Characters after `MAX_LINE_BYTES`.
     dropped_chars: usize,
     /// The first error in it that a terminal would not show any more.
@@ -868,24 +870,15 @@ impl Extent {
                 ..Self::default()
             });
         };
-        let mut last = *begin as usize - 1;
-        let mut unfinished = None;
-        let mut sink = |line: Line| {
-            unfinished = Some(secrets.hide(&line.text).into_owned());
-            ControlFlow::Continue(())
-        };
-        let mut splitter = Splitter::default();
+        let begin = *begin as usize - 1;
         file.rewind()?;
-        read_pieces(file, |bytes| {
-            let mut after = bytes;
-            if let Some(end) = bytes.iter().rposition(|byte| *byte == b'\n') {
-                last += bytes.iter().filter(|byte| **byte == b'\n').count();
-                splitter = Splitter::default();
-                after = &bytes[end + 1..];
-            }
-            splitter.push(after, &mut sink)
-        })?;
-        splitter.finish(&mut sink);
+        let (mut last, mut unfinished) = last_line(file, begin)?;
+        if unfinished.is_some() && !secrets.is_empty() {
+            // It may go on with an encoded value of the line before.
+            file.rewind()?;
+            (last, unfinished) = last_line(&mut secrets.reader(&*file), begin)?;
+            unfinished = unfinished.map(|line| secrets.hide(&line).into_owned());
+        }
         Ok(Self {
             first,
             last,
@@ -897,6 +890,27 @@ impl Extent {
     pub fn total(&self) -> usize {
         self.last + usize::from(self.unfinished.is_some())
     }
+}
+
+/// How many lines have an end, counted on from `last`, and what stands behind them.
+fn last_line(file: &mut impl Read, mut last: usize) -> io::Result<(usize, Option<String>)> {
+    let mut unfinished = None;
+    let mut sink = |line: Line| {
+        unfinished = Some(line.text.into_owned());
+        ControlFlow::Continue(())
+    };
+    let mut splitter = Splitter::default();
+    read_pieces(file, |bytes| {
+        let mut after = bytes;
+        if let Some(end) = bytes.iter().rposition(|byte| *byte == b'\n') {
+            last += bytes.iter().filter(|byte| **byte == b'\n').count();
+            splitter = Splitter::default();
+            after = &bytes[end + 1..];
+        }
+        splitter.push(after, &mut sink)
+    })?;
+    splitter.finish(&mut sink);
+    Ok((last, unfinished))
 }
 
 /// Reads the part of a log that is written, with the numbers of the lines.
@@ -925,7 +939,8 @@ fn read_lines(
     let mut number = *first as usize - 1;
     let mut sink = |mut line: Line| {
         number += 1;
-        if !secrets.is_empty() {
+        // Colors may stand within a value.
+        if line.is_cleaned && !secrets.is_empty() {
             line.text = Cow::Owned(secrets.hide(&line.text).into_owned());
             let lost = line.overwritten.take();
             line.overwritten = lost.map(|text| secrets.hide(&text).into_owned());
@@ -934,7 +949,14 @@ fn read_lines(
     };
     let mut splitter = Splitter::default();
     file.rewind()?;
-    read_pieces(file, |piece| splitter.push(piece, &mut sink))?;
+    match secrets.is_empty() {
+        true => read_pieces(file, |piece| splitter.push(piece, &mut sink))?,
+        // As a whole, since an encoded value can go over several lines
+        false => {
+            let mut file = secrets.reader(file);
+            read_pieces(&mut file, |piece| splitter.push(piece, &mut sink))?;
+        }
+    }
     splitter.finish(&mut sink);
     Ok(())
 }
@@ -1021,8 +1043,10 @@ impl Splitter {
         self.is_open = false;
         self.held_cr = false;
         let text = String::from_utf8_lossy(&self.line);
+        let is_cleaned = has_special(&text) || self.overwritten.is_some();
         let result = sink(Line {
             text: clean(text),
+            is_cleaned,
             dropped_chars: std::mem::take(&mut self.dropped_chars),
             overwritten: self.overwritten.take(),
         });
@@ -1031,9 +1055,13 @@ impl Splitter {
     }
 }
 
+fn has_special(text: &str) -> bool {
+    text.contains(['\u{1b}', '\u{8}', '\0'])
+}
+
 /// Removes escape sequences, applies backspaces and replaces NUL.
 pub fn clean(text: Cow<str>) -> Cow<str> {
-    if !text.contains(['\u{1b}', '\u{8}', '\0']) {
+    if !has_special(&text) {
         return text;
     }
     let mut out = String::with_capacity(text.len());

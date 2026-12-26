@@ -271,7 +271,8 @@ fn values_from_files_are_not_shown() {
     )
     .unwrap();
     let file = file.to_str().unwrap();
-    let line = "printenv TOKEN && printenv ARC_NODE && aid out very-secret-2";
+    // The last one is `me:very-secret-2` in Base64.
+    let line = "printenv TOKEN && printenv ARC_NODE && aid out very-secret-2 && aid out bWU6dmVyeS1zZWNyZXQtMg==";
     machine.call(&["start", ".", "60", line, "--env-file", file]);
     let mut texts = vec![machine.call(&["wait", "1", "20"])];
     // The variables of the call win.
@@ -286,11 +287,12 @@ fn values_from_files_are_not_shown() {
     ]);
     for text in &texts {
         assert!(!text.contains("very-secret"), "{text}");
+        assert!(!text.contains("dmVye"), "{text}");
         assert!(!text.contains("--env-file"), "{text}");
     }
     let record = fs::read_to_string(machine.record(1)).unwrap();
     assert!(record.contains(file) && !record.contains("very-secret-1"));
-    assert_eq!(texts[2], "***\nlinux\n***\n");
+    assert_eq!(texts[2], "***\nlinux\n***\nbWU6***\n");
 
     for (name, content) in [("gone.env", None), ("odd.env", Some("A=$B\n"))] {
         let path = machine.path(name);

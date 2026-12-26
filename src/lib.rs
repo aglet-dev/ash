@@ -21,6 +21,7 @@ pub mod condense;
 #[doc(hidden)]
 pub mod config;
 pub mod embed;
+mod encoded;
 #[doc(hidden)]
 pub mod env_file;
 #[doc(hidden)]

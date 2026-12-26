@@ -1,8 +1,8 @@
 //! Values that nobody is to see: those of the files given to `--env-file`.
 //!
 //! They are hidden in what `ash` prints, not in the log, which stays as the
-//! command has written it. Only the value itself is known, so one that a
-//! command prints in another form, such as Base64, is not found.
+//! command has written it. A value is also found in Base64, in hexadecimal and
+//! as in an address, but in no other form, nor if it is split or encrypted.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -13,6 +13,7 @@ use std::sync::{Arc, OnceLock};
 
 use regex::bytes::{Regex, RegexBuilder};
 
+use crate::encoded::{self, Found};
 use crate::env_file;
 use crate::targets::Place;
 use crate::voice;
@@ -153,17 +154,47 @@ impl Secrets {
         }
     }
 
-    pub fn hide<'a>(&self, text: &'a str) -> Cow<'a, str> {
-        let found = self
-            .pattern()
-            .map(|pattern| pattern.replace_all(text.as_bytes(), HIDDEN.as_bytes()));
-        match found {
-            Some(Cow::Owned(hidden)) => {
-                self.note();
-                Cow::Owned(String::from_utf8_lossy(&hidden).into_owned())
+    /// Where values stand in the text, in order. None overlaps with another.
+    fn find(&self, text: &[u8]) -> Vec<Found> {
+        let (Some(pattern), Some(known)) = (self.pattern(), &self.0) else {
+            return Vec::new();
+        };
+        let values = encoded::Values {
+            pattern,
+            shortest: known.values.last().map_or(0, String::len),
+            has_blank: known.values.iter().any(|value| value.contains(' ')),
+        };
+        let mut found = encoded::find(text, &values);
+        found.extend(pattern.find_iter(text).map(|value| Found {
+            range: value.range(),
+            has_breaks: false,
+        }));
+        found.sort_unstable_by_key(|value| (value.range.start, value.range.end));
+        found.dedup_by(|next, last| {
+            let overlaps = next.range.start < last.range.end;
+            if overlaps {
+                last.range.end = last.range.end.max(next.range.end);
+                last.has_breaks |= next.has_breaks;
             }
-            _ => Cow::Borrowed(text),
+            overlaps
+        });
+        found
+    }
+
+    pub fn hide<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        let found = self.find(text.as_bytes());
+        if found.is_empty() {
+            return Cow::Borrowed(text);
         }
+        self.note();
+        let (mut hidden, mut done) = (Vec::with_capacity(text.len()), 0);
+        for value in &found {
+            hidden.extend(&text.as_bytes()[done..value.range.start]);
+            put_sign(value, text.as_bytes(), &mut hidden);
+            done = value.range.end;
+        }
+        hidden.extend(&text.as_bytes()[done..]);
+        Cow::Owned(String::from_utf8_lossy(&hidden).into_owned())
     }
 
     /// The same for text in JSON, which stays valid.
@@ -208,7 +239,25 @@ impl Secrets {
             ready: Vec::new(),
             taken: 0,
             is_over: false,
+            longest: self.0.as_ref().map_or(0, |known| {
+                let longest = known.values.first().map_or(0, String::len);
+                encoded::longest(longest)
+            }),
         }
+    }
+}
+
+/// One for each line, so that the lines of a log keep their numbers.
+fn put_sign(value: &Found, text: &[u8], to: &mut Vec<u8>) {
+    to.extend(HIDDEN.as_bytes());
+    let mut at = value.range.start;
+    while value.has_breaks && at < value.range.end {
+        let length = encoded::line_break(&text[at..value.range.end]);
+        if let Some(length) = length {
+            to.extend(&text[at..at + length]);
+            to.extend(HIDDEN.as_bytes());
+        }
+        at += length.unwrap_or(1);
     }
 }
 
@@ -268,6 +317,8 @@ pub struct Reader<'a, R> {
     /// Bytes of `ready` that were handed out.
     taken: usize,
     is_over: bool,
+    /// Bytes that a value can take in the text.
+    longest: usize,
 }
 
 impl<R: Read> Reader<'_, R> {
@@ -275,29 +326,28 @@ impl<R: Read> Reader<'_, R> {
         self.ready.clear();
         self.taken = 0;
         let start = self.read.len();
-        self.read.resize(start + PIECE, 0);
+        self.read.resize(start + PIECE.max(self.longest), 0);
         let read = self.from.read(&mut self.read[start..]);
         self.read.truncate(start + *read.as_ref().unwrap_or(&0));
         self.is_over = read? == 0;
-        let Some(pattern) = self.secrets.pattern() else {
+        if self.secrets.is_empty() {
             std::mem::swap(&mut self.ready, &mut self.read);
             return Ok(());
-        };
+        }
         // Every value that starts before this is there as a whole.
-        let longest = pattern.as_str().len();
         let safe = match self.is_over {
             true => self.read.len(),
-            false => self.read.len().saturating_sub(longest),
+            false => self.read.len().saturating_sub(self.longest),
         };
         let mut done = 0;
-        for found in pattern.find_iter(&self.read) {
-            if found.start() >= safe && !self.is_over {
+        for value in self.secrets.find(&self.read) {
+            if value.range.start >= safe && !self.is_over {
                 break;
             }
-            self.ready.extend(&self.read[done..found.start()]);
-            self.ready.extend(HIDDEN.as_bytes());
+            self.ready.extend(&self.read[done..value.range.start]);
+            put_sign(&value, &self.read, &mut self.ready);
             self.secrets.note();
-            done = found.end();
+            done = value.range.end;
         }
         let end = safe.max(done);
         self.ready.extend(&self.read[done..end]);
@@ -401,6 +451,147 @@ mod tests {
             let hidden = secrets.hide_json(json);
             assert_eq!(hidden, expected);
             serde_json::from_str::<serde_json::Value>(&hidden).unwrap();
+        }
+    }
+
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    fn base64(bytes: &[u8]) -> String {
+        let mut text = String::new();
+        for three in bytes.chunks(3) {
+            let all = (0..3).fold(0, |all, at| {
+                all << 8 | u32::from(*three.get(at).unwrap_or(&0))
+            });
+            for at in 0..4 {
+                let digit = ALPHABET[(all >> (18 - 6 * at)) as usize & 63];
+                text.push(if at > three.len() { '=' } else { digit.into() });
+            }
+        }
+        text
+    }
+
+    /// With a line break after so many characters.
+    fn wrapped(text: &str, width: usize, line_break: &str) -> String {
+        let text: Vec<char> = text.chars().collect();
+        let lines: Vec<String> = text
+            .chunks(width)
+            .map(|line| line.iter().collect())
+            .collect();
+        lines.join(line_break)
+    }
+
+    /// Whatever stands before and after it, in each alphabet, and with line breaks.
+    #[test]
+    fn values_are_hidden_in_base64() {
+        const VALUE: &str = "s3cr\u{e9}t?>~\u{fb}\u{ff}-0";
+        let secrets = secrets(&[VALUE, "another-value"]);
+        assert!(base64(VALUE.as_bytes()).contains(['+', '/']));
+        let once = regex::Regex::new(r"(\*\*\*)+").unwrap();
+        for before in ["", "a", "ab", "user:", "\u{fc}\n"] {
+            for after in ["", "\n", "ab", "abc", "\u{fc}ber alles"] {
+                let whole = base64(format!("{before}{VALUE}{after}").as_bytes());
+                let forms = [
+                    whole.clone(),
+                    whole.trim_end_matches('=').to_owned(),
+                    whole.replace('+', "-").replace('/', "_"),
+                    whole.replace('/', "\\/"),
+                    whole
+                        .replace('+', "%2B")
+                        .replace('/', "%2f")
+                        .replace('=', "%3D"),
+                ];
+                for form in &forms {
+                    let hidden = secrets.hide(form).into_owned();
+                    // No digit is left that has something of the value.
+                    let rest: Vec<&str> = hidden.split("***").collect();
+                    assert_eq!(rest.len(), 2, "{form}: {hidden}");
+                    assert!(form.starts_with(rest[0]), "{form}: {hidden}");
+                    assert_eq!(rest[0].len(), before.len() * 8 / 6, "{form}: {hidden}");
+                    let left = rest[1].trim_end_matches(['=', '%', '3', 'D']).len();
+                    assert!(left <= (after.len() * 8).div_ceil(6), "{form}: {hidden}");
+                    assert!(!after.is_empty() || rest[1].is_empty(), "{form}: {hidden}");
+                }
+                for width in [5, 16, 19] {
+                    for line_break in ["\n", "\r\n", "\n    ", "\\n", "\\r\\n"] {
+                        let form = wrapped(&whole, width, line_break);
+                        let hidden = secrets.hide(&form).into_owned();
+                        let bare = hidden.replace(line_break, "");
+                        let expected = secrets.hide(&whole).into_owned();
+                        assert_eq!(once.replace_all(&bare, "***"), expected, "{form}");
+                        let count = |text: &str| text.matches(line_break).count();
+                        assert_eq!(count(&hidden), count(&form), "{form}: {hidden}");
+                    }
+                }
+            }
+        }
+        let header = format!("Authorization: Basic {}", base64(b"me:another-value"));
+        assert_eq!(secrets.hide(&header), "Authorization: Basic bWU6***");
+    }
+
+    #[test]
+    fn values_are_hidden_in_hexadecimal_and_in_addresses() {
+        const VALUE: &str = "p\u{e4}ss/w0rd +&=x";
+        let secrets = secrets(&[VALUE]);
+        let hex: String = VALUE.bytes().map(|byte| format!("{byte:02x}")).collect();
+        for (text, expected) in [
+            (hex.clone(), "***"),
+            (hex.to_uppercase(), "***"),
+            (format!("0x61{hex}0a"), "0x61***0a"),
+            (format!("a{hex}"), "a***"),
+            (wrapped(&hex, 12, "\n"), "***\n***\n***"),
+            ("p%C3%A4ss%2Fw0rd%20%2B%26%3Dx".into(), "***"),
+            ("?p=p%c3%a4ss%2fw0rd+%2b%26%3dx&q=1".into(), "?p=***&q=1"),
+            ("/p%C3%A4ss/w0rd%20+&=x 100% ok".into(), "/*** 100% ok"),
+            (
+                "p%C3%A4ss%2Fw0rd%20%2B%26%3D 50%".into(),
+                "p%C3%A4ss%2Fw0rd%20%2B%26%3D 50%",
+            ),
+        ] {
+            assert_eq!(secrets.hide(&text), expected, "{text}");
+        }
+    }
+
+    /// Nothing else is taken for a value.
+    #[test]
+    fn other_text_stays() {
+        let secrets = secrets(&["hunter2-hunter2", "12345678"]);
+        for text in [
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+            "src/some/long/path/to_a_file-with-a-name.rs and\nanother/line/of/it",
+            "aHVudGVyMi1odW50ZXIz",
+            "100%25 of a+b%2Fc \\n\\t \\",
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk",
+            "%",
+            "%2",
+            "\\",
+            "=",
+        ] {
+            assert_eq!(secrets.hide(text), text);
+        }
+    }
+
+    /// Of a longer value and in small pieces, too.
+    #[test]
+    fn an_encoded_value_is_found_across_pieces() {
+        let long = "x1Y".repeat(700);
+        let secrets = secrets(&["0123456789", &long]);
+        let line = format!("before {} after\n", base64(b"a:0123456789:b"));
+        let text = line.repeat(400) + &wrapped(&base64(long.as_bytes()), 76, "\n") + "\nend\n";
+        let first = secrets.hide(&line).into_owned();
+        assert!(first.contains("***"), "{first}");
+        for size in [7, 1000, 1 << 20] {
+            let mut found = Vec::new();
+            let mut reader = secrets.reader(Slow(text.as_bytes(), size));
+            reader.read_to_end(&mut found).unwrap();
+            let found = String::from_utf8(found).unwrap();
+            assert_eq!(found, secrets.hide(&text), "{size}");
+            assert!(found.starts_with(&first), "{size}");
+            assert_eq!(found.lines().count(), text.lines().count());
+            let rest = found.lines().skip(400);
+            assert!(
+                rest.clone().all(|line| line == "***" || line == "end"),
+                "{found}"
+            );
         }
     }
 

@@ -714,7 +714,12 @@ pub struct Text {
 
 impl Shown {
     pub fn load(log: &Path, secrets: &Secrets) -> Self {
-        let text = |reason: Reason| {
+        let text = |mut reason: Reason| {
+            // Before each line has a mark, since a value can go over two of them.
+            let causes = reason.causes.iter_mut().map(|cause| &mut cause.text);
+            for part in causes.chain([&mut reason.message]) {
+                *part = secrets.hide(part).into_owned();
+            }
             let mut text = reason.text();
             if reason.line == 0 {
                 text = format!("{} FAILED\n{text}", reason.test);

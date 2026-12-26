@@ -238,6 +238,78 @@ return { stdout, same: stdout === 'TOKEN=' + ['tok', '4711', 'abcdef'].join('-')
     );
 }
 
+/// Criterion 74: neither does it have them in a form that is easily undone.
+#[test]
+fn encoded_values_are_hidden_too() {
+    const TOKEN: &str = "tok/4711+abcdef";
+    let workspace = Workspace::new();
+    workspace.put("vars", format!("TOKEN={TOKEN}\n"));
+    // `me:tok/4711+abcdef`, the same with more text before it as `base64` breaks
+    // the lines, in hexadecimal, and in an address
+    let encoded = "Basic bWU6dG9rLzQ3MTErYWJjZGVm\n\
+        eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHRvay80\n\
+        NzExK2FiY2RlZjsgbW9yZQo=\n\
+        746f6b2f343731312b616263646566\nhttp://x/?t=tok%2F4711%2Babcdef&u=1\n";
+    let expected = "Basic bWU6***\n\
+        eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4e***\n\
+        ***sgbW9yZQo=\n***\nhttp://x/?t=***&u=1\n";
+    workspace.put("log", encoded);
+    let line = "aid cat < log; aid fail 3";
+    let run = |args: &[&str]| {
+        let output = workspace.run(args);
+        let said = output.out.clone() + &output.error;
+        for part in ["dG9r", "zExK2", "746f6b", "tok%2F"] {
+            assert!(!said.contains(part), "{args:?}: {said}");
+        }
+        (output, said)
+    };
+    let note = "[ash] *** stands for a value from --env-file; ";
+    let (output, said) = run(&["run", "--env-file", "vars", line]);
+    assert_eq!((output.exit, &*output.body()), (3, expected), "{output:?}");
+    assert!(said.contains(note), "{said}");
+    for args in [
+        &["log", "1"][..],
+        &["log", "1:1-9"],
+        &["log", "1", "--raw"],
+        &["again"],
+        &["again", "1", "--raw"],
+    ] {
+        let (_, said) = run(args);
+        assert!(said.contains(expected), "{args:?}: {said}");
+        assert!(said.contains(note), "{args:?}: {said}");
+    }
+    // The second of two lines alone
+    let (_, said) = run(&["log", "1:3"]);
+    assert!(said.contains("\n***sgbW9yZQo=\n"), "{said}");
+    for args in [&["log", "1", "--json"][..], &["again", "1", "--json"]] {
+        let json = run(args).0.json().to_string();
+        assert!(json.contains("Basic bWU6***\\n"), "{json}");
+    }
+
+    // What has changed since the last time
+    let passing = "one more line that says nothing\n".repeat(80);
+    workspace.put("log", format!("{passing}error: one\n"));
+    run(&["run", "--env-file", "vars", line]);
+    workspace.put(
+        "log",
+        format!("{passing}error: one\n\nerror: two\n{encoded}"),
+    );
+    let (_, said) = run(&["run", "--env-file", "vars", line]);
+    assert!(said.contains("same command as #"), "{said}");
+    assert!(said.contains("error: two\nBasic bWU6***\n"), "{said}");
+
+    let code = "
+const { stdout } = await ash.run('aid cat < log', { envFile: 'vars' });
+console.log(stdout);
+return { stdout, has: stdout.includes('eHRvay80') };
+";
+    let output = finish(workspace.command(&["eval", "-"]), code);
+    let said = output.out + &output.error;
+    assert!(said.contains("\"has\":true"), "{said}");
+    assert!(!said.contains("dG9r") && !said.contains("zExK2"), "{said}");
+    assert!(said.contains("***\\n***sgbW9yZQo="), "{said}");
+}
+
 /// Criterion 44
 #[test]
 fn a_directory_on_path_is_a_value_too() {
