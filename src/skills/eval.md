@@ -26,7 +26,7 @@ What the script returns is printed as JSON, or else what it has written with `co
 ## Functions
 
 - `await ash.run(command, { input, cwd, slot, env, envFile, timeoutMs, detachAfterMs })` runs a
-  command and returns `{ code, stdout, stderr, errors, moreErrors, status, signal, durationMs, truncated,
+  command and returns `{ code, stdout, stderr, errors, moreErrors, reasons, status, signal, durationMs, truncated,
   dir, slot, run, jobId, logPath, notes }`.
 - `await ash.ard(args, { input, cwd, slot, timeoutMs })` and `await ash.aed(args, ...)` run these
   programs and return the `data` of their answer.
@@ -60,6 +60,7 @@ What the script returns is printed as JSON, or else what it has written with `co
   column }`, also titles and summaries. `moreErrors` counts the others. `file` is `null` unless the
   form is clear and the file is there, so use `errors.filter(e => e.file)`. Only `code` tells
   whether it was a success. `logLine` is for `ash log RUN:LINE`.
+- `reasons` says why tests of Gradle or Maven have failed, as `{ test, logLine, text }`, from their result files.
 - Values from files with variables reach the script, but what it returns or prints has `***` instead.
 - `input` is a string that the command reads. It is not kept, so it can hold a secret.
 - With `detachAfterMs`, a command that takes longer goes on in the background: `status` is

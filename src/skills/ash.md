@@ -41,7 +41,7 @@ ash bind web ./web                 # give a directory a name
 ash @web -- git status --short     # run there; `ash @all` for all names
 ash unbind web                     # take the name away
 ash status                         # where am I, what runs, what ran last
-ash end                            # the task is done: end and delete everything
+ash end                            # the task is done: end everything, keep the logs
 ash stats                          # how much of all output was shown
 ```
 

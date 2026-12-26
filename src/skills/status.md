@@ -16,6 +16,7 @@ slots: api /repo/api | web /repo/web (env: PORT)
 jobs:  api-srv #13 running 4m02s (no output for 3m10s) | web-build-91c0 #15 exit=0
 left:  #12 api 1 process (java, pgid 48210)
 runs:  #16 api exit=101 cargo test | #14 web exit=0 git status --short
+older: 3 runs from before the last end, as in: ash log 3
 ```
 
 - `cwd` is where `ash run` executes a command that names no directory. If `ash use` was never called, that
@@ -27,6 +28,7 @@ runs:  #16 api exit=101 cargo test | #14 web exit=0 git status --short
 - `left` are processes that a finished command has left running, such as the daemon of Gradle. `ash stop
   12` ends them, and so does `ash end`.
 - `runs` are the last 5 others, the latest first. `ash log 16` prints the output of one.
+- `older` counts those from before `ash end`. Their logs are still there.
 - Of variables, only the names are shown, and of files with variables the path. The values may be secrets.
 - A line without content is left out. It changes nothing, and the exit code is 0.
 

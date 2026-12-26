@@ -55,7 +55,7 @@ of `KEY=VALUE` before the command counts, then that of `--env-file`, then those 
 
 If the command prints a value from the file, `ash` shows `***`, also with `--raw`. It does not hide
 values of less than 8 characters, encoded ones, common words, existing paths or what you type. The log on
-this machine has the output as it was.
+this machine has the output as it was, also after `ash end`: `ash end --delete-logs` deletes it.
 
 The file has lines such as `KEY=value`, `export KEY=value  # comment`, `KEY='as it is, $ and \ too'`
 and `KEY="a\tb"`, with `\n`, `\r`, `\t`, `\"`, `\\`, `\$` and `` \` ``. Values in quotes can have
@@ -71,6 +71,9 @@ line, never what it says.
   end. If no line looks like one, `ash` says so. The reason may then be in what is left out.
 - Every failed test that the log names is shown, or listed with its line. If there is no room
   for that, the last line says how many are missing.
+- `[ash: result file]` below a failed test of Gradle or Maven, and the lines with `|` that follow, have the
+  reason from the XML file of this run. They are not in the log. There is no need to open these files, unless a
+  line at the end says that they do not help.
 - A longer success is shown up to `--max-chars`, or else its last 20 lines.
 - `[ash: lines 22-240 left out]` marks what is missing. `ash log 12:22-240` prints it. Tests that
   have passed are only counted. `[ash: 24 more like this: src/a.rs:2:15, 3:15]` has the places of

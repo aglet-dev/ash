@@ -19,6 +19,7 @@ ash again 12 --full        # show the whole output, not only what has changed
 - A job of `ash start` starts in the background again, under the same name and with the same
   condition for when it is ready. If it still runs, use `ash restart`.
 - What it has read with `--stdin` is not kept, so give that again.
+- After `ash end`, name the run by its number.
 
 `ash` cannot know whether a command may run twice. A test may, but look at the command first if
 it sends, deletes, publishes or migrates something. `ash status` lists the latest ones.

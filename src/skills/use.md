@@ -20,7 +20,7 @@ ash use -                                # back to the directory before, with it
 - `ash use @api` takes a directory that `ash bind` has given a name, with its variables.
 - `--env` can be repeated. Each `ash use` starts anew: variables of the last one are gone.
 - `--env-file .env` takes them from a file, which is read at each start. Use it for secrets: values of
-  `--env` are kept in a file until the session ends. `ash skills run` has the forms that such a file
+  `--env` are kept in files, for up to 7 days after `ash end`. `ash skills run` has the forms that such a file
   can have.
 - `ash run -C DIR` and `ash @NAME` take the place of both the directory and its variables, for one
   command.

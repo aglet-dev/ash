@@ -29,6 +29,8 @@ test result: ok. 12 passed; 0 failed
   what belongs to them, wherever they are, and every failed test by its name. Tests that have
   passed and warnings of the same kind are only counted. The whole output stays in a log, so nothing
   has to run twice.
+- **Failures say why.** Gradle writes the reason of a failed test into a file and not on the screen. `ash`
+  looks it up and puts it below the test.
 - **What repeats is not repeated.** If the same command fails again, only the failures that are
   new or different are shown, and one line for each of the others.
 - **Several steps are one call.** A script in JavaScript runs commands, looks at their results
@@ -36,7 +38,7 @@ test result: ok. 12 passed; 0 failed
 - **Nothing hangs, and nothing is lost.** Commands have no input. One that takes longer than 15
   seconds goes on in the background, and `ash wait` gets its result as if nothing had happened.
 - **Nothing is left.** When a command reaches its time limit, or when `ash` is interrupted or
-  killed, everything it has started is ended. `ash end` ends all the rest.
+  killed, everything it has started is ended. `ash end` ends all the rest, and keeps the logs for 7 days.
 - **Command lines have one meaning.** `ash` reads `&&`, `|` and `>` by itself. What it does
   not know, it refuses instead of guessing.
 
@@ -308,7 +310,8 @@ ash use -                                # back to the directory before
 ash bind web ./web                       # a name for a directory
 ash @web -- git status --short           # run there; ash @all for all names
 ash status                               # where am I, what runs, what ran last
-ash end                                  # end all processes, delete all logs
+ash end                                  # end all processes, keep the logs
+ash end --delete-logs                    # delete the logs too
 ```
 
 `ash` starts and ends with every call. What the calls share is in a small file for each
@@ -316,7 +319,12 @@ session: the directory, the names, the numbers of runs. The session is that of `
 or `ASH_SESSION`. Otherwise it is the session of Claude Code, and otherwise the Git worktree
 that you are in. Values of variables are kept there in plain text, but never printed.
 
-A session that nobody has used for 12 hours ends by itself. `ASH_SESSION_TTL` sets another
+`ash end` forgets the directory and the names, and `ash run` then runs where it is called. The logs stay
+for 7 days after each run, and the numbers go on, so `ash log 12` still prints run 12, and `ash again 12`
+runs it again. `ash again` without a number and the comparison of failures only look at what has run
+since then. Once all logs are deleted, numbers start again at 1.
+
+A session that nobody has used for 12 hours ends by itself, and its logs stay too. `ASH_SESSION_TTL` sets another
 time, or `off`. The next command that needs its directory then fails and says how to go on,
 instead of running somewhere else.
 
@@ -328,6 +336,8 @@ export ASH_SESSION="task-$ID"            # before the agent starts
 ash end                                  # afterwards, whatever has happened
 ```
 
+Use `ash end --delete-logs` if nobody will read the logs, or if they may have secrets.
+
 ## Logs
 
 ```sh
@@ -337,15 +347,41 @@ ash log                  # the latest run
 ```
 
 Every run has a number and a log with every byte that the command has written. Logs are kept
-for 7 days, in a folder for temporary files that only you can read. The record next to a log
-has the whole command, also variables such as `KEY=VALUE` before it, so do not write lasting
-secrets there.
+for 7 days, also after `ash end`, in a folder for temporary files that only you can read. The system may
+delete them earlier.
 
-Runs are counted for each session.
+**A log has every secret that the command has printed**, also values from `--env-file`. The record next to it has
+the whole command and its variables, those of `KEY=VALUE` and of `--env`. So do not write lasting secrets
+there, and delete the logs with `ash end --delete-logs` if there may be some.
+
+Runs are counted for each session. A range of lines prints up to 30,000 characters, everything else 8000.
+`--max-chars` and `ASH_MAX_CHARS` set another limit. If more is left, the last line has the command that goes on.
 
 Errors are found by [ard](https://github.com/aglet-dev/ard), with the rules of `ard read
 --log`. There is no common form for errors, so it can miss some. If it finds none in a failure,
 `ash` says so.
+
+### Reasons from result files
+
+Of a failed test, Gradle only prints the name and the kind of the exception. The rest is in an XML
+file, and `ash` takes it from there:
+
+```text
+CalcTest > wrap FAILED
+    java.lang.IllegalStateException at CalcTest.java:10
+        Caused by: java.lang.ArithmeticException at CalcTest.java:10
+  [ash: result file] cannot wrap
+  | at com.x.Calc.wrap(Calc.java:3)
+  | caused by java.lang.ArithmeticException: / by zero
+  | at com.x.Calc.div(Calc.java:2)
+```
+
+- The lines with `[ash: result file]` and `|` are not from the command. The log does not have them, and neither do
+  `ash log 12:1-50` and `--raw`.
+- It does the same for Maven, if the log does not have the reason. What the log says already is not repeated.
+- Only files that were written during the run count. If there is none, or none that can be read, a line says so.
+- If the log does not even name the tests, as with `gradle -q`, they are listed on top.
+- Nothing is looked up if the command has succeeded.
 
 ## What it saves
 
@@ -394,8 +430,12 @@ cargo test
 cargo test --release --test performance -- --ignored --nocapture
 ```
 
-`tests/tools.rs` needs `ard` and `aed` on `PATH`. A real build with Gradle takes `gradle` and a JDK:
-`cargo test --test gradle -- --ignored --nocapture`.
+`tests/tools.rs` needs `ard` and `aed` on `PATH`. Real builds take a JDK, `gradle` or `mvn`, and the network:
+
+```sh
+cargo test --test gradle -- --ignored --nocapture --test-threads=1
+cargo test --test maven -- --ignored --nocapture
+```
 
 A log is read with the code in `vendor/ard`, a submodule. After an update of it, run the tests
 again: `tests/output.rs` compares the errors that both find.
@@ -404,7 +444,7 @@ After a change of `Cargo.lock`, run `tools/notices.py`, which writes `THIRD-PART
 
 ## License
 
-To count tests that have passed, to group warnings, never to print more than the command, and to add up what
+To count tests that have passed, to group warnings, to print no more than the command, and to add up what
 was saved are ideas of [rtk](https://github.com/rtk-ai/rtk). None of its code is in here.
 
 [MIT](LICENSE). [THIRD-PARTY-LICENSES](THIRD-PARTY-LICENSES) has the licenses of the code by others

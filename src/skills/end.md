@@ -23,8 +23,8 @@ ash end --delete-logs    # delete all logs of the session too
 - Numbers go on, so `ash log 12` prints the same run as before the end. Name an older run by its number:
   `ash again 12` runs it again where it ran, while `ash again` and the comparison of failures only look
   at what has run since the end.
-- A log has everything that the command has printed, also passwords and keys. If there may be some,
-  use `ash end --delete-logs`. It deletes the logs from before earlier ends too, and then numbers start again at 1.
+- A log has everything that the command has printed, also passwords and keys, and the record next to it has
+  the values of `--env`. If there may be secrets, use `ash end --delete-logs`. It deletes the logs from before earlier ends too, and then numbers start again at 1.
 - If there is nothing to end, that is no error.
 
 A daemon that a command has started, such as that of Gradle, ends too. One that was there before stays.
