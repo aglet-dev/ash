@@ -149,6 +149,7 @@ pub fn launch(new: NewJob, session: &Session, copy: bool) -> Result<Launched, Er
             ready: Some(new.ready),
             tag: None,
             inherited: inherited(),
+            caller: session.caller.clone(),
         })
     })?;
     let start = Start {

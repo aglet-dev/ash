@@ -322,15 +322,42 @@ pub struct Session {
     /// Time after which it expires, if a program that has `ash` as a library has
     /// set that. Variables do not count then. Zero stands for never.
     pub(crate) own_ttl: Option<Duration>,
+    /// The workspace that `ash` was called from: see [`workspace`]. Outside of any
+    /// repository, it is the directory itself.
+    pub(crate) caller: Option<Text>,
 }
 
 impl Session {
+    /// Whether a run belongs to the workspace of this call: it was called from there,
+    /// wherever it ran. Several agents can share a session, each in a worktree of its
+    /// own.
+    pub fn is_own(&self, job: &Job) -> bool {
+        let Some(own) = self.caller.as_ref().map(Text::as_path) else {
+            return true;
+        };
+        let place = job.place.dir.as_path();
+        let caller = job.caller.as_ref().map_or(place, Text::as_path);
+        let is_same = |dir: &Path| match (workspace(own), workspace(dir)) {
+            (Some(own), Some(dir)) => own == dir,
+            // Without a repository, nothing says where the work of somebody ends.
+            (None, None) => own.starts_with(dir) || dir.starts_with(own),
+            _ => false,
+        };
+        // One from outside of any repository was called by nobody who works in another.
+        is_same(caller) || workspace(caller).is_none() && workspace(own).is_some() && is_same(place)
+    }
+
     /// Finds the session of this call. It only comes into being with something
     /// to keep. `given` is the ID from the command line, and `dir` is where `ash`
     /// was called.
     pub fn open(given: Option<&str>, dir: &Path) -> Result<Self, Error> {
         let id = id(given, variable, dir)?;
-        Self::open_in(root()?, id, None)
+        let caller = workspace(dir).unwrap_or(dir);
+        let caller = Some(caller).filter(|dir| dir.is_absolute());
+        Ok(Self {
+            caller: caller.map(|dir| dir.to_owned().into()),
+            ..Self::open_in(root()?, id, None)?
+        })
     }
 
     /// The same for a session below another folder, which only holds sessions.
@@ -346,6 +373,7 @@ impl Session {
             root,
             folder,
             own_ttl,
+            caller: None,
         };
         if session.exists() {
             private_folder(&session.folder)?;
@@ -702,6 +730,13 @@ fn temporary_folder() -> Result<PathBuf, Error> {
         );
         Error::new(ErrorCode::Session, message)
     })
+}
+
+/// The top directory of the repository, of the worktree of Git or of the workspace of
+/// Jujutsu that this directory is in.
+pub fn workspace(dir: &Path) -> Option<&Path> {
+    let is_top = |dir: &&Path| [".git", ".jj"].iter().any(|name| dir.join(name).exists());
+    dir.ancestors().find(is_top)
 }
 
 fn id(

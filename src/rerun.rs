@@ -110,6 +110,8 @@ fn before(record: &Record, session: &Session, first_run: u64) -> Option<Record> 
             && other.job.place.dir == job.place.dir
             && other.job.place.env == job.place.env
             && other.job.place.own_env == job.place.own_env
+            // Whoever works in another workspace has not seen what this one has.
+            && (other.job.caller == job.caller || other.job.caller.is_none())
     };
     records.find(|record| is_same(record) && !record.is_open())
 }
@@ -128,7 +130,8 @@ pub struct Chosen {
 
 /// The runs that `ash again` repeats, each with what is to run of it: that one as
 /// it was, or all of the latest call since the session has begun that was a build, a
-/// test or the like. An older one may belong to another task.
+/// test or the like. An older one may belong to another task, and one from another
+/// workspace to another agent.
 ///
 /// Without a number, it goes on after a change. So whatever else has run since does
 /// not count, and nothing that changes something happens twice.
@@ -151,6 +154,7 @@ pub fn chosen(id: Option<&Id>, session: &Session, first_run: u64) -> Result<Chos
     }
     // Those that were passed over, with whether they could have been meant.
     let mut others: Vec<(Record, bool)> = Vec::new();
+    let mut elsewhere: Vec<Record> = Vec::new();
     let mut call = u64::MAX;
     for run in session.runs() {
         if run < first_run {
@@ -162,6 +166,10 @@ pub fn chosen(id: Option<&Id>, session: &Session, first_run: u64) -> Result<Chos
         }
         let last = session.find(Some(&Id::Number(run)))?;
         call = last.job.call;
+        if !session.is_own(&last.job) {
+            elsewhere.push(last);
+            continue;
+        }
         let (rest, is_known) = match chosen::repeated(&last.job.script) {
             Repeated::Known(rest) => (rest, true),
             // What `ash start` runs is a server most of the time.
@@ -212,7 +220,10 @@ pub fn chosen(id: Option<&Id>, session: &Session, first_run: u64) -> Result<Chos
             note,
         });
     }
-    Err(Error::new(ErrorCode::NotFound, nothing_to_repeat(&others)))
+    Err(Error::new(
+        ErrorCode::NotFound,
+        nothing_to_repeat(&others, elsewhere, session),
+    ))
 }
 
 fn again(run: u64) -> String {
@@ -227,28 +238,55 @@ fn shown(record: &Record) -> String {
     format!("#{} {source}", record.job.run)
 }
 
-fn nothing_to_repeat(others: &[(Record, bool)]) -> String {
+fn nothing_to_repeat(
+    others: &[(Record, bool)],
+    mut elsewhere: Vec<Record>,
+    session: &Session,
+) -> String {
     // Those of `ard` and `aed` say less than any other.
     let is_other = |(record, _): &&(Record, bool)| !chosen::is_all_theirs(&record.job.script);
     let mut latest: Vec<&(Record, bool)> = others.iter().filter(is_other).collect();
-    if latest.is_empty() {
-        return format!(
-            "only ard and aed have run so far, which are not repeated\nto run #{0} again all the \
-             same: {1}",
-            others[0].0.job.run,
-            again(others[0].0.job.run)
-        );
-    }
+    // Of another workspace, only what could be meant.
+    elsewhere.retain(|record| chosen::repeated(&record.job.script) != Repeated::Nothing);
+    let mut seen = HashSet::new();
+    elsewhere.retain(|Record { job, .. }| {
+        seen.insert((job.script.source(), job.place.dir.shown().into_owned()))
+    });
+    elsewhere.truncate(MAX_LATEST);
     let best = latest.iter().find(|(_, is_possible)| *is_possible);
-    let best = best.unwrap_or(&latest[0]).0.job.run;
+    let best = best.map(|(record, _)| record).or(elsewhere.first());
+    let best = best.or(latest.first().map(|(record, _)| record));
+    let Some(best) = best.map(|record| record.job.run) else {
+        let own = |(record, _): &(Record, bool)| record.job.run;
+        return match others.first().map(own) {
+            Some(run) => format!(
+                "only ard and aed have run so far, which are not repeated\nto run #{run} again all \
+                 the same: {}",
+                again(run)
+            ),
+            None => "nothing that can be repeated has run so far".to_owned(),
+        };
+    };
     latest.truncate(MAX_LATEST);
-    let latest = latest.iter().map(|(record, _)| shown(record));
-    format!(
-        "no run so far is known as a build, a test, a check or a linter\nlatest: {}\nto run one of \
-         them again: {}",
-        latest.collect::<Vec<_>>().join("\n        "),
-        again(best)
-    )
+    let mut text = match &session.caller {
+        Some(caller) if !elsewhere.is_empty() => format!(
+            "no run from {} is known as a build, a test, a check or a linter",
+            caller.shown()
+        ),
+        _ => "no run so far is known as a build, a test, a check or a linter".to_owned(),
+    };
+    let list = |title: &str, lines: Vec<String>| match lines.is_empty() {
+        true => String::new(),
+        false => format!("\n{title}{}", lines.join("\n        ")),
+    };
+    let own = latest.iter().map(|(record, _)| shown(record));
+    text += &list("latest: ", own.collect());
+    let others = elsewhere.iter().map(|record| {
+        let dir = record.job.place.dir.shown();
+        format!("{} in {dir}", shown(record))
+    });
+    text += &list("called from elsewhere:\n        ", others.collect());
+    text + &format!("\nto run one of them again: {}", again(best))
 }
 
 /// Whether the same has run twice in this directory. Then somebody has repeated it on
@@ -257,6 +295,7 @@ fn has_run_before(record: &Record, rest: &Rest, session: &Session, first_run: u6
     let is_same = |other: &Record| {
         let job = &other.job;
         job.place.dir == record.job.place.dir
+            && session.is_own(job)
             && job.call != record.job.call
             && match chosen::repeated(&job.script) {
                 Repeated::Unknown(other) => other.script == rest.script,

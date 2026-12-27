@@ -377,6 +377,7 @@ pub fn main() -> io::Result<()> {
                 root: root.clone(),
                 folder: folder.clone(),
                 own_ttl: None,
+                caller: None,
             };
             sweep(&session);
         }
