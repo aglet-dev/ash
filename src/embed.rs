@@ -469,6 +469,7 @@ impl Host {
             ready,
             tag: command.tag,
             inherited: Vec::new(),
+            caller: None,
         };
         let start = Start {
             jobs: vec![job],

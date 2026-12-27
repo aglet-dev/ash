@@ -128,6 +128,7 @@ pub fn start(run: Run, session: &Session, config: &Config, takes: Takes) -> Resu
         ready: None,
         tag: None,
         inherited: Vec::new(),
+        caller: session.caller.clone(),
     };
     let jobs: Vec<Job> = (first..).zip(run.places).map(job).collect();
     let start = Start {

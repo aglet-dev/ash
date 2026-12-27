@@ -95,6 +95,11 @@ pub struct Job {
     /// Only for `ash start`: the names of the variables of its caller.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inherited: Vec<String>,
+    /// The workspace from which it was called, as in `Session::caller`. Agents that
+    /// share a session tell their runs apart by it. Nothing before 0.6.5, and for a
+    /// program that has `ash` as a library.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<Text>,
 }
 
 /// What happens when the log has so many bytes.

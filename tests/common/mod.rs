@@ -202,6 +202,7 @@ pub fn job(workspace: &Workspace, run: u64, line: &str, capture: Mode) -> Job {
         ready: None,
         tag: None,
         inherited: Vec::new(),
+        caller: None,
     }
 }
 

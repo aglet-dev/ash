@@ -773,3 +773,129 @@ fn there_has_to_be_something_to_repeat() {
         );
     }
 }
+
+/// Criterion 88: agents with a workspace each often share a session.
+#[test]
+fn a_run_of_another_workspace_is_not_repeated() {
+    let workspace = Workspace::new();
+    let check = check(&workspace);
+    // A worktree of Git, a workspace of Jujutsu, and a repository in a worktree.
+    fs::write(workspace.path("a/.git"), "gitdir: elsewhere\n").unwrap();
+    fs::create_dir_all(workspace.path("b/.jj")).unwrap();
+    fs::create_dir_all(workspace.path("a/inner/.git")).unwrap();
+    fs::create_dir_all(workspace.path("a/src")).unwrap();
+    let ash = |dir: &str, args: &[&str]| {
+        let mut command = workspace.command(args);
+        command.current_dir(workspace.path(dir));
+        common::finish(command, "")
+    };
+    let repeats = |dir: &str, run: u64, what: &str| {
+        let output = ash(dir, &["again"]);
+        let expected = format!("[ash] again #{run}: {check} out {what}\n");
+        assert!(output.out.contains(&expected), "{expected}{output:?}");
+        assert!(output.out.contains(&format!("\n{what}\n")), "{output:?}");
+    };
+    ash("a", &["run", "--", &check, "out", "from-a"]);
+    ash("b", &["run", "--", &check, "out", "from-b"]);
+    repeats("a", 1, "from-a");
+    repeats("b", 2, "from-b");
+    repeats("a/src", 3, "from-a");
+
+    // Somewhere else on purpose, it still belongs to whoever has called it.
+    ash(
+        "a",
+        &[
+            "run",
+            "-C",
+            "../b",
+            "-C",
+            "../c",
+            "--",
+            &check,
+            "out",
+            "over-there",
+        ],
+    );
+    repeats("b", 4, "from-b");
+    let output = ash("a", &["again"]);
+    let dir = |name: &str| workspace.path(name).display().to_string();
+    for text in ["again #6: ", "again #7: ", &dir("b"), &dir("c")] {
+        assert!(output.out.contains(text), "{text}: {}", output.out);
+    }
+
+    // With nothing of its own, it names what the others have run.
+    let output = ash("a/inner", &["again"]);
+    assert_eq!((output.exit, &*output.out), (125, ""));
+    for text in [
+        format!(
+            "[ash] nothing was run: no run from {} is known as ",
+            dir("a/inner")
+        ),
+        "\ncalled from elsewhere:\n".to_owned(),
+        format!("#8 {check} out from-b in {}\n", dir("b")),
+    ] {
+        assert!(output.error.contains(&text), "{text}: {}", output.error);
+    }
+    // The number is enough, and it belongs to this one from then on.
+    assert_eq!(ash("a/inner", &["again", "8"]).exit, 0);
+    repeats("a/inner", 11, "from-b");
+}
+
+/// Criterion 88: two at the same time, again and again.
+#[test]
+fn two_workspaces_do_not_get_in_each_others_way() {
+    let workspace = Workspace::new();
+    let check = check(&workspace);
+    for dir in ["a", "b"] {
+        fs::create_dir(workspace.path(dir).join(".git")).unwrap();
+    }
+    std::thread::scope(|scope| {
+        for dir in ["a", "b"] {
+            let (workspace, check) = (&workspace, &check);
+            scope.spawn(move || {
+                let ash = |args: &[&str]| {
+                    let mut command = workspace.command(args);
+                    command.current_dir(workspace.path(dir));
+                    common::finish(command, "")
+                };
+                ash(&["run", "--", check, "pwd"]);
+                for _ in 0..15 {
+                    let output = ash(&["again"]);
+                    let expected = format!("\n{}\n", workspace.path(dir).display());
+                    assert!(output.out.contains(&expected), "{dir}: {output:?}");
+                }
+            });
+        }
+    });
+}
+
+/// Criterion 88: without a repository, a directory and those in it belong together,
+/// and so do the runs of older versions, which only say where they ran.
+#[test]
+fn without_a_repository_the_directory_counts() {
+    let workspace = Workspace::new();
+    let check = check(&workspace);
+    let again = |dir: &str| {
+        let mut command = workspace.command(&["again"]);
+        command.current_dir(workspace.path(dir));
+        common::finish(command, "")
+    };
+    workspace.run(&["run", "-C", "a", "--", &check, "pwd"]);
+    assert_eq!(again("b").exit, 0);
+    fs::create_dir(workspace.path("a/.git")).unwrap();
+    // Called from above, and it ran here.
+    assert_eq!(again("a").exit, 0);
+
+    workspace.run(&["end", "--delete-logs"]);
+    let mut command = workspace.command(&["run", "--", &check, "pwd"]);
+    command.current_dir(workspace.path("b"));
+    common::finish(command, "");
+    assert_eq!(again("c").exit, 125);
+    let record = workspace.session().join("runs/1.json");
+    let mut old: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    let caller = old["job"].as_object_mut().unwrap().remove("caller");
+    assert_eq!(caller.unwrap(), workspace.path("b").to_str().unwrap());
+    fs::write(&record, old.to_string()).unwrap();
+    assert_eq!(again("c").exit, 125);
+    assert!(again("b").out.contains("again #1: "));
+}
