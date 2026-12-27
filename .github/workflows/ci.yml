@@ -62,21 +62,13 @@ jobs:
             echo "$sum  $name.tar.gz" | shasum -a 256 -c -
             tar -xzf "$name.tar.gz" --strip-components=1 "$name/$tool"
           done <<'END'
-          ard 0.7.0 aarch64-apple-darwin b4677ae309e5057a6c10a1128b57267f74606af9d97f7a384163ec43ec126a69
-          aed 0.3.0 aarch64-apple-darwin 0469ce69cee7760c2d463b8ba087ee66b1d779281163cf730037bd44841e6afb
-          ard 0.7.0 x86_64-unknown-linux-musl ae4328ed7d6abbcdc82c149577b7acbf41d0b42616eed7ce7387ab0826175930
-          aed 0.3.0 x86_64-unknown-linux-musl 163d25dcbe57f57842d6cf5c69cfe01e4fa3d039781699183ca4c7cc54dc515b
+          ard 0.10.0 aarch64-apple-darwin 17eebd5780068721c0508d656f2448b2964d24c7e5574272c4a38337921dd481
+          aed 0.4.0 aarch64-apple-darwin 9ce151502d2cb1586e03ffd02a85be5a642a8299e149f1c7a93c7d45fe0b02bd
+          ard 0.10.0 x86_64-unknown-linux-musl 2ac27e91e7b7d98e50af4169f6b7bfc8564b67aa60bb5242d77a6d67af7668d5
+          aed 0.4.0 x86_64-unknown-linux-musl 17e6517d111359286142f16d813f28b14f5abddb382ce749bc314126c56a8c44
+          ard 0.10.0 aarch64-unknown-linux-musl 1ead89e2135bc22de131f5b3c754aeef2b8f9686d49ef0dba81fdf30d8d3339e
+          aed 0.4.0 aarch64-unknown-linux-musl 2ed86f7e8becc473c572b1b643f4b142718b3534e238778e1aa0bbf7e5936da5
           END
-      # There is no release of these two for it.
-      - name: Build ard and aed
-        if: matrix.target == 'aarch64-unknown-linux-musl'
-        run: |
-          git clone --branch v0.3.0 --recurse-submodules https://github.com/aglet-dev/aed "$RUNNER_TEMP/aed"
-          test "$(git -C "$RUNNER_TEMP/aed" rev-parse HEAD)" = de6bbbf24a7ffe972cba07fdc61aa3a8e2bd488539442e3d7a549aa449e8d9cf
-          export CARGO_TARGET_DIR=$RUNNER_TEMP/build
-          cargo build --locked --manifest-path vendor/ard/Cargo.toml --bin ard
-          cargo build --locked --manifest-path "$RUNNER_TEMP/aed/Cargo.toml" --bin aed
-          cp "$CARGO_TARGET_DIR"/debug/{ard,aed} "$RUNNER_TEMP/tools/"
       - run: cargo fmt --check
       - run: python3 tools/notices.py --check
       - if: success() || failure()

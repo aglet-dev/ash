@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::host::Failure;
+use super::names::{self, Known, Names};
 use crate::capture::stream_log;
 use crate::fold;
 use crate::model::{Error, ErrorCode};
@@ -122,19 +123,27 @@ fn first_line(log: &Path) -> Option<String> {
 
 /// What both tools print with `--json`.
 #[derive(Deserialize)]
-struct Answer<'a> {
+pub struct Answer<'a> {
     #[serde(borrow)]
-    data: Option<&'a RawValue>,
+    pub data: Option<&'a RawValue>,
     truncated: bool,
     #[serde(borrow)]
     next: Option<&'a RawValue>,
-    error: Option<Problem>,
+    pub error: Option<Problem>,
+}
+
+impl Answer<'_> {
+    /// The files that `aed` has changed, or would change.
+    pub fn changed(&self) -> Vec<ChangedFile> {
+        let data = self.data.map_or("null", RawValue::get);
+        serde_json::from_str(data).map_or(Vec::new(), |Changed { files, .. }| files)
+    }
 }
 
 #[derive(Deserialize)]
-struct Problem {
-    code: String,
-    message: String,
+pub struct Problem {
+    pub code: String,
+    pub message: String,
 }
 
 // ----- Which files may change -----
@@ -143,8 +152,10 @@ struct Problem {
 pub struct Scope {
     /// What each stands for.
     paths: Vec<PathBuf>,
+    /// What the names in `--edit` stood for at the start.
+    names: Known,
     /// Where `ash` was called, from which the paths count.
-    current: PathBuf,
+    current: Place,
 }
 
 /// Options of `aed` with a value, which is no file.
@@ -152,14 +163,20 @@ const WITH_VALUE: [&str; 5] = ["--count", "--root", "--mark", "--encoding", "--m
 const WITHOUT_VALUE: [&str; 5] = ["--json", "--all", "--regex", "-E", "--allow-generated"];
 
 impl Scope {
-    pub fn new(paths: &[PathBuf], current: &Path) -> Result<Self, Error> {
+    /// Each path is what it is now, whatever a script does to the names later.
+    pub fn new(paths: &[PathBuf], current: Place) -> Result<Self, Error> {
+        let mut names = Names::new(&current);
         let path = |given: &PathBuf| {
             let failed = |problem| Error::usage(format!("--edit {}: {problem}", given.display()));
-            resolve(&current.join(given)).map_err(failed)
+            let whole = names.whole(given);
+            let whole = whole.map_err(|failure| failed(failure.message))?;
+            resolve(&whole).map_err(failed)
         };
+        let paths = paths.iter().map(path).collect::<Result<_, Error>>()?;
         Ok(Self {
-            paths: paths.iter().map(path).collect::<Result<_, Error>>()?,
-            current: current.to_owned(),
+            paths,
+            names: names.into_known(),
+            current,
         })
     }
 
@@ -167,16 +184,23 @@ impl Scope {
     /// only what its command names.
     pub fn check(&self, words: &[Text], place: &Place) -> Result<(), Failure> {
         let files = changed_by(words);
+        let mut names = Names::new(place);
         for file in &files {
-            let path = place.dir.as_path().join(file.as_path());
+            // A name alone is no file, and `aed` refuses it.
+            let is_in_name =
+                names::split(file.as_path()).is_some_and(|(_, rest)| !rest.as_os_str().is_empty());
+            let path = match is_in_name {
+                true => names.whole(file.as_path())?,
+                false => place.dir.as_path().join(file.as_path()),
+            };
             let problem =
                 |problem| Error::new(ErrorCode::Edit, format!("{}: {problem}", file.shown()));
             let real = resolve(&path).map_err(problem)?;
             if self.holds(&real) {
                 continue;
             }
-            let shown = path.strip_prefix(&self.current).unwrap_or(&path);
-            let option = crate::text::command_line(&["--edit".into(), shown.to_owned()]);
+            let shown = self.shown(file.as_path(), &path, &real);
+            let option = crate::text::command_line(&["--edit".into(), shown]);
             let message = match self.paths.is_empty() {
                 true => format!(
                     "ash.aed only changes files that the command line of ash names; add {option}, \
@@ -193,18 +217,45 @@ impl Scope {
         Ok(())
     }
 
-    /// Looks at what `aed` says it has changed.
+    /// How `--edit` can name the file that `given` stands for in a command.
+    fn shown(&self, given: &Path, path: &Path, real: &Path) -> PathBuf {
+        if let Some((name, _)) = names::split(given) {
+            // The script may have given the name to another directory. Then only
+            // the path says which one is meant.
+            let is_as_before = self.names.get(name).is_none_or(|dir| path.starts_with(dir));
+            let whole = || Names::new(&self.current).whole(given).ok();
+            let is_same = |whole: PathBuf| resolve(&whole).as_deref() == Ok(real);
+            if is_as_before && whole().is_some_and(is_same) {
+                return given.to_owned();
+            }
+        }
+        let current = self.current.dir.as_path();
+        let shown = path.strip_prefix(current).unwrap_or(path);
+        // Else it would be a name or an option.
+        match shown.as_os_str().as_encoded_bytes() {
+            [b'@' | b'-', ..] => Path::new(".").join(shown),
+            _ => shown.to_owned(),
+        }
+    }
+
+    /// Looks at what `aed` says it has changed. It is too late to refuse that,
+    /// which only happens if a name or a link has changed since the check.
     fn confirm(&self, data: &str, place: &Place) -> Result<(), Failure> {
-        let Ok(Changed { files }) = serde_json::from_str(data) else {
+        let Ok(Changed { files, undo }) = serde_json::from_str(data) else {
             return Ok(());
         };
         for file in files.iter().filter(|file| file.outcome == "written") {
             let path = file.resolved_path.as_ref().unwrap_or(&file.path);
-            let real = resolve(&place.dir.as_path().join(path));
-            if !real.is_ok_and(|real| self.holds(&real)) {
+            let path = place.dir.as_path().join(path);
+            if !resolve(&path).is_ok_and(|real| self.holds(&real)) {
+                let undo = undo.map_or(String::new(), |undo| {
+                    let command = crate::text::command_line(&undo);
+                    let dir = place.dir.shown();
+                    format!("\nto take it back, in {dir}: {command}")
+                });
                 let message = format!(
-                    "aed has changed {}, which is none of the files of --edit",
-                    file.path.display()
+                    "aed has changed {}, which is none of the files of --edit{undo}",
+                    path.display()
                 );
                 return Err(Error::new(ErrorCode::Edit, message).into());
             }
@@ -221,12 +272,14 @@ impl Scope {
 struct Changed {
     #[serde(default)]
     files: Vec<ChangedFile>,
+    /// The command that takes it back.
+    undo: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
-struct ChangedFile {
+pub struct ChangedFile {
     path: PathBuf,
-    resolved_path: Option<PathBuf>,
+    pub resolved_path: Option<PathBuf>,
     outcome: String,
 }
 

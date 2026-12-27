@@ -5,6 +5,7 @@
 //! others, which send a message when they are done.
 
 mod host;
+mod names;
 mod tools;
 
 use std::cell::RefCell;
@@ -119,7 +120,11 @@ struct Waiting {
 /// Runs the script until it has ended, and then ends what it has left.
 pub fn run(script: &Script, session: Session, config: &Config) -> Result<Outcome, Error> {
     let failed = |error| Error::io(format!("cannot start the JavaScript engine: {error}"));
-    let scope = Scope::new(&script.edits, &script.current)?;
+    let current = Place {
+        dir: script.current.clone().into(),
+        ..script.place.clone()
+    };
+    let scope = Scope::new(&script.edits, names::in_session(current, &session))?;
     let (sender, messages) = mpsc::channel();
     let signal = Arc::new(AtomicI32::new(0));
     let signals = process::watch_signals(&STOP_SIGNALS, true)

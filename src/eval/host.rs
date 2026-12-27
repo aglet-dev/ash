@@ -11,6 +11,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::names;
 use super::tools::{Scope, Tool};
 use crate::background::{self, Beginning, Launched, NewJob, Ready};
 use crate::capture::{Mode, stream_log};
@@ -529,9 +530,7 @@ impl Host {
         args.end()?;
         let timeout = args.millis("timeoutMs", options.timeout_ms)?;
         let place = self.place(args, options.slot, options.cwd, None, None)?;
-        if tool == Tool::Aed {
-            self.scope.check(&words, &place)?;
-        }
+        let place = names::in_session(place, &self.session);
         let script = Script::from_argv(&words).expect("there is a program");
         let config = Config {
             detach_after: None,
@@ -585,6 +584,16 @@ impl Host {
                 input,
                 tool,
             } = queued;
+            // Only now, since a command before this one can give a name to
+            // another directory.
+            if tool == Some(Tool::Aed)
+                && let Err(failure) = self
+                    .scope
+                    .check(&run.script.steps[0].commands[0].argv, &run.places[0])
+            {
+                let _ = self.messages.send(Message::Done(op, Err(failure)));
+                continue;
+            }
             let input = input.map(|text| self.session.input(&text)).transpose();
             let started = input.and_then(|input| {
                 let takes = Takes {
