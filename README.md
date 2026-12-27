@@ -123,11 +123,11 @@ officially supported:
 | Linux on x86_64 | `ash-VERSION-x86_64-unknown-linux-musl.tar.gz` |
 | Linux on aarch64 | `ash-VERSION-aarch64-unknown-linux-musl.tar.gz` |
 
-This takes version 0.6.3 for the system that it runs on, checks it, and puts the program into
+This takes version 0.6.4 for the system that it runs on, checks it, and puts the program into
 `~/.local/bin`, which has to be on your `PATH`:
 
 ```sh
-version=0.6.3
+version=0.6.4
 check() { sha256sum "$@"; }
 case "$(uname -s) $(uname -m)" in
   "Darwin arm64") system=aarch64-apple-darwin; check() { shasum -a 256 "$@"; } ;;
