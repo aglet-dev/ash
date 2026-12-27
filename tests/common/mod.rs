@@ -211,11 +211,10 @@ pub fn finish(mut command: Command, input: &str) -> Output {
         command.stdin(Stdio::piped());
     }
     let start = Instant::now();
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    // One after the other: on macOS, a child that starts at the same moment could
+    // get the pipes of this one, and a server would hold them until it ends.
+    let mut child = ash::process::spawn(&mut command).unwrap();
     if let Some(mut to) = child.stdin.take() {
         let _ = to.write_all(input.as_bytes());
     }
