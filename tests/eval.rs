@@ -736,7 +736,7 @@ fn a_command_of_a_script_can_be_read_and_repeated() {
     let code = "await ash.run(['aid', 'env', 'X'], { cwd: 'a', env: { X: 'y' } }); return 1;";
     script(&workspace, &[], code);
     assert!(workspace.run(&["log"]).out.contains("\nX=y\n"));
-    let output = workspace.run(&["again"]);
+    let output = workspace.run(&["again", "1"]);
     assert!(
         output.out.starts_with("[a] #2 ") && output.out.contains("\nX=y\n"),
         "{}",

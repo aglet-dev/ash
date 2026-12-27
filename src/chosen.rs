@@ -6,11 +6,13 @@
 //! `cargo test; ard read a.rs` is mostly a log, and is treated as one.
 //!
 //! They are not what `ash again` is for either: it goes on with a build or a test
-//! after a change, and must not make the change once more.
+//! after a change, and must not make the change once more. Nor any other, such as
+//! `git push` after the test.
 
 use std::path::Path;
 
 use crate::cmdline::{Link, Redirect, Script, Simple, Step};
+use crate::purpose::{self, Purpose};
 use crate::text::Text;
 
 /// Whether all that this shows comes from them.
@@ -24,16 +26,26 @@ pub fn is_all_theirs(script: &Script) -> bool {
     steps.iter().any(is_theirs) && steps.iter().all(|step| is_theirs(step) || is_cd(step))
 }
 
-/// What `ash again` runs of a command.
+/// What `ash again` without a number runs of a command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Repeated {
-    Whole,
-    /// Everything but the steps with `aed`, which would make a change twice.
-    Rest(Script),
-    /// Nothing, as there is only `ard` and `aed` in it.
+    /// It has a build or a test in it, or the like.
+    Known(Rest),
+    /// It may be one, but its words do not tell.
+    Unknown(Rest),
+    /// It is something else.
     Nothing,
-    /// It has `aed` in it, and nobody can tell what is left without that.
-    Unclear,
+    /// It has steps in it that change something, which are these, and nobody can
+    /// tell what is left without them.
+    Unclear(Vec<String>),
+}
+
+/// What is left without the steps that change something, which would happen twice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rest {
+    pub script: Script,
+    /// What was left out, such as `aed` and `git push`.
+    pub without: Vec<String>,
 }
 
 /// To read something twice does no harm, so `ard` stays beside other commands.
@@ -41,6 +53,10 @@ pub fn repeated(script: &Script) -> Repeated {
     if is_all_theirs(script) {
         return Repeated::Nothing;
     }
+    let as_it_is = || Rest {
+        script: script.clone(),
+        without: Vec::new(),
+    };
     let text = of_shell(script);
     let steps = match text.map(|text| (text, outline(text))) {
         None => script.steps.clone(),
@@ -48,25 +64,50 @@ pub fn repeated(script: &Script) -> Repeated {
         Some((text, None)) => {
             let text = text.shown();
             let mut words = text.split(|c: char| c.is_whitespace() || "/;|&()`'\"".contains(c));
-            return match words.any(|word| word == "aed") {
-                true => Repeated::Unclear,
-                false => Repeated::Whole,
+            if words.any(|word| word == "aed") {
+                return Repeated::Unclear(vec!["aed".to_owned()]);
+            }
+            let all = purpose::all_of_text(&text);
+            let find = |wanted| all.iter().find(|(purpose, _)| *purpose == wanted);
+            return match (find(Purpose::Check), find(Purpose::Act)) {
+                (Some(_), Some((_, title))) => Repeated::Unclear(vec![title.clone()]),
+                (Some(_), None) => Repeated::Known(as_it_is()),
+                (None, None) if find(Purpose::Unknown).is_some() => Repeated::Unknown(as_it_is()),
+                (None, _) => Repeated::Nothing,
             };
         }
     };
-    let changes = |step: &Step| step.commands.iter().any(|command| is(command, "aed"));
-    if !steps.iter().any(changes) {
-        return Repeated::Whole;
+    let change = |step: &Step| {
+        let commands = &mut step.commands.iter();
+        commands.find_map(|command| match is(command, "aed") {
+            true => Some("aed".to_owned()),
+            false => (purpose::of(command) == Purpose::Act).then(|| purpose::title(command)),
+        })
+    };
+    let changes = |step: &Step| change(step).is_some();
+    let others = steps
+        .iter()
+        .filter(|step| !changes(step) && !is_theirs(step) && !is_cd(step));
+    let purpose = others.map(purpose::of_step).max();
+    let to_answer = match purpose {
+        Some(Purpose::Check) => Repeated::Known,
+        Some(Purpose::Unknown) => Repeated::Unknown,
+        _ => return Repeated::Nothing,
+    };
+    let mut without: Vec<String> = Vec::new();
+    for change in steps.iter().filter_map(change) {
+        if !without.contains(&change) {
+            without.push(change);
+        }
     }
-    let has_other = |step: &Step| !changes(step) && !is_theirs(step) && !is_cd(step);
-    if !steps.iter().any(has_other) {
-        return Repeated::Nothing;
+    if without.is_empty() {
+        return to_answer(as_it_is());
     }
     if steps.iter().any(|step| step.link == Link::IfFailed) {
-        return Repeated::Unclear;
+        return Repeated::Unclear(without);
     }
     let mut rest: Vec<Step> = Vec::new();
-    // How the steps with `aed` right before this one are linked to the rest.
+    // How the steps left out right before this one are linked to the rest.
     let mut before = None;
     for mut step in steps {
         if step.link == Link::IfOk {
@@ -80,10 +121,11 @@ pub fn repeated(script: &Script) -> Repeated {
         rest.push(step);
     }
     let rest = Script { steps: rest };
-    Repeated::Rest(match text {
+    let script = match text {
         Some(_) => Script::from_shell(&rest.source().as_str().into()),
         None => rest,
-    })
+    };
+    to_answer(Rest { script, without })
 }
 
 /// Whether the first step hands the input of the command to `aed`, which reads all
@@ -183,10 +225,47 @@ mod tests {
     /// `-` for nothing, and `?` if that is not clear.
     fn rest(script: &Script) -> String {
         match repeated(script) {
-            Repeated::Whole => script.source(),
-            Repeated::Rest(rest) => rest.source(),
+            Repeated::Known(rest) | Repeated::Unknown(rest) => rest.script.source(),
             Repeated::Nothing => "-".to_owned(),
-            Repeated::Unclear => "?".to_owned(),
+            Repeated::Unclear(_) => "?".to_owned(),
+        }
+    }
+
+    #[test]
+    fn nothing_that_has_to_happen_once_is_left() {
+        for (line, expected, without) in [
+            ("cargo test && git push", "cargo test", "git push"),
+            (
+                "git add -A; make b && git commit -m x && git push",
+                "make b",
+                "git add, git commit, git push",
+            ),
+            (
+                "sed -i s/a/b/ c && aed undo && cargo test",
+                "cargo test",
+                "sed, aed",
+            ),
+            (
+                "git stash && npm ci && npm test",
+                "npm ci && npm test",
+                "git stash",
+            ),
+            (
+                "cargo build && ./target/debug/a x",
+                "cargo build && ./target/debug/a x",
+                "",
+            ),
+            ("cargo test || echo failed", "cargo test || echo failed", ""),
+            ("cargo test && git push || echo failed", "?", ""),
+            ("git push", "-", ""),
+            ("git status; ls", "-", ""),
+            ("cargo test | ssh host cat", "-", ""),
+        ] {
+            let script = Script::parse(line).unwrap();
+            assert_eq!(rest(&script), expected, "{line}");
+            if let Repeated::Known(rest) = repeated(&script) {
+                assert_eq!(rest.without.join(", "), without, "{line}");
+            }
         }
     }
 
@@ -248,7 +327,8 @@ mod tests {
     fn a_change_in_a_text_for_the_shell_is_not_made_again() {
         for (text, expected) in [
             ("cargo test $X", "cargo test $X"),
-            ("for f in *; do cat $f; done", "for f in *; do cat $f; done"),
+            ("for f in *; do cat $f; done", "-"),
+            ("for f in *; do ./x $f; done", "for f in *; do ./x $f; done"),
             ("cd api && aed undo", "-"),
             (
                 "cd api && aed undo && cargo test $X",

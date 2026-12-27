@@ -29,7 +29,8 @@ pub fn again(context: &Context, args: AgainArgs, called_at: Instant) -> Result<R
     let mark = |target: &mut Target, job: &Job| {
         target.command = Some(job.script.source());
         target.repeats = Some(job.run);
-        target.is_rest = chosen.is_rest;
+        target.without.clone_from(&chosen.without);
+        target.outcome.notes.extend(chosen.note.clone());
     };
     // Those of one call have all of this in common.
     let first = &jobs[0];

@@ -74,6 +74,14 @@ pub fn ash(rest: &str) -> String {
     format!("{} {rest}", ash_words().join(" "))
 }
 
+/// `a, b and c`
+pub fn listed(texts: &[String]) -> String {
+    match texts {
+        [first @ .., last] if !first.is_empty() => format!("{} and {last}", first.join(", ")),
+        _ => texts.concat(),
+    }
+}
+
 #[cfg(unix)]
 fn units(text: &OsStr) -> Vec<u16> {
     use std::os::unix::ffi::OsStrExt;

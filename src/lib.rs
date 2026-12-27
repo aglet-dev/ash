@@ -53,6 +53,7 @@ pub mod process;
 pub mod program;
 #[doc(hidden)]
 pub mod protocol;
+mod purpose;
 #[doc(hidden)]
 pub mod record;
 #[doc(hidden)]

@@ -92,7 +92,7 @@ fn a_file_is_read_at_each_start_and_never_kept() {
         0
     );
     workspace.put("vars", "TOKEN='third-secret'\n");
-    assert_eq!(workspace.run(&["again"]).exit, 1);
+    assert_eq!(workspace.run(&["again", "1"]).exit, 1);
 
     // The commands themselves have the first two.
     let is_ours = |line: &&str| !line.contains("test ");
@@ -145,7 +145,7 @@ fn values_from_a_file_are_hidden() {
         &["log"][..],
         &["log", "1:1-3"],
         &["log", "1", "--tail", "9"],
-        &["again"],
+        &["again", "1"],
     ] {
         let output = run(args);
         assert!(output.out.contains(expected), "{args:?}: {output:?}");
@@ -271,7 +271,7 @@ fn encoded_values_are_hidden_too() {
         &["log", "1"][..],
         &["log", "1:1-9"],
         &["log", "1", "--raw"],
-        &["again"],
+        &["again", "1"],
         &["again", "1", "--raw"],
     ] {
         let (_, said) = run(args);
