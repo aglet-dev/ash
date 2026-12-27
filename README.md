@@ -45,8 +45,9 @@ test result: ok. 12 passed; 0 failed
 **Status: in development.** All of this works, but options may still change before version 1.0.
 [REQ.md](REQ.md) (in Chinese) has the whole plan.
 
-**It runs on macOS on Apple silicon (arm64), and on Linux on x86_64 and aarch64.** The others
-come later. The code for Windows is not up to date and does not build.
+**macOS on Apple silicon (arm64), and Linux on x86_64 and aarch64, are officially supported.** Every
+change is tested on all three. macOS on Intel and Windows are not supported; the code for Windows
+is not up to date and does not build.
 
 It is the third tool of [aglet.dev](https://aglet.dev), after
 [ard](https://github.com/aglet-dev/ard) (read) and [aed](https://github.com/aglet-dev/aed)
@@ -111,11 +112,43 @@ This one leads to the others, so they do not have to be saved.
 
 ## Installing
 
-There is a package for macOS on Apple silicon. Those for Linux come with the next release; until
-then, [build it](#building). Download `ash-VERSION-aarch64-apple-darwin.tar.gz` from the
-[releases](https://github.com/aglet-dev/ash/releases), unpack it and put the program `ash` on your
-`PATH`. It is not signed or notarized. After a download with a browser, macOS refuses to open it
-until you remove the mark: `xattr -d com.apple.quarantine ash`.
+From 0.6.3 on, each [release](https://github.com/aglet-dev/ash/releases) has a package for each system that is
+officially supported:
+
+| System | Package |
+| :-- | :-- |
+| macOS on Apple silicon | `ash-VERSION-aarch64-apple-darwin.tar.gz` |
+| Linux on x86_64 | `ash-VERSION-x86_64-unknown-linux-musl.tar.gz` |
+| Linux on aarch64 | `ash-VERSION-aarch64-unknown-linux-musl.tar.gz` |
+
+This takes version 0.6.3 for the system that it runs on, checks it, and puts the program into
+`~/.local/bin`, which has to be on your `PATH`:
+
+```sh
+version=0.6.3
+check() { sha256sum "$@"; }
+case "$(uname -s) $(uname -m)" in
+  "Darwin arm64") system=aarch64-apple-darwin; check() { shasum -a 256 "$@"; } ;;
+  "Linux x86_64") system=x86_64-unknown-linux-musl ;;
+  "Linux aarch64") system=aarch64-unknown-linux-musl ;;
+  *) system=not-supported ;;
+esac
+name=ash-$version-$system
+url=https://github.com/aglet-dev/ash/releases/download/v$version
+curl -fsSL -O "$url/$name.tar.gz" -O "$url/SHA256SUMS" &&
+  grep " $name.tar.gz\$" SHA256SUMS | check -c - &&
+  tar -xzf "$name.tar.gz" &&
+  mkdir -p ~/.local/bin &&
+  mv "$name/ash" ~/.local/bin/
+```
+
+- `SHA256SUMS` has the checksums of all packages. If you download by hand, `shasum -a 256 -c SHA256SUMS
+  --ignore-missing` checks what is there, and `sha256sum` takes the same options on Linux.
+- The programs for Linux are linked statically, so they run on every distribution, also on Alpine.
+- Alpine and other systems with BusyBox have [another `ash`](#building). There, put this one into a folder
+  that is not before the others on `PATH`, or give it another name.
+- The program for macOS is not signed or notarized. After a download with a browser, macOS refuses to
+  open it until you remove the mark: `xattr -d com.apple.quarantine ash`. With `curl`, there is no mark.
 
 ## Running
 
