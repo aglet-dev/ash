@@ -27,8 +27,8 @@ test result: ok. 12 passed; 0 failed
   run. Several directories run at the same time, and their outputs never mix.
 - **Long output costs little.** Of a failure, the lines that look like errors are shown with
   what belongs to them, wherever they are, and every failed test by its name. Tests that have
-  passed and warnings of the same kind are only counted. The whole output stays in a log, so nothing
-  has to run twice.
+  passed and warnings of the same kind are only counted, and if all tests have passed, one line stands
+  for them. The whole output stays in a log, so nothing has to run twice.
 - **What was chosen already stays whole.** [ard](https://github.com/aglet-dev/ard) and
   [aed](https://github.com/aglet-dev/aed) have a limit of their own, so their output is shown as it is.
 - **Failures say why.** Gradle writes the reason of a failed test into a file and not on the screen. `ash`
@@ -89,7 +89,7 @@ Exit code 75 means that it still runs in the background: use the `ash wait`
 command that is printed, and do not start it again. Start servers with
 `ash start NAME --wait-port PORT -- PROGRAM`.
 
-After a fix, `ash again` runs the last command once more. If lines are left out,
+After a fix, `ash again` runs the last build or test once more. If lines are left out,
 read them with the `ash log` command that is printed, instead of running it
 again. Run `ash end` when the task is done, and `ash --help` once to learn the
 rest.
@@ -194,7 +194,7 @@ refused.
 ## Once more
 
 ```sh
-ash again              # the latest call, in all of its directories
+ash again              # the latest build, test or the like, in all of its directories
 ash again 12           # run 12, in its one directory
 ash again --full       # with the whole output
 ```
@@ -202,6 +202,20 @@ ash again --full       # with the whole output
 `ash again` takes the command, the directory and the limits of an earlier run. Variables are
 those that the session or the name of the directory has now. Whether a command may run twice,
 only you can know.
+
+Without a number, it is for going on after a change. So it passes over runs of `ard` and `aed`, and repeats
+no change: of `aed undo && cargo test`, it only runs `cargo test`, and says so. If it is not clear what is left
+without `aed`, as after `||` or in a loop of a shell, nothing runs. `ash again 12` repeats run 12 as it was, with
+its change. A change and its test are one call:
+
+```text
+aed apply src/lib.rs <<'AED' && ash again
+@@ replace
+n > max
+@@ with
+n >= max
+AED
+```
 
 If a command fails that has failed before in the same directory, its output is compared with
 that of the last time:
@@ -285,7 +299,11 @@ values (`ASH_JS_MEM_MB`).
 
 ### With ard and aed
 
-`ash @web -- ard read src/a.ts` shows what `ard` prints as it is, up to 30,000 characters for the whole
+The three share the work: `ard` reads code and history, `aed` changes files, and `ash run` builds and tests. Call
+the first two directly. Do not pipe a test into `ard`: that loses its exit code and most of its log, and `ash`
+already shows what matters.
+
+`ash @web -- ard read src/a.ts` still shows what `ard` prints as it is, up to 30,000 characters for the whole
 call, and nobody looks for errors in it. The same holds for `aed`. If the command runs something else too, as in
 `cargo test; ard read a.rs` or `cargo test | ard`, the output is cut as that of any other command.
 
@@ -307,8 +325,8 @@ return (await ash.run(['cargo', 'test'])).code;
 EOF
 ```
 
-- `errors` has the lines that ard recognises as errors. The file and the line are only given if they
-  are sure.
+- `errors` has the lines that ard recognises as errors, 50 at most, and `failedTests` every failed test with its
+  name, file and line. The file and the line are only given if they are sure.
 - `ash.ard` and `ash.aed` start the installed programs, 0.7.0 and 0.3.0 or newer, and return what
   they answer. An error of theirs is an exception.
 - `--edit` names the files and directories that `ash.aed` may change. Whoever approves the command
@@ -412,6 +430,7 @@ These are the characters shown of some real logs with the usual limits:
 | Log | Printed | Shown |
 | :-- | --: | --: |
 | `cargo test`, 2 of 500 tests failed | 28,508 | 1,133 |
+| `cargo test`, all 414 tests passed | 30,843 | 824 |
 | `cargo clippy`, 125 warnings of 5 kinds | 42,855 | 3,232 |
 | `ruff check`, 60 findings | 4,220 | 949 |
 | `cargo check`, 2 errors after 54 crates | 2,869 | 1,317 |

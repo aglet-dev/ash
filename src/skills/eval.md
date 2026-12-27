@@ -9,7 +9,7 @@ description: Runs a short JavaScript that starts commands, looks at their result
 ash eval 'return (await ash.run("git status --short", { cwd: "api" })).stdout'
 ```
 
-For more than one line, use a heredoc with quotes around `EOF`, or `-f script.js`:
+For several lines, use a heredoc with quotes around `EOF`, or `-f script.js`:
 
 ```text
 ash eval - <<'EOF'
@@ -26,8 +26,8 @@ What the script returns is printed as JSON, or else what it has written with `co
 ## Functions
 
 - `await ash.run(command, { input, cwd, slot, env, envFile, timeoutMs, detachAfterMs })` runs a
-  command and returns `{ code, stdout, stderr, errors, moreErrors, reasons, status, signal, durationMs, truncated,
-  dir, slot, run, jobId, logPath, notes }`.
+  command and returns `{ code, stdout, stderr, errors, moreErrors, failedTests, reasons, status, signal,
+  durationMs, truncated, dir, slot, run, jobId, logPath, notes }`.
 - `await ash.ard(args, { input, cwd, slot, timeoutMs })` and `await ash.aed(args, ...)` run these
   programs and return the `data` of their answer.
 - `await ash.start(name, command, { input, cwd, slot, env, envFile, waitPort, waitHttp, waitPattern,
@@ -38,7 +38,7 @@ What the script returns is printed as JSON, or else what it has written with `co
 - `await ash.stop(job)` ends a job, and returns the same as `ash.start`.
 - `await ash.status(job)` does too, or `null` if there is no such job. Without a job, it returns
   an array of all.
-- `await ash.log(job, 50)` returns the log as a string, here its last 50 lines.
+- `await ash.log(job, 50)` returns the log, here its last 50 lines.
 - `ash.slots()` returns the names of `ash bind` as `[{ name, dir, envNames }]`.
 
 `job` is a name or the number of a run. `status` is `'running'`, `'exited'`, `'signaled'`, `'timeout'`,
@@ -55,21 +55,22 @@ What the script returns is printed as JSON, or else what it has written with `co
   unknown program. What throws is a wrong call, and a job that ends or is not ready in time. The
   error has a `code` and often a `logPath`.
 - `stdout` and `stderr` are the last megabyte of each, without colours. `ash log RUN` has all of
-  it. For a job of `ash.start`, both are in `stdout`.
+  it. A job of `ash.start` has both in `stdout`.
+- `failedTests` has every failed test that the log names, as `{ name, file, line, logLine }`.
 - `errors` has the lines that look like errors, 50 at most, as `{ text, logLine, file, line,
-  column }`, also titles and summaries. `moreErrors` counts the others. `file` is `null` unless the
-  form is clear and the file is there, so use `errors.filter(e => e.file)`. Only `code` tells
-  whether it was a success. `logLine` is for `ash log RUN:LINE`.
+  column }`. `moreErrors` counts the others. In both, `file` is `null` unless it is sure, so use
+  `errors.filter(e => e.file)`. Only `code` tells whether it was a success. `logLine` is for `ash
+  log RUN:LINE`.
 - `reasons` has why tests of Gradle or Maven have failed, as `{ test, logLine, text }`.
 - Values from files with variables reach the script, but what it returns or prints has `***` instead.
-- `input` is a string that the command reads. It is not kept, so it can hold a secret.
+- `input` is a string that the command reads. It is not kept.
 - With `detachAfterMs`, a command that takes longer goes on in the background: `status` is
   `'detached'` and `jobId` its name.
-- 4 commands run at the same time, or as many as `-j` says. The others wait.
+- 4 commands run at the same time, or as many as `-j` says.
 
 ## Find, change, test
 
-`ard` reads code, and `aed` changes files. Most often, that takes two calls:
+`ard` reads code, and `aed` changes files. Often, that takes two calls:
 
 ```text
 ash eval - <<'EOF'
@@ -77,7 +78,8 @@ const test = await ash.run(['cargo', 'test']);
 const at = test.errors.find(e => e.file);
 if (!at) return { code: test.code, errors: test.errors, log: test.logPath };
 const code = await ash.ard(['read', `${at.file}:${Math.max(1, at.line - 15)}-${at.line + 15}`]);
-return { errors: test.errors.map(e => e.text), file: at.file, lines: code.lines.map(l => l.text) };
+const { failedTests, errors } = test;
+return { failedTests, errors: errors.map(e => e.text), file: at.file, lines: code.lines.map(l => l.text) };
 EOF
 ```
 
@@ -94,7 +96,7 @@ return { code: test.code, errors: test.errors, diffs: edit.files.map(f => f.diff
 EOF
 ```
 
-If you know the change, the second one is enough. `aed skills apply` explains the text.
+If you know the change, `aed apply FILE <<'AED' && ash again` is enough.
 
 - The array has what stands after `ard` or `aed` on a command line, with their options, as in
   `ash.ard(['symbol', 'src/a.rs', 'open_file'])` or `ash.aed(['replace', 'old', 'new', 'a.rs'])`.
@@ -107,7 +109,7 @@ If you know the change, the second one is enough. `aed skills apply` explains th
   nothing was written, `error.data.problems` has every edit that did not fit, and
   `ash.aed(error.data.retry, { input })` takes only the correction.
 - If an answer was cut short, it has `truncated: true` and `next`: `ash.ard(data.next)` has more.
-- `String.raw` keeps every backslash. For a backtick or `${`, call `aed apply` itself.
+- `String.raw` keeps backslashes. For a backtick or `${`, call `aed` itself.
 - Changes stay if the script fails later. `aed undo` takes them back.
 
 ## A server for a test

@@ -27,8 +27,7 @@ ash run --shell 'for f in *.rs; do wc -l "$f"; done'     # a text for the shell
 - `'...'`, `"..."`, `\`: Quotes. Before a letter, `\` stays as it is, as in `.\x.exe`.
 
 Everything else is refused, and nothing runs: `$VAR`, `$(...)`, `*`, `~`, `{a,b}`, `&`, `( )`,
-heredocs, `if`, `for`, `cd` and the like. The message has the command to use instead. Single quotes
-pass a sign as it is.
+heredocs, `if`, `for`, `cd` and the like. The message has the command to use instead.
 
 ## Several directories
 
@@ -73,9 +72,9 @@ several lines. A `$` or a `\` elsewhere is refused. The message names the line.
   XML files of Gradle or Maven, so there is no need to open these.
 - A longer success is shown up to `--max-chars`, or else its last 20 lines.
 - `[ash: lines 22-240 left out]` marks what is missing. `ash log 12:22-240` prints it. Tests that
-  have passed are only counted. `[ash: 24 more like this: src/a.rs:2:15, 3:15]` has the places of
+  have passed are only counted. If all have, one line stands for them. `[ash: 24 more like this: src/a.rs:2:15, 3:15]` has the places of
   the same warning.
-- If the command only runs `ard` or `aed`, all is shown as it is, up to 30000 characters.
+- What only `ard` or `aed` print is shown as it is, up to 30000 characters.
 - If the same command has failed here before, only the failures that are new or different are shown,
   and one line for each of the others. `--full` shows the output as usual.
 

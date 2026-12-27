@@ -67,6 +67,17 @@ fn the_skill_of_the_program_leads_to_the_others() {
     }
 }
 
+/// Criterion 82: `ard` and `aed` have the same words in their help.
+#[test]
+fn the_three_tools_share_the_work() {
+    let part = "\n## With the other two, if they are installed\n\n\
+        - Read code and history with `ard`, change files with `aed`, build and test with `ash run`.\n\
+        - Call `ard` and `aed` directly, not through `ash run`, and do not pipe a build or test into \
+        `ard`: `ash` keeps the exit code and the whole log.\n\
+        - After a change, test in the same call: `aed apply FILE <<'AED' && ash again`.\n\n";
+    assert!(printed(&["--help"]).contains(part));
+}
+
 /// Criterion 14
 #[test]
 fn all_ways_to_ask_for_help_print_the_same() {

@@ -6,11 +6,17 @@ description: Runs an earlier command again in the same directory and with the sa
 # ash again
 
 ```sh
-ash again                  # the latest call, in all of its directories
+ash again                  # the latest build, test or the like, in all of its directories
 ash again 12               # the run with this number, in its one directory
 ash again 12 --full        # show the whole output, not only what has changed
 ```
 
+- Without a number, runs of `ard` and `aed` do not count, so it is what comes after a change:
+  `aed apply FILE <<'AED' && ash again`. The test only runs if the change went well.
+- Of a command line with `aed` and something else, the steps with `aed` are left out, so that no
+  change is made twice: after `aed undo && cargo test`, it runs `cargo test`. If it is not
+  clear what is left, as after `||` or in a loop, nothing runs. With a number, the run is repeated as
+  it was, also with its change.
 - The command, the directory and the limits are those of that run. `--timeout`, `--detach-after`
   and the other options below replace one of them, or say what to show.
 - Variables are those that the session or the name has now. If the name stands for another

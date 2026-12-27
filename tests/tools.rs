@@ -282,3 +282,53 @@ fn several_paths_need_an_option_each() {
     let hint = "--edit takes one path: --edit a.rs --edit b.rs";
     assert!(output.error.contains(hint), "{}", output.error);
 }
+
+/// Criterion 79: a change and its test as one call, with the real `aed`.
+#[cfg(unix)]
+#[test]
+fn a_change_is_tested_in_the_same_call() {
+    let workspace = package();
+    let test = ["run", "--", "cargo", "test", "-q"];
+    assert_eq!(workspace.run(&test).exit, 101);
+    let ash = env!("CARGO_BIN_EXE_ash");
+    let line = |change: &str| {
+        let mut command = Command::new("sh");
+        let model = workspace.command::<&str>(&[]);
+        let text = format!("aed apply src/lib.rs <<'AED' && '{ash}' again\n{change}\nAED");
+        command.arg("-c").arg(text).current_dir(&workspace.root);
+        for (name, value) in model.get_envs() {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
+        finish(command, "")
+    };
+    // Without the change, there is nothing to test.
+    let output = line("@@ replace\nno such line\n@@ with\nx");
+    assert!(
+        output.exit != 0 && !output.out.contains("again #"),
+        "{output:?}"
+    );
+    let output = line("@@ replace\nn > max\n@@ with\nn >= max");
+    assert_eq!(output.exit, 0, "{output:?}");
+    assert!(
+        output.out.contains("[ash] again #1: cargo test -q\n"),
+        "{output:?}"
+    );
+
+    // One that has gone through `ash` is not made twice either.
+    let change = [
+        "run",
+        "aed replace max limit src/lib.rs --count 2 && cargo test -q",
+    ];
+    assert_eq!(workspace.run(&change).exit, 0);
+    let code = workspace.text("src/lib.rs");
+    let output = workspace.run(&["again"]);
+    assert_eq!(output.exit, 0, "{output:?}");
+    assert!(
+        output.out.contains(" without aed: cargo test -q\n"),
+        "{output:?}"
+    );
+    assert_eq!(workspace.text("src/lib.rs"), code);
+}
