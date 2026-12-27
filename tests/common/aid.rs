@@ -46,7 +46,8 @@ fn main() {
             }
             exit(code.parse().unwrap());
         }
-        ["cat"] => drop(io::copy(&mut io::stdin(), &mut out)),
+        // The second stands for `aed apply`
+        ["cat"] | ["apply"] => drop(io::copy(&mut io::stdin(), &mut out)),
         ["upper"] => {
             let mut text = String::new();
             io::stdin().read_to_string(&mut text).unwrap();

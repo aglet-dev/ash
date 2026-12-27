@@ -21,13 +21,15 @@ pub fn again(context: &Context, args: AgainArgs, called_at: Instant) -> Result<R
     let given = args.how.limits(&context.limits)?;
     let session = context.session()?;
     let state = session.state()?;
-    let jobs = rerun::chosen(args.run.as_ref(), &session, state.first_run)?;
-    let jobs: Vec<Job> = jobs.into_iter().map(|record| record.job).collect();
+    let chosen = rerun::chosen(args.run.as_ref(), &session, state.first_run)?;
+    let records = chosen.records.into_iter();
+    let jobs: Vec<Job> = records.map(|record| record.job).collect();
     let places = jobs.iter().map(|job| rerun::place(job, &state));
     let mut places = places.collect::<Result<Vec<_>, _>>()?;
     let mark = |target: &mut Target, job: &Job| {
         target.command = Some(job.script.source());
         target.repeats = Some(job.run);
+        target.is_rest = chosen.is_rest;
     };
     // Those of one call have all of this in common.
     let first = &jobs[0];

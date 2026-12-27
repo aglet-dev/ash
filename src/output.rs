@@ -45,6 +45,8 @@ pub struct Target {
     pub command: Option<String>,
     /// The run whose command this one repeats.
     pub repeats: Option<u64>,
+    /// Whether it does so without the steps that have `aed` in them.
+    pub is_rest: bool,
     /// What has changed since the last time, to show in place of the output if
     /// that is shorter.
     pub changes: Option<String>,
@@ -105,6 +107,7 @@ impl Target {
             timeout_ms: job.timeout_ms,
             command: None,
             repeats: None,
+            is_rest: false,
             changes: None,
             secrets: Secrets::of(&job.place),
         }
@@ -250,6 +253,9 @@ impl Target {
             let command = self.secrets.hide(command).replace('\n', " ");
             let command = ard::budget::elide_middle(&command, MAX_NOTE);
             head += &match self.repeats {
+                Some(run) if self.is_rest => {
+                    own_line(&format!("again #{run} without aed: {command}"))
+                }
                 Some(run) => own_line(&format!("again #{run}: {command}")),
                 None => own_line(&format!("Command: {command}")),
             };

@@ -76,7 +76,7 @@ fn what_they_print_is_shown_as_it_is() {
             assert_eq!(below(&output), text, "{tool} {code}");
         }
     }
-    let output = run(&workspace, &["again"]);
+    let output = run(&workspace, &["again", "9"]);
     assert!(below(&output).ends_with(&text), "{}", output.out);
     let output = run(&workspace, &["log", "1"]);
     assert!(output.out.ends_with(&text), "{}", output.out);
@@ -301,4 +301,106 @@ fn one_from_the_background_is_shown_in_the_same_way() {
     run(&workspace, &["wait", "doc"]);
     let output = run(&workspace, &["log", "doc"]);
     assert!(output.out.contains(&text), "{}", output.out);
+}
+
+/// `aed note FILE TEXT` stands for a change: it adds a line each time.
+fn changes(workspace: &Workspace) -> usize {
+    workspace.text("changed").lines().count()
+}
+
+/// Criterion 79
+#[test]
+fn again_goes_on_with_the_last_other_command() {
+    let workspace = workspace();
+    run(&workspace, &["run", "--", "aid", "out", "older"]);
+    run(&workspace, &["run", "--", "aid", "out", "tested"]);
+    run(&workspace, &["run", "--", "aed", "note", "changed", "x"]);
+    run(&workspace, &["run", "ard out a && aed out b | aid cat"]);
+    for number in 5..=6 {
+        let output = run(&workspace, &["again"]);
+        assert_eq!(output.exit, 0, "{output:?}");
+        let start = format!(
+            "[ash] again #{}: aid out tested\n",
+            if number == 5 { 2 } else { 5 }
+        );
+        assert!(below(&output).starts_with(&start), "{}", output.out);
+        assert!(output.out.contains("#5 ") || number == 6, "{}", output.out);
+    }
+    assert_eq!(changes(&workspace), 1);
+
+    // Whoever names it wants it.
+    let output = run(&workspace, &["again", "3"]);
+    assert!(below(&output).starts_with("[ash] again #3: aed note changed x\n"));
+    assert_eq!(changes(&workspace), 2);
+}
+
+/// Criterion 79
+#[test]
+fn again_leaves_out_the_change_of_a_command_line() {
+    let workspace = workspace();
+    let line = "aed note ../changed x && aid note ../tested x";
+    let args = ["run", "-j", "1", "-C", "a", "-C", "b", line];
+    assert_eq!(run(&workspace, &args).exit, 0);
+    for of in [2, 4] {
+        let output = run(&workspace, &["again"]);
+        assert_eq!(output.exit, 0, "{output:?}");
+        let words = if of == 2 { " without aed" } else { "" };
+        let command = format!("[ash] again #{of}{words}: aid note ../tested x\n");
+        assert!(output.out.contains(&command), "{}", output.out);
+        assert!(output.out.contains("[a] #") && output.out.contains("[b] #"));
+    }
+    assert_eq!(changes(&workspace), 2);
+    assert_eq!(workspace.text("tested").lines().count(), 6);
+
+    // The change has read the input, so nothing else needs it.
+    let line = "aed apply && aid out tested";
+    let given = finish(command(&workspace, &["run", "--stdin", line]), "x\n");
+    assert_eq!(given.exit, 0, "{given:?}");
+    let output = run(&workspace, &["again"]);
+    assert!(
+        output
+            .out
+            .ends_with("without aed: aid out tested\ntested\n"),
+        "{output:?}"
+    );
+}
+
+/// Criterion 79
+#[test]
+fn again_does_not_guess_what_is_left() {
+    let workspace = workspace();
+    let nothing = "[ash] nothing was run: ";
+    run(&workspace, &["run", "--", "aed", "note", "changed", "x"]);
+    let output = run(&workspace, &["again"]);
+    let error = "only ard and aed have run so far, which are not repeated\nto run #1 again all \
+                 the same: ash again 1\n";
+    assert_eq!(
+        (output.exit, output.error),
+        (125, nothing.to_owned() + error)
+    );
+
+    run(&workspace, &["run", "aed note changed x || aid out failed"]);
+    let mut run_number = 2;
+    if cfg!(unix) {
+        let text = "for n in 1; do aed note changed x; done; aid out tested";
+        run(&workspace, &["run", "--shell", text]);
+        run_number = 3;
+    }
+    let output = run(&workspace, &["again"]);
+    assert_eq!(output.exit, 125);
+    let start = format!("{nothing}#{run_number} changes files with aed");
+    assert!(output.error.starts_with(&start), "{}", output.error);
+    let end = format!("ash again {run_number}\n");
+    assert!(output.error.ends_with(&end), "{}", output.error);
+    assert_eq!(changes(&workspace), run_number);
+
+    // What was before the end of the session belongs to something else.
+    run(&workspace, &["run", "--", "aid", "out", "tested"]);
+    run(&workspace, &["end"]);
+    run(&workspace, &["run", "--", "aed", "note", "changed", "x"]);
+    let output = run(&workspace, &["again"]);
+    assert!(
+        output.error.contains("only ard and aed have run"),
+        "{output:?}"
+    );
 }

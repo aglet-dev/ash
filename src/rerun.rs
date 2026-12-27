@@ -15,6 +15,7 @@ use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
 
+use crate::chosen::{self, Repeated};
 use crate::failures::{Failed, Finder, Runner};
 use crate::fold::{self, plural};
 use crate::model::{Error, ErrorCode};
@@ -111,24 +112,71 @@ fn before(record: &Record, session: &Session, first_run: u64) -> Option<Record> 
 
 // ----- ash again -----
 
-/// The runs that `ash again` repeats: that one, or all of the latest call since
-/// the session has begun. An older one may belong to another task.
-pub fn chosen(id: Option<&Id>, session: &Session, first_run: u64) -> Result<Vec<Record>, Error> {
-    let last = session.find(id)?;
-    let Job { run, call, .. } = last.job;
-    if id.is_none() && run < first_run {
-        let message = format!(
+/// What `ash again` repeats.
+pub struct Chosen {
+    /// The runs of one call. The script of each is what runs now.
+    pub records: Vec<Record>,
+    /// Whether that is without the steps of these runs that have `aed` in them.
+    pub is_rest: bool,
+}
+
+/// The runs that `ash again` repeats, each with what is to run of it: that one as
+/// it was, or all of the latest call since the session has begun. An older one
+/// may belong to another task. Without a number, it goes on after a change, so
+/// `ard` and `aed` do not count, and no change is made twice.
+pub fn chosen(id: Option<&Id>, session: &Session, first_run: u64) -> Result<Chosen, Error> {
+    let latest = session.find(id)?;
+    if id.is_some() {
+        return Ok(Chosen {
+            records: vec![latest],
+            is_rest: false,
+        });
+    }
+    let again = |run: u64| ash(&format!("again {run}"));
+    let not_found = |message| Err(Error::new(ErrorCode::NotFound, message));
+    let latest = latest.job.run;
+    if latest < first_run {
+        return not_found(format!(
             "nothing has run since the session has ended\nto repeat an earlier run: {}",
-            ash(&format!("again {run}"))
-        );
-        return Err(Error::new(ErrorCode::NotFound, message));
+            again(latest)
+        ));
     }
-    if id.is_some() || call == run {
-        return Ok(vec![last]);
+    let runs = session.runs().into_iter();
+    for run in runs.take_while(|run| *run >= first_run) {
+        let last = session.find(Some(&Id::Number(run)))?;
+        let rest = match chosen::repeated(&last.job.script) {
+            Repeated::Nothing => continue,
+            Repeated::Whole => None,
+            Repeated::Rest(rest) => Some(rest),
+            Repeated::Unclear => {
+                let message = format!(
+                    "#{run} changes files with aed, and what is left of it without that is not \
+                     clear\nto run all of it again, with the change: {}",
+                    again(run)
+                );
+                return Err(Error::usage(message));
+            }
+        };
+        let call = last.job.call;
+        let others = (call..run).filter_map(|run| session.load(run));
+        let others = others.filter(|record| record.job.call == call);
+        let mut records: Vec<Record> = others.chain([last]).collect();
+        if let Some(rest) = &rest {
+            for Record { job, .. } in &mut records {
+                job.takes_stdin &= !chosen::takes_input(&job.script);
+                job.script.clone_from(rest);
+            }
+        }
+        return Ok(Chosen {
+            records,
+            is_rest: rest.is_some(),
+        });
     }
-    let others = (call..run).filter_map(|run| session.load(run));
-    let others = others.filter(|record| record.job.call == call);
-    Ok(others.chain([last]).collect())
+    not_found(format!(
+        "only ard and aed have run so far, which are not repeated\nto run #{latest} again all the \
+         same: {}",
+        again(latest)
+    ))
 }
 
 /// Where a command runs again: in the same directory, with the variables that

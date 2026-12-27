@@ -4,39 +4,130 @@
 //!
 //! So an output is shown as it is if nothing else has a part in it. That of
 //! `cargo test; ard read a.rs` is mostly a log, and is treated as one.
+//!
+//! They are not what `ash again` is for either: it goes on with a build or a test
+//! after a change, and must not make the change once more.
 
 use std::path::Path;
 
-use crate::cmdline::{Script, Simple, Step};
+use crate::cmdline::{Link, Redirect, Script, Simple, Step};
 use crate::text::Text;
 
 /// Whether all that this shows comes from them.
 pub fn is_all_theirs(script: &Script) -> bool {
-    let of_shell = match &script.steps[..] {
-        [step] => step.commands.first().and_then(|only| only.shell.as_ref()),
-        _ => None,
-    };
-    let Some(text) = of_shell else {
+    let Some(text) = of_shell(script) else {
         return script.steps.iter().all(is_theirs);
     };
-    // `cmd` has another language.
-    let text = text.0.to_str().filter(|_| cfg!(unix));
-    let Some(Script { steps }) = text.and_then(Script::outline) else {
+    let Some(Script { steps }) = outline(text) else {
         return false;
     };
     steps.iter().any(is_theirs) && steps.iter().all(|step| is_theirs(step) || is_cd(step))
 }
 
+/// What `ash again` runs of a command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Repeated {
+    Whole,
+    /// Everything but the steps with `aed`, which would make a change twice.
+    Rest(Script),
+    /// Nothing, as there is only `ard` and `aed` in it.
+    Nothing,
+    /// It has `aed` in it, and nobody can tell what is left without that.
+    Unclear,
+}
+
+/// To read something twice does no harm, so `ard` stays beside other commands.
+pub fn repeated(script: &Script) -> Repeated {
+    if is_all_theirs(script) {
+        return Repeated::Nothing;
+    }
+    let text = of_shell(script);
+    let steps = match text.map(|text| (text, outline(text))) {
+        None => script.steps.clone(),
+        Some((_, Some(outline))) => outline.steps,
+        Some((text, None)) => {
+            let text = text.shown();
+            let mut words = text.split(|c: char| c.is_whitespace() || "/;|&()`'\"".contains(c));
+            return match words.any(|word| word == "aed") {
+                true => Repeated::Unclear,
+                false => Repeated::Whole,
+            };
+        }
+    };
+    let changes = |step: &Step| step.commands.iter().any(|command| is(command, "aed"));
+    if !steps.iter().any(changes) {
+        return Repeated::Whole;
+    }
+    let has_other = |step: &Step| !changes(step) && !is_theirs(step) && !is_cd(step);
+    if !steps.iter().any(has_other) {
+        return Repeated::Nothing;
+    }
+    if steps.iter().any(|step| step.link == Link::IfFailed) {
+        return Repeated::Unclear;
+    }
+    let mut rest: Vec<Step> = Vec::new();
+    // How the steps with `aed` right before this one are linked to the rest.
+    let mut before = None;
+    for mut step in steps {
+        if step.link == Link::IfOk {
+            step.link = before.unwrap_or(step.link);
+        }
+        if changes(&step) {
+            before = Some(step.link);
+            continue;
+        }
+        before = None;
+        rest.push(step);
+    }
+    let rest = Script { steps: rest };
+    Repeated::Rest(match text {
+        Some(_) => Script::from_shell(&rest.source().as_str().into()),
+        None => rest,
+    })
+}
+
+/// Whether the first step hands the input of the command to `aed`, which reads all
+/// of it.
+pub fn takes_input(script: &Script) -> bool {
+    let outline = of_shell(script).and_then(outline);
+    let steps = outline.as_ref().unwrap_or(script).steps.first();
+    let Some(first) = steps.and_then(|step| step.commands.first()) else {
+        return false;
+    };
+    let reads = |word: &Text| {
+        ["apply", "retry"]
+            .iter()
+            .any(|verb| *word == (*verb).into())
+    };
+    let is_from_file = |redirect: &Redirect| matches!(redirect, Redirect::Read(_));
+    is(first, "aed") && first.argv.iter().any(reads) && !first.redirects.iter().any(is_from_file)
+}
+
+/// The text of `--shell`.
+fn of_shell(script: &Script) -> Option<&Text> {
+    match &script.steps[..] {
+        [step] => step.commands.first().and_then(|only| only.shell.as_ref()),
+        _ => None,
+    }
+}
+
+fn outline(text: &Text) -> Option<Script> {
+    // `cmd` has another language.
+    let text = text.0.to_str().filter(|_| cfg!(unix));
+    text.and_then(Script::outline)
+}
+
 /// What goes into `aed` are changes, and what it prints is its own. What goes into
 /// `ard` can be a log, of which it only shows a part, as `ash` does.
 fn is_theirs(step: &Step) -> bool {
-    let is = |command: &Simple, tool: &str| {
-        let program = command.argv.first();
-        program.is_some_and(|program| is_program(program, tool))
-    };
     let is_one = |command: &Simple| is(command, "ard") || is(command, "aed");
     let last = step.commands.last();
     last.is_some_and(|last| is(last, "aed")) || step.commands.iter().all(is_one)
+}
+
+fn is(command: &Simple, tool: &str) -> bool {
+    let program = command.argv.first();
+    program.is_some_and(|program| is_program(program, tool))
 }
 
 /// `ard`, `/opt/bin/ard`, and `ard.exe` on Windows.
@@ -86,6 +177,88 @@ mod tests {
             "cat ard",
         ] {
             assert!(!is_all_theirs(&Script::parse(line).unwrap()), "{line}");
+        }
+    }
+
+    /// `-` for nothing, and `?` if that is not clear.
+    fn rest(script: &Script) -> String {
+        match repeated(script) {
+            Repeated::Whole => script.source(),
+            Repeated::Rest(rest) => rest.source(),
+            Repeated::Nothing => "-".to_owned(),
+            Repeated::Unclear => "?".to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_change_is_not_made_again() {
+        for (line, expected) in [
+            ("cargo test", "cargo test"),
+            ("cargo test 2>&1 | ard", "cargo test 2>&1 | ard"),
+            ("ard read a.rs; cargo test", "ard read a.rs; cargo test"),
+            ("cargo test || ard read a.rs", "cargo test || ard read a.rs"),
+            ("cargo test -p aed", "cargo test -p aed"),
+            ("aed apply a.rs < change", "-"),
+            ("ard read a.rs && ./bin/aed undo", "-"),
+            ("aed apply a.rs < change | cat", "-"),
+            ("aed apply a.rs < change && cargo test", "cargo test"),
+            ("sed s/a/b/ c | aed apply a.rs; cargo test", "cargo test"),
+            (
+                "aed undo | cat && A=1 cargo test > log",
+                "A=1 cargo test > log",
+            ),
+            (
+                "aed undo && ard map . && cargo test",
+                "ard map . && cargo test",
+            ),
+            (
+                "make a && aed undo && aed undo && make b",
+                "make a && make b",
+            ),
+            // `b` ran whatever has become of `a`, since the change went well.
+            ("make a; aed undo && make b", "make a; make b"),
+            ("make a && aed undo; make b", "make a; make b"),
+            ("make a; aed undo", "make a"),
+            ("aed undo || cargo test", "?"),
+            ("aed undo && cargo test || cargo clean", "?"),
+        ] {
+            assert_eq!(rest(&Script::parse(line).unwrap()), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn the_input_can_be_a_change() {
+        for (line, expected) in [
+            ("aed apply a.rs && make", true),
+            ("aed --json retry k3f9m && make", true),
+            ("aed apply a.rs < change && make", false),
+            ("aed replace a b a.rs && make", false),
+            ("make && aed apply a.rs", false),
+        ] {
+            assert_eq!(
+                takes_input(&Script::parse(line).unwrap()),
+                expected,
+                "{line}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_change_in_a_text_for_the_shell_is_not_made_again() {
+        for (text, expected) in [
+            ("cargo test $X", "cargo test $X"),
+            ("for f in *; do cat $f; done", "for f in *; do cat $f; done"),
+            ("cd api && aed undo", "-"),
+            (
+                "cd api && aed undo && cargo test $X",
+                "cd api && cargo test $X",
+            ),
+            ("for f in *; do aed replace a b $f; done; make", "?"),
+            ("aed apply a.rs <<'AED' && make\n@@ delete\nx\nAED", "?"),
+        ] {
+            let script = Script::from_shell(&text.into());
+            assert_eq!(rest(&script), expected, "{text}");
         }
     }
 
