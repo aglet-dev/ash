@@ -222,6 +222,7 @@ fn what_ard_has_chosen_is_shown_as_it_is() {
     assert_eq!(printed["truncated"], false);
 
     machine.call(&["start", ".", "60", "aid print doc 1"]);
+    machine.call(&["wait", "2", "20"]);
     let printed = machine.json(&["json", "2"]);
     assert!(printed["error_lines"].as_u64() > Some(0), "{printed}");
 }
