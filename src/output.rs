@@ -12,7 +12,7 @@ use crate::fold::{self, Body, Extent, Keep, Kind, plural};
 use crate::model::exit;
 use crate::protocol::{Job, Left, Masked, Outcome, Status};
 use crate::secrets::{self, Secrets};
-use crate::text::{ash, ash_words};
+use crate::text::{ash, ash_words, listed};
 use crate::voice::{self, command, name};
 
 /// A longer note is cut, such as one with a whole command line.
@@ -45,8 +45,8 @@ pub struct Target {
     pub command: Option<String>,
     /// The run whose command this one repeats.
     pub repeats: Option<u64>,
-    /// Whether it does so without the steps that have `aed` in them.
-    pub is_rest: bool,
+    /// The steps of that one that were left out, because they change something.
+    pub without: Vec<String>,
     /// What has changed since the last time, to show in place of the output if
     /// that is shorter.
     pub changes: Option<String>,
@@ -107,7 +107,7 @@ impl Target {
             timeout_ms: job.timeout_ms,
             command: None,
             repeats: None,
-            is_rest: false,
+            without: Vec::new(),
             changes: None,
             secrets: Secrets::of(&job.place),
         }
@@ -253,8 +253,9 @@ impl Target {
             let command = self.secrets.hide(command).replace('\n', " ");
             let command = ard::budget::elide_middle(&command, MAX_NOTE);
             head += &match self.repeats {
-                Some(run) if self.is_rest => {
-                    own_line(&format!("again #{run} without aed: {command}"))
+                Some(run) if !self.without.is_empty() => {
+                    let without = listed(&self.without);
+                    own_line(&format!("again #{run} without {without}: {command}"))
                 }
                 Some(run) => own_line(&format!("again #{run}: {command}")),
                 None => own_line(&format!("Command: {command}")),

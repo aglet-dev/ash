@@ -15,7 +15,7 @@ use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
 
-use crate::chosen::{self, Repeated};
+use crate::chosen::{self, Repeated, Rest};
 use crate::failures::{Failed, Finder, Runner};
 use crate::fold::{self, plural};
 use crate::model::{Error, ErrorCode};
@@ -27,7 +27,7 @@ use crate::secrets::Secrets;
 use crate::session::{Id, Position, Session, State};
 use crate::summary::{self, Summary};
 use crate::targets::{Origin, Place, directory};
-use crate::text::{ash, command_line};
+use crate::text::{ash, command_line, listed};
 use crate::voice::name;
 
 /// Runs that are looked at to find the same command.
@@ -42,6 +42,10 @@ const MAX_REST: usize = 40;
 const MAX_GONE: usize = 20;
 /// Lines listed that are new, but belong to no failure.
 const MAX_OTHERS: usize = 10;
+/// Runs listed if none can be repeated.
+const MAX_LATEST: usize = 5;
+/// Of a log, to see whether it is that of a test.
+const MAX_END_BYTES: u64 = 256 << 10;
 /// Lines listed that only count failures.
 const MAX_SUMMARIES: usize = 10;
 /// Characters shown of a line of a new failure, and of the line that stands for
@@ -116,67 +120,160 @@ fn before(record: &Record, session: &Session, first_run: u64) -> Option<Record> 
 pub struct Chosen {
     /// The runs of one call. The script of each is what runs now.
     pub records: Vec<Record>,
-    /// Whether that is without the steps of these runs that have `aed` in them.
-    pub is_rest: bool,
+    /// The steps that were left out, because they change something.
+    pub without: Vec<String>,
+    /// What else could have been meant.
+    pub note: Option<String>,
 }
 
 /// The runs that `ash again` repeats, each with what is to run of it: that one as
-/// it was, or all of the latest call since the session has begun. An older one
-/// may belong to another task. Without a number, it goes on after a change, so
-/// `ard` and `aed` do not count, and no change is made twice.
+/// it was, or all of the latest call since the session has begun that was a build, a
+/// test or the like. An older one may belong to another task.
+///
+/// Without a number, it goes on after a change. So whatever else has run since does
+/// not count, and nothing that changes something happens twice.
 pub fn chosen(id: Option<&Id>, session: &Session, first_run: u64) -> Result<Chosen, Error> {
     let latest = session.find(id)?;
     if id.is_some() {
         return Ok(Chosen {
             records: vec![latest],
-            is_rest: false,
+            without: Vec::new(),
+            note: None,
         });
     }
-    let again = |run: u64| ash(&format!("again {run}"));
-    let not_found = |message| Err(Error::new(ErrorCode::NotFound, message));
     let latest = latest.job.run;
     if latest < first_run {
-        return not_found(format!(
+        let message = format!(
             "nothing has run since the session has ended\nto repeat an earlier run: {}",
             again(latest)
-        ));
+        );
+        return Err(Error::new(ErrorCode::NotFound, message));
     }
-    let runs = session.runs().into_iter();
-    for run in runs.take_while(|run| *run >= first_run) {
+    // Those that were passed over, with whether they could have been meant.
+    let mut others: Vec<(Record, bool)> = Vec::new();
+    let mut call = u64::MAX;
+    for run in session.runs() {
+        if run < first_run {
+            break;
+        }
+        // The rest of a call that was looked at
+        if run >= call {
+            continue;
+        }
         let last = session.find(Some(&Id::Number(run)))?;
-        let rest = match chosen::repeated(&last.job.script) {
-            Repeated::Nothing => continue,
-            Repeated::Whole => None,
-            Repeated::Rest(rest) => Some(rest),
-            Repeated::Unclear => {
+        call = last.job.call;
+        let (rest, is_known) = match chosen::repeated(&last.job.script) {
+            Repeated::Known(rest) => (rest, true),
+            // What `ash start` runs is a server most of the time.
+            Repeated::Unknown(rest) => {
+                let is_known = last.job.ready.is_none()
+                    && (has_run_before(&last, &rest, session, first_run) || has_tested(&last));
+                (rest, is_known)
+            }
+            Repeated::Nothing => {
+                others.push((last, false));
+                continue;
+            }
+            Repeated::Unclear(without) => {
+                let without = listed(&without);
                 let message = format!(
-                    "#{run} changes files with aed, and what is left of it without that is not \
-                     clear\nto run all of it again, with the change: {}",
+                    "#{run} changes something with {without}, and what is left of it without \
+                     that is not clear\nto run all of it again, with the change: {}",
                     again(run)
                 );
                 return Err(Error::usage(message));
             }
         };
-        let call = last.job.call;
-        let others = (call..run).filter_map(|run| session.load(run));
-        let others = others.filter(|record| record.job.call == call);
-        let mut records: Vec<Record> = others.chain([last]).collect();
-        if let Some(rest) = &rest {
+        if !is_known {
+            others.push((last, true));
+            continue;
+        }
+        let records = (call..run).filter_map(|run| session.load(run));
+        let records = records.filter(|record| record.job.call == call);
+        let mut records: Vec<Record> = records.chain([last]).collect();
+        let Rest { script, without } = rest;
+        if !without.is_empty() {
             for Record { job, .. } in &mut records {
                 job.takes_stdin &= !chosen::takes_input(&job.script);
-                job.script.clone_from(rest);
+                job.script.clone_from(&script);
             }
         }
+        let newer = others.iter().find(|(_, is_possible)| *is_possible);
+        let note = newer.map(|(newer, _)| {
+            format!(
+                "newer, but not known as a build or a test: {}; to repeat it: {}",
+                shown(newer),
+                again(newer.job.run)
+            )
+        });
         return Ok(Chosen {
             records,
-            is_rest: rest.is_some(),
+            without,
+            note,
         });
     }
-    not_found(format!(
-        "only ard and aed have run so far, which are not repeated\nto run #{latest} again all the \
-         same: {}",
-        again(latest)
-    ))
+    Err(Error::new(ErrorCode::NotFound, nothing_to_repeat(&others)))
+}
+
+fn again(run: u64) -> String {
+    ash(&format!("again {run}"))
+}
+
+/// What it was, in one short line.
+fn shown(record: &Record) -> String {
+    let source = record.job.script.source().replace('\n', " ");
+    let source = Secrets::of(&record.job.place).hide(&source).into_owned();
+    let source = ard::budget::elide_middle(&source, MAX_NAME);
+    format!("#{} {source}", record.job.run)
+}
+
+fn nothing_to_repeat(others: &[(Record, bool)]) -> String {
+    // Those of `ard` and `aed` say less than any other.
+    let is_other = |(record, _): &&(Record, bool)| !chosen::is_all_theirs(&record.job.script);
+    let mut latest: Vec<&(Record, bool)> = others.iter().filter(is_other).collect();
+    if latest.is_empty() {
+        return format!(
+            "only ard and aed have run so far, which are not repeated\nto run #{0} again all the \
+             same: {1}",
+            others[0].0.job.run,
+            again(others[0].0.job.run)
+        );
+    }
+    let best = latest.iter().find(|(_, is_possible)| *is_possible);
+    let best = best.unwrap_or(&latest[0]).0.job.run;
+    latest.truncate(MAX_LATEST);
+    let latest = latest.iter().map(|(record, _)| shown(record));
+    format!(
+        "no run so far is known as a build, a test, a check or a linter\nlatest: {}\nto run one of \
+         them again: {}",
+        latest.collect::<Vec<_>>().join("\n        "),
+        again(best)
+    )
+}
+
+/// Whether the same has run twice in this directory. Then somebody has repeated it on
+/// purpose, such as with its number.
+fn has_run_before(record: &Record, rest: &Rest, session: &Session, first_run: u64) -> bool {
+    let is_same = |other: &Record| {
+        let job = &other.job;
+        job.place.dir == record.job.place.dir
+            && job.call != record.job.call
+            && match chosen::repeated(&job.script) {
+                Repeated::Unknown(other) => other.script == rest.script,
+                _ => false,
+            }
+    };
+    let runs = session.runs().into_iter();
+    let runs = runs.filter(|run| (first_run..record.job.run).contains(run));
+    let mut records = runs.take(MAX_LOOKED_AT).filter_map(|run| session.load(run));
+    records.any(|other| is_same(&other))
+}
+
+/// Whether the output ends with what a test runner says when it is done, such as that
+/// of a script with any name.
+fn has_tested(record: &Record) -> bool {
+    let end = fold::plain_end(record.job.log.as_path(), MAX_END_BYTES);
+    end.is_ok_and(|(text, _)| text.lines().any(summary::is_of_tests))
 }
 
 /// Where a command runs again: in the same directory, with the variables that

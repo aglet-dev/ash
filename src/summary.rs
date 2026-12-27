@@ -138,9 +138,80 @@ static NOTHING: LazyLock<Regex> = LazyLock::new(|| {
     ])
 });
 
+/// Whether a test runner has counted its tests in this line, whatever has come of
+/// them.
+pub fn is_of_tests(line: &str) -> bool {
+    OF_TESTS.is_match(line)
+}
+
+static OF_TESTS: LazyLock<Regex> = LazyLock::new(|| {
+    let forms = [
+        // cargo, nextest, pytest and unittest
+        r"test result: (?:ok|FAILED)\. \d+ passed; .*",
+        r" *Summary \[ *[\d.]+s\] +\d+ tests? run: .*",
+        r"(?:=+ )?(?:\d+ [a-z]+, )*\d+ (?:passed|failed|errors?)(?:, \d+ [a-z]+)* in [\d.]+s(?: \([\d:]+\))?(?: =+)?",
+        r"Ran \d+ tests? in [\d.]+s",
+        // Go
+        r"(?:ok  |FAIL)\t\S+\t.*",
+        r"--- (?:PASS|FAIL): \S+ \([\d.]+s\)",
+        // Jest, Vitest, Mocha, node, Deno and Bun
+        r" *Tests:? +(?:.*\b)?\d+ (?:passed|failed)\b.*",
+        r" *\d+ (?:passing|failing)(?: \(.*\))?",
+        r"(?:#|ℹ) (?:pass|fail) \d+",
+        r"(?:ok|FAILED) \| \d+ passed .*",
+        r"Ran \d+ tests? across \d+ files?\..*",
+        // RSpec, Minitest, ExUnit and PHPUnit
+        r"(?:\d+ [a-z]+, )*\d+ (?:tests|examples?|runs), (?:\d+ [a-z]+, )*\d+ (?:failures?|errors?)\b.*",
+        r"OK \(\d+ tests?, .*\)",
+        r"Tests: \d+, Assertions: \d+.*",
+        // Gradle, Maven, .NET, Xcode, Swift, GoogleTest and CTest
+        r"\d+ tests? completed, \d+ failed.*",
+        r"(?:\[\w+\] )?Tests run: \d+, Failures: \d+.*",
+        r"(?:Passed|Failed)! +- Failed: .*",
+        r"\s*Executed \d+ tests?, with .*",
+        r"\S+\s+Test run with \d+ tests?.* (?:passed|failed) after .*",
+        r"\[==========\] \d+ tests? from .* ran\..*",
+        r"\d+% tests passed, \d+ tests? failed out of \d+",
+    ];
+    whole_line(&forms)
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_runner_counts_its_tests() {
+        for line in [
+            "test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+            "     Summary [   0.012s] 3 tests run: 3 passed, 0 skipped",
+            "============================== 151 passed in 0.10s ==============================",
+            "1 failed, 151 passed in 0.06s",
+            "Ran 3 tests in 0.001s",
+            "ok  \texample.com/a\t0.012s",
+            "Tests:       151 passed, 151 total",
+            "      Tests  1 failed | 151 passed (152)",
+            "  3 passing (12ms)",
+            "# pass 3",
+            "Ran 3 tests across 1 file. [12.00ms]",
+            "3 examples, 0 failures",
+            "OK (3 tests, 3 assertions)",
+            "[INFO] Tests run: 4, Failures: 0, Errors: 0, Skipped: 0",
+            "[==========] 3 tests from 1 test suite ran. (0 ms total)",
+        ] {
+            assert!(is_of_tests(line), "{line}");
+        }
+        for line in [
+            "",
+            "done",
+            "3 files uploaded",
+            "ok",
+            "error: failed",
+            "tests: none",
+        ] {
+            assert!(!is_of_tests(line), "{line}");
+        }
+    }
 
     /// All of these were printed by the tools, apart from their numbers.
     #[test]

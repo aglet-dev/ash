@@ -548,6 +548,13 @@ fn each_target_and_a_job_have_their_own_report() {
 
 // ----- ash again -----
 
+/// The program for the tests under a name that says what it is for.
+fn check(workspace: &Workspace) -> String {
+    let path = workspace.path(&format!("check{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(common::aid(), &path).unwrap();
+    path.to_str().unwrap().to_owned()
+}
+
 /// Criterion 31
 #[test]
 fn a_command_runs_again_where_and_how_it_did() {
@@ -565,7 +572,7 @@ fn a_command_runs_again_where_and_how_it_did() {
     ]);
     assert_eq!(first.exit, 124);
     // From another directory, with the same limit
-    let mut command = workspace.command(&["again"]);
+    let mut command = workspace.command(&["again", "1"]);
     command.current_dir(workspace.path("b"));
     let output = common::finish(command, "");
     assert_eq!(output.exit, 124, "{output:?}");
@@ -583,7 +590,7 @@ fn a_command_runs_again_where_and_how_it_did() {
 
     // Variables of a command line, and the characters that are shown
     workspace.run(&["--max-chars", "300", "run", "X='a b' aid env X && aid both"]);
-    let output = workspace.run(&["again"]);
+    let output = workspace.run(&["again", "4"]);
     assert!(output.out.starts_with(&format!(
         "[{}] #5 ",
         workspace.root.file_name().unwrap().display()
@@ -606,14 +613,15 @@ fn a_command_runs_again_where_and_how_it_did() {
 #[test]
 fn all_targets_of_the_last_call_run_again() {
     let workspace = Workspace::new();
+    let check = check(&workspace);
     workspace.aid(&["out", "x"]);
-    workspace.run(&["run", "-C", "a", "-C", "b", "--", "aid", "pwd"]);
+    workspace.run(&["run", "-C", "a", "-C", "b", "--", &check, "pwd"]);
     let output = workspace.run(&["again"]);
     for text in [
         "\n[b] #5 ",
         "[a] #4 ",
-        "again #2: aid pwd",
-        "again #3: aid pwd",
+        &format!("again #2: {check} pwd"),
+        &format!("again #3: {check} pwd"),
         "2 targets: 2 ok",
     ] {
         assert!(output.out.contains(text), "{text}: {}", output.out);
@@ -639,7 +647,7 @@ fn a_name_that_was_bound_anew_is_an_error() {
     assert!(workspace.run(&["@api", "aid env X"]).out.contains("X=1\n"));
     // The same directory with another value
     workspace.run(&["bind", "api", "a", "--env", "X=2", "--force"]);
-    assert!(workspace.run(&["again"]).out.contains("X=2\n"));
+    assert!(workspace.run(&["again", "1"]).out.contains("X=2\n"));
     workspace.run(&["bind", "api", "b", "--force"]);
     let output = workspace.run(&["again"]);
     assert_eq!(output.exit, 125, "{output:?}");
@@ -672,7 +680,7 @@ fn the_directory_and_variables_of_the_session_are_those_of_now() {
             .contains("X=1\n")
     );
     workspace.run(&["use", "a", "--env", "X=2"]);
-    assert!(workspace.run(&["again"]).out.contains("X=2\n"));
+    assert!(workspace.run(&["again", "1"]).out.contains("X=2\n"));
     // Somewhere else, the command still belongs to its own directory.
     workspace.run(&["use", "b", "--env", "X=3"]);
     let output = workspace.run(&["again"]);
@@ -711,7 +719,7 @@ fn a_job_starts_again_under_its_name() {
         output.error
     );
     workspace.run(&["stop", "srv"]);
-    let output = workspace.run(&["again"]);
+    let output = workspace.run(&["again", "1"]);
     assert_eq!(output.exit, 0, "{output:?}");
     for text in [
         "running (",
@@ -736,12 +744,12 @@ fn input_has_to_be_given_again() {
     let workspace = Workspace::new();
     let command = workspace.command(&["run", "--stdin", "--", "aid", "upper"]);
     assert!(common::finish(command, "one\n").out.contains("ONE\n"));
-    let output = workspace.run(&["again"]);
+    let output = workspace.run(&["again", "1"]);
     assert!(
         output.exit == 125 && output.error.contains("--stdin"),
         "{output:?}"
     );
-    let command = workspace.command(&["again", "--stdin"]);
+    let command = workspace.command(&["again", "1", "--stdin"]);
     assert!(common::finish(command, "two\n").out.contains("TWO\n"));
 }
 
