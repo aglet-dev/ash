@@ -257,14 +257,15 @@ impl Whole {
         max: usize,
         build: impl Fn(&[Row]) -> (Body, Names, usize),
     ) -> (Body, Names, usize) {
-        let shown: HashSet<usize> = rows.iter().flat_map(|row| row.first..=row.last).collect();
+        let mut taken: HashSet<usize> = rows.iter().flat_map(|row| row.first..=row.last).collect();
         let starts: HashSet<usize> = failed.iter().map(|test| test.line - self.first).collect();
         let mut details: HashSet<usize> = HashSet::new();
         let mut blocks: Vec<Vec<Row>> = Vec::new();
         for test in failed {
             let lines = self.details(test, &starts);
             details.extend(&lines);
-            let more = lines.into_iter().filter(|line| !shown.contains(line));
+            // Tests of several packages can have the same name.
+            let more = lines.into_iter().filter(|line| taken.insert(*line));
             let more = more.filter_map(|line| {
                 let item = items.binary_search_by_key(&line, |item| item.first).ok()?;
                 (!items[item].is_about_passed).then(|| self.row(item, &items[item], MAX_LINE_CHARS))
