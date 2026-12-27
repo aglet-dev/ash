@@ -58,7 +58,7 @@ existing paths and what you type are shown. The log has all, until `ash end --de
 
 The file has lines such as `KEY=value`, `export KEY=value  # comment`, `KEY='as it is, $ and \ too'`
 and `KEY="a\tb"`, with `\n`, `\r`, `\t`, `\"`, `\\`, `\$` and `` \` ``. Values in quotes can have
-several lines. A `$` or a `\` elsewhere is refused. The message has the number of the line.
+several lines. A `$` or a `\` elsewhere is refused. The message names the line.
 
 ## Output
 
@@ -75,9 +75,9 @@ several lines. A `$` or a `\` elsewhere is refused. The message has the number o
 - `[ash: lines 22-240 left out]` marks what is missing. `ash log 12:22-240` prints it. Tests that
   have passed are only counted. `[ash: 24 more like this: src/a.rs:2:15, 3:15]` has the places of
   the same warning.
+- If the command only runs `ard` or `aed`, all is shown as it is, up to 30000 characters.
 - If the same command has failed here before, only the failures that are new or different are shown,
   and one line for each of the others. `--full` shows the output as usual.
-- `--raw` prints everything as it came.
 
 `exit=N` in the first line becomes `timeout`, `signal=SIGSEGV`, `spawn-error` (not found or
 not executable), `interrupted`, `stopped` (by `ash stop` or `ash end`),
@@ -93,10 +93,10 @@ than 1 GB) or `lost`. With `--json`, it is `status`.
       Wait: `ash wait api-build-7f3a --timeout 60s`
 ```
 
-15 seconds after the call, `ash` returns with exit code 75, and what still runs goes on as if
-nothing had happened. `ash wait 12` prints the result as `ash run` would have done, and `ash
+15 seconds after the call, `ash` returns with exit code 75, and what still runs goes on.
+`ash wait 12` prints the result as `ash run` would have done, and `ash
 stop 12` ends it. With several directories, the last lines name both the failures and the `ash wait`
-command. If one has failed, the exit code is that of the failure and not 75.
+command. If one has failed, the exit code is that of the failure.
 
 - `--detach-after 60s` waits longer, and `--detach-after off` until the end.
 - `--timeout` is the limit after which a command is ended, also in the background: 30 minutes,

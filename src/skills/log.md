@@ -8,7 +8,7 @@ description: Prints the output of a command that ash run has executed, as a whol
 ```sh
 ash log 12:22-240        # these lines of run 12
 ash log 12 --tail 50     # its last 50 lines
-ash log 12               # all of it, cut in the same way as by ash run
+ash log 12               # all of it, shown in the same way as by ash run
 ash log 12:241-          # what has come after line 240, as of a job that runs
 ash log                  # the latest run
 ```

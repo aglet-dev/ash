@@ -29,6 +29,8 @@ test result: ok. 12 passed; 0 failed
   what belongs to them, wherever they are, and every failed test by its name. Tests that have
   passed and warnings of the same kind are only counted. The whole output stays in a log, so nothing
   has to run twice.
+- **What was chosen already stays whole.** [ard](https://github.com/aglet-dev/ard) and
+  [aed](https://github.com/aglet-dev/aed) have a limit of their own, so their output is shown as it is.
 - **Failures say why.** Gradle writes the reason of a failed test into a file and not on the screen. `ash`
   looks it up and puts it below the test.
 - **What repeats is not repeated.** If the same command fails again, only the failures that are
@@ -283,8 +285,12 @@ values (`ASH_JS_MEM_MB`).
 
 ### With ard and aed
 
-If [ard](https://github.com/aglet-dev/ard) and [aed](https://github.com/aglet-dev/aed) are
-installed, a script can go from an error to its code, and from a change to the next test. Most often,
+`ash @web -- ard read src/a.ts` shows what `ard` prints as it is, up to 30,000 characters for the whole
+call, and nobody looks for errors in it. The same holds for `aed`. If the command runs something else too, as in
+`cargo test; ard read a.rs` or `cargo test | ard`, the output is cut as that of any other command.
+
+With [ard](https://github.com/aglet-dev/ard) and [aed](https://github.com/aglet-dev/aed)
+installed, a script can also go from an error to its code, and from a change to the next test. Most often,
 that takes two calls, since an agent has to see the code before it knows what to change:
 
 ```text
@@ -361,7 +367,8 @@ delete them earlier.
 the whole command and its variables, those of `KEY=VALUE` and of `--env`. So do not write lasting secrets
 there, and delete the logs with `ash end --delete-logs` if there may be some.
 
-Runs are counted for each session. A range of lines prints up to 30,000 characters, everything else 8000.
+Runs are counted for each session. A range of lines prints up to 30,000 characters, and so does what `ard`
+or `aed` has printed. Everything else gets 8000.
 `--max-chars` and `ASH_MAX_CHARS` set another limit. If more is left, the last line has the command that goes on.
 
 Errors are found by [ard](https://github.com/aglet-dev/ard), with the rules of `ard read
