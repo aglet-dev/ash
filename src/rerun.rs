@@ -16,7 +16,7 @@ use std::sync::LazyLock;
 use regex::{Captures, Regex};
 
 use crate::chosen::{self, Repeated, Rest};
-use crate::failures::{Failed, Finder, Runner};
+use crate::failures::{Failed, Finder, Runner, is_told_by_script};
 use crate::fold::{self, plural};
 use crate::model::{Error, ErrorCode};
 use crate::output::{Standing, Target};
@@ -670,6 +670,8 @@ impl Log {
             let last = log.failures.last_mut();
             if is_error {
                 let fits = |last: &Failure| match part {
+                    // Each of them stands for a failure of its own.
+                    _ if !last.has_heading && is_told_by_script(&text) => false,
                     Part::Failure => last.has_heading || !last.is_like(&text, &key),
                     Part::Rest => last.has_heading,
                     Part::Other => false,

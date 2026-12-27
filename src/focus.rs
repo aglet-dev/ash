@@ -12,10 +12,11 @@ use ard::digest::recognise::{actions_time, is_next_test, is_record};
 use regex::Regex;
 
 use crate::condense::{Item, condense};
-use crate::failures::{self, Failed, Finder};
+use crate::failures::{self, Failed, Finder, Runner};
 use crate::fold::{self, Body, Chosen, MARK, MAX_LINE_CHARS, SUCCESS_LINES, plural};
 use crate::passing::Tally;
 use crate::results::{Shown as Reasons, Text as Reason};
+use crate::summary;
 use crate::voice::name;
 
 /// Lines shown of the end of a failure whose errors are known.
@@ -55,7 +56,16 @@ static LIBRARY: LazyLock<Regex> = LazyLock::new(|| {
 static FRAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*at \S").expect("the pattern is valid"));
 
+/// Put before an error that `ard` does not know, only while it chooses.
+const ERROR: &str = "error: ";
+/// Widths to try for errors that are too long, as long as there is room.
+const WIDTHS: [usize; 5] = [usize::MAX, 4000, 2000, 1000, 600];
+/// A line of code beside its number, as Jest and Bun show around an error.
+static CODE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*(?:[>→]\s*)?\d+ ?[|│]").expect("the pattern is valid"));
+
 /// Something to print, which stands for some lines.
+#[derive(Clone)]
 struct Row {
     /// The indices of the first and the last line.
     first: usize,
@@ -141,6 +151,9 @@ impl Whole {
         }
 
         let text: String = items.iter().fold(String::new(), |mut text, item| {
+            if self.is_only_known_here(item) {
+                text += ERROR;
+            }
             text += match item.is_about_passed {
                 false => &self.lines[item.first],
                 // It only takes up the place.
@@ -175,17 +188,26 @@ impl Whole {
                 true => self.relevant(candidate, &failed),
                 false => candidate.rows,
             };
-            let mut body = self.lay_out(&items, &rows, reasons, None);
-            let shown = rows.iter().flat_map(|row| row.first..=row.last);
-            let shown: HashSet<usize> = shown.map(|index| self.number(index)).collect();
-            let missing: Vec<Failed> = failed
-                .iter()
-                .filter(|failed| !shown.contains(&failed.line))
-                .cloned()
-                .collect();
-            let names = list(&missing, &shown, reasons, for_names);
-            let chars = length(&names.text) + length(&body.text);
+            let build = |rows: &[Row]| {
+                let body = self.lay_out(&items, rows, reasons, None);
+                let shown = rows.iter().flat_map(|row| row.first..=row.last);
+                let shown: HashSet<usize> = shown.map(|index| self.number(index)).collect();
+                let is_missing = |failed: &&Failed| {
+                    let lines = failed.line..=failed.line + self.lines_of_name(failed);
+                    lines.into_iter().any(|line| !shown.contains(&line))
+                };
+                let missing: Vec<Failed> = failed.iter().filter(is_missing).cloned().collect();
+                let names = list(&missing, &shown, reasons, for_names);
+                let chars = length(&names.text) + length(&body.text);
+                (body, names, chars)
+            };
+            let mut built = build(&rows);
+            let chars = built.2;
             if chars <= max {
+                if text.len() < LONG {
+                    built = self.fill(&items, rows, &failed, built, max, build);
+                }
+                let (mut body, names, _) = built;
                 names.add_to(&mut body);
                 body.failed_tests = failed.len();
                 return body;
@@ -202,6 +224,159 @@ impl Whole {
         names.add_to(&mut body);
         body.failed_tests = failed.len();
         body
+    }
+
+    /// Whether it is an error, but `ard` does not take it for one.
+    fn is_only_known_here(&self, item: &Item) -> bool {
+        self.errors[item.first]
+            && !item.is_about_passed
+            && !fold::is_known_to_ard(&self.lines[item.first])
+    }
+
+    /// How many lines after the one of a failed test have a part of its name, as with
+    /// Mocha and Minitest.
+    fn lines_of_name(&self, failed: &Failed) -> usize {
+        let line = &self.lines[failed.line - self.first];
+        let levels = failed.name.matches(" > ").count();
+        match failed.runner {
+            Runner::Numbered if line.ends_with(" Failure:") || line.ends_with(" Error:") => 1,
+            Runner::Numbered if !line.contains(" > ") => levels,
+            _ => 0,
+        }
+    }
+
+    /// Uses the room that is left for what the failed tests say, one after the other,
+    /// and then for the rest of errors that are too long. `ard` knows neither, unless
+    /// these lines look like errors by themselves.
+    fn fill(
+        &self,
+        items: &[Item],
+        rows: Vec<Row>,
+        failed: &[Failed],
+        built: (Body, Names, usize),
+        max: usize,
+        build: impl Fn(&[Row]) -> (Body, Names, usize),
+    ) -> (Body, Names, usize) {
+        let shown: HashSet<usize> = rows.iter().flat_map(|row| row.first..=row.last).collect();
+        let starts: HashSet<usize> = failed.iter().map(|test| test.line - self.first).collect();
+        let mut details: HashSet<usize> = HashSet::new();
+        let mut blocks: Vec<Vec<Row>> = Vec::new();
+        for test in failed {
+            let lines = self.details(test, &starts);
+            details.extend(&lines);
+            let more = lines.into_iter().filter(|line| !shown.contains(line));
+            let more = more.filter_map(|line| {
+                let item = items.binary_search_by_key(&line, |item| item.first).ok()?;
+                (!items[item].is_about_passed).then(|| self.row(item, &items[item], MAX_LINE_CHARS))
+            });
+            let more: Vec<Row> = more.collect();
+            if !more.is_empty() {
+                blocks.push(more);
+            }
+        }
+        let with = |count: usize| {
+            let more = blocks[..count].iter().flatten().cloned();
+            let mut all: Vec<Row> = rows.iter().cloned().chain(more).collect();
+            all.sort_by_key(|row| row.first);
+            all
+        };
+        let (mut best, mut chosen) = (built, rows.clone());
+        // The first ones that fit
+        let (mut low, mut high) = (0, blocks.len());
+        while low < high {
+            let middle = (low + high).div_ceil(2);
+            let all = with(middle);
+            let next = build(&all);
+            if next.2 <= max {
+                (best, chosen, low) = (next, all, middle);
+            } else {
+                high = middle - 1;
+            }
+        }
+        let is_cut = |row: &Row| {
+            row.is_cut
+                && row.first == row.last
+                && (self.errors[row.first] || details.contains(&row.first))
+                && !CODE.is_match(&self.lines[row.first])
+        };
+        if !chosen.iter().any(is_cut) {
+            return best;
+        }
+        for width in WIDTHS {
+            let widened = chosen.iter().map(|row| match is_cut(row) {
+                true => self.row(row.item, &items[row.item], width),
+                false => row.clone(),
+            });
+            let widened: Vec<Row> = widened.collect();
+            let next = build(&widened);
+            if next.2 <= max {
+                (best, chosen) = (next, widened);
+                break;
+            }
+        }
+        let cut = chosen.iter().find(|row| is_cut(row));
+        best.0.cut_error = cut.map(|row| self.number(row.first));
+        best
+    }
+
+    /// The indices of the lines with what a failed test has to say, and of its name.
+    /// `starts` has those of all failed tests.
+    fn details(&self, test: &Failed, starts: &HashSet<usize>) -> Vec<usize> {
+        static BORDER: LazyLock<Regex> = LazyLock::new(|| {
+            let pattern = r"^\((?:pass|fail|skip|todo)\) |^\s+Start +\d+: |^\S+\.\w+:$";
+            Regex::new(pattern).expect("the pattern is valid")
+        });
+        let start = test.line - self.first;
+        let line = |index: &usize| &self.lines[*index];
+        let is_border = |index: &usize| {
+            let line = line(index);
+            starts.contains(index)
+                || BORDER.is_match(line)
+                || is_next_test(line)
+                || failures::is_named(line)
+                || summary::of(line).is_some() && !line.trim().is_empty()
+        };
+        let mut lines: Vec<usize> = match test.runner {
+            Runner::GoJson => {
+                let of_test = format!("\"Test\":\"{}\",\"Output\":\"", test.name);
+                let is_own = |index: &usize| {
+                    line(index).contains(&of_test)
+                        && !["=== ", "--- "]
+                            .iter()
+                            .any(|start| line(index).contains(&format!("\"Output\":\"{start}")))
+                };
+                (start.saturating_sub(LAST_LINES * DETAILS)..start)
+                    .rev()
+                    .filter(is_own)
+                    .take(DETAILS)
+                    .collect()
+            }
+            Runner::Bun => {
+                let before = (0..start).rev().take(DETAILS);
+                before.take_while(|index| !is_border(index)).collect()
+            }
+            runner => {
+                // Without a heading, only what is indented belongs to it for sure.
+                let is_sure = test.has_details || runner == Runner::Ctest;
+                let of_name = start + self.lines_of_name(test);
+                let after = (start + 1..self.lines.len()).take(DETAILS);
+                after
+                    .take_while(|index| {
+                        *index <= of_name
+                            || !is_border(index)
+                                && (is_sure
+                                    || line(index).is_empty()
+                                    || line(index).starts_with([' ', '\t']))
+                    })
+                    .collect()
+            }
+        };
+        lines.push(start);
+        lines.sort_unstable();
+        while lines.pop_if(|last| line(last).trim().is_empty()).is_some() {}
+        let is_library = |index: &usize| LIBRARY.is_match(line(index));
+        lines.retain(|index| !is_library(index));
+        lines
     }
 
     /// Whether some error tells more than that something has failed. If none
@@ -278,12 +453,21 @@ impl Whole {
                     return;
                 }
                 let is_error = self.errors[items[first].first];
+                let (text, is_cut) = match self.is_only_known_here(&items[first]) {
+                    // Without what was put before it.
+                    true if first == last => {
+                        let row = self.row(first, &items[first], MAX_LINE_CHARS);
+                        (row.text, row.is_cut)
+                    }
+                    true => (text.replacen(ERROR, "", 1), line.is_cut()),
+                    false => (text, line.is_cut()),
+                };
                 candidate.matters.push(is_error || items[first].is_finding);
                 candidate.rows.push(Row {
                     first: items[first].first,
                     last: items[last].last,
                     text,
-                    is_cut: line.is_cut(),
+                    is_cut,
                     item: last,
                 });
             };

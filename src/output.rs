@@ -504,6 +504,9 @@ impl Target {
                 log(&format!(" --max-chars {max}"))
             );
         }
+        if let Some(line) = body.cut_error {
+            text += &format!("Line {line} was cut: {}. ", log(&format!(":{line}")));
+        }
         text += &match body.gap() {
             Some((start, end)) => format!("Full log: {}", log(&format!(":{start}-{end}"))),
             None => format!("Full log: {}", log(" --raw")),

@@ -18,7 +18,7 @@ use ard::digest::recognise::{self, Rank};
 use serde::Deserialize;
 
 use crate::capture::{Part, open_log};
-use crate::failures::Finder;
+use crate::failures::{self, Finder};
 use crate::focus::{self, Whole};
 use crate::results::{Shown as Reasons, Text as ReasonText};
 use crate::secrets::Secrets;
@@ -70,6 +70,8 @@ pub struct Body {
     pub reason_chars: usize,
     /// The first line of which only a part is shown, if a range was asked for.
     pub cut_line: Option<usize>,
+    /// The first error that is shown without its end.
+    pub cut_error: Option<usize>,
     /// Why this is not what it should be, if choosing the lines has failed.
     pub problem: Option<String>,
 }
@@ -374,6 +376,7 @@ fn focused(
         unlisted_chars: 9_999_999,
         reasons_left_out: reasons.count() * 10,
         reason_chars: 9_999_999,
+        cut_error: (kind == Kind::Failure).then_some(99_999_999),
         gaps: vec![(99_999_999, 199_999_999)],
         is_truncated: true,
         ..Body::default()
@@ -547,6 +550,11 @@ fn left_out(chars: usize) -> String {
 
 /// Whether the line has a form that tools use to report an error.
 pub fn is_error(line: &str) -> bool {
+    is_known_to_ard(line) || failures::is_told_by_script(line)
+}
+
+/// Whether `ard` finds the line by itself, when it chooses among them.
+pub fn is_known_to_ard(line: &str) -> bool {
     recognise::judge(line).rank == Rank::Error
 }
 

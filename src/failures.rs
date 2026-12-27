@@ -33,7 +33,11 @@ pub enum Runner {
     Nextest,
     Pytest,
     Unittest,
+    /// The one of Ruby
+    TestUnit,
     Go,
+    /// With `-json`, which prints an object for each line.
+    GoJson,
     Jest,
     Vitest,
     /// Mocha, RSpec, PHPUnit, Playwright, ExUnit and Minitest number failures.
@@ -109,7 +113,14 @@ static FORMS: LazyLock<Vec<Form>> = LazyLock::new(|| {
             Same,
             r"^(?:FAIL|ERROR): (?P<name>\w+ \(\w+(?:\.\w+)+\).*)$",
         ),
+        (
+            TestUnit,
+            Detail,
+            Same,
+            r"^(?:Failure|Error): (?P<name>test\S*(?: \S+)*?\([A-Z][\w:]*\))(?::.*)?$",
+        ),
         (Go, Detail, Other, r"^\s*--- FAIL: (?P<name>\S+) \([\d.]+s\)$"),
+        (GoJson, Result, Other, r#"^\{.*"Action":"fail",.*"Test":"(?P<name>[^"]+)".*\}$"#),
         (Go, Detail, Other, r"^FAIL\t(?P<name>\S+ \[(?:build|setup) failed\])$"),
         (Jest, Detail, Same, r"^\s*● (?P<name>\S.*)$"),
         (Vitest, Detail, Same, r"^\s*FAIL\s+(?:\|[^|]*\| +)?(?P<name>\S+(?: \[[^\]]*\])? > .+)$"),
@@ -163,7 +174,7 @@ static ANY: LazyLock<RegexSet> = LazyLock::new(|| {
 /// Every line with a name has one of these.
 static HINT: LazyLock<Regex> = LazyLock::new(|| {
     regex(
-        r"FAIL|TIMEOUT|ERROR|ABORT|SIG|NO STATUS|[Ff]ail|^---- |^_+ |not ok|● |\d\) |^rspec |issue|\*\*\*|[✕✗✖✘×❌⨯]|^    \S| X ",
+        r"FAIL|TIMEOUT|ERROR|Error: test|ABORT|SIG|NO STATUS|[Ff]ail|^---- |^_+ |not ok|● |\d\) |^rspec |issue|\*\*\*|[✕✗✖✘×❌⨯]|^    \S| X ",
     )
 });
 
@@ -191,6 +202,49 @@ fn regex(pattern: &str) -> Regex {
 pub fn is_named(line: &str) -> bool {
     HINT.is_match(line) && ANY.is_match(line)
 }
+
+/// Whether a script says in this line that something has failed, in one of the forms
+/// that people use for that without any test runner. `ard` knows many more.
+pub fn is_told_by_script(line: &str) -> bool {
+    if !SCRIPT_HINT.is_match(line) || NO_SCRIPT.is_match(line) {
+        return false;
+    }
+    SCRIPT.is_match(line)
+}
+
+static SCRIPT_HINT: LazyLock<Regex> =
+    LazyLock::new(|| regex(r"FAIL|[Ff]ail|KO|NG|失败|失敗|错误|エラー|got|received|timed out|\{"));
+static SCRIPT: LazyLock<RegexSet> = LazyLock::new(|| {
+    RegexSet::new([
+        // `parse_header ... FAIL` and `parse_header: failed`
+        r"^\s*\S.*?(?:\.{2,}|…|\s-|:|=)\s*(?:FAIL|FAILED|KO|NG|failed)[.!]?$",
+        // `[FAIL] parse_header`
+        r"^\s*[\[(<](?:FAIL|FAILED|KO|NG|fail|failed)[\])>]:?\s*\S",
+        // `Failed: parse_header`, but no number
+        r"^\s*(?:FAIL|FAILED|[Ff]ail|[Ff]ailed|KO|NG)(?::|\s+-)\s+[^\s\d\[({-]",
+        r"^\s*(?:KO|NG)\s+[^\s\d]\S*$",
+        // `Test parse_header failed!` and `parse_header failed`
+        r"^\s*(?:[Tt]est|[Cc]ase|[Ss]tep|[Cc]heck)\b.*\s(?:failed|FAILED)[.!]?$",
+        r"^\s*[^\s\d]\S*\s(?:failed|FAILED)[.!]?$",
+        // The same in Chinese and Japanese
+        r"^\s*[\[【]?(?:测试|テスト)?(?:失败|失敗|错误|エラー)[\]】]?\s*[:：]?\s*[^\s\d:：，。]",
+        r"^\s*[^\s\d].*(?:失败|失敗)(?:了|しました)?[。.!！]?$",
+        // What an assertion says
+        r"(?i)\bexpected:? .+ (?:got|received)\b:? ?\S",
+        r"^\s*\S.* timed out after \d",
+        // Go with `-json`
+        r#"^\{.*"Action":"output",.*"OutputType":"error"\}$"#,
+    ])
+    .expect("the patterns are valid")
+});
+/// Counts of zero, what went as it should, and the results of `unittest`, whose
+/// reasons come later under the same names.
+static NO_SCRIPT: LazyLock<Regex> = LazyLock::new(|| {
+    regex(concat!(
+        r"(?i)\bas expected\b|\b0\s*\S{0,3}(?:失败|失敗)|没有.*失败|\b(?:0|no|none|not|never) (?:\w+ )?failed\b",
+        r"|\bfailed:\s*(?:none|no|false|null|nil)\b|\bxfail|^\w+ \([\w.]+\)(?: \[.*\]| \(.*\))? \.\.\. ",
+    ))
+});
 
 struct Found {
     runner: Runner,
