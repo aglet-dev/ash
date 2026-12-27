@@ -23,7 +23,7 @@ pub use sys::{
     Group, STOP_ALL, STOP_SIGNALS, STOP_SOME, Waiter, adopt_orphans, boot, detach_from_terminal,
     end_group, end_groups, has_mark, is_hung_up, is_named_pipe, is_plain_script, is_running,
     is_same_file, keep_streams_private, kill, marked, members, null_device, own_program,
-    own_streams, pipe, private_file, signal, signal_name, stderr_as_stdin, stop_watching,
+    own_streams, pipe, private_file, signal, signal_name, stderr_as_stdin, stop_watching, to_end,
     was_broken_pipe, watch_signals,
 };
 
@@ -49,6 +49,11 @@ impl Identity {
 /// The variable by which `ash` finds the processes of a command that have left
 /// its process group, such as a daemon. Whatever a command starts has it too.
 pub const MARK: &str = "ASH_RUN";
+
+/// Beside the mark. A process that has this one but no mark was started with
+/// `env -u ASH_RUN`: it is meant to go on whatever becomes of the command. One that
+/// has neither has lost all of its variables, which says nothing.
+pub const WITNESS: &str = "ASH_STARTED";
 
 /// What of a folder does not change if it gets another name.
 pub fn mark_of(folder: FileId, run: u64) -> String {

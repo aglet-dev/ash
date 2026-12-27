@@ -628,7 +628,7 @@ fn what_an_end_has_left_over_is_cleaned_up() {
 fn a_process_with_a_used_number_is_left_alone() {
     let workspace = Workspace::new();
     // Nor does it have the mark of the run.
-    let shell = "env -u ASH_RUN aid hold pids 60000 > hold.log 2>&1 &";
+    let shell = "env -i PATH=\"$PATH\" aid hold pids 60000 > hold.log 2>&1 &";
     workspace.run(&["run", "--shell", shell]);
     let processes = workspace.noted("pids", 1);
     let record = workspace.session().join("runs").join("1.json");

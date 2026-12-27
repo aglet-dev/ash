@@ -677,7 +677,10 @@ impl Run<'_> {
         env.extend(of_place.map(|(name, value)| (name.clone(), value.0.clone())));
         let given = command.env.iter();
         env.extend(given.map(|(name, value)| (name.clone(), value.0.clone())));
-        env.extend(mark.map(|mark| (process::MARK.to_owned(), mark.into())));
+        for mark in mark {
+            env.push((process::MARK.to_owned(), mark.into()));
+            env.push((process::WITNESS.to_owned(), "1".into()));
+        }
         let launch = |program: &Path, name: &OsStr, args: Args| -> io::Result<Launch> {
             Ok(Launch {
                 program: program.to_owned(),
@@ -875,7 +878,7 @@ impl Run<'_> {
         if self.stop.is_some() {
             return;
         }
-        for group in &self.groups {
+        for group in &mut self.groups {
             group.stop(Force::Ask);
         }
         self.stop = Some(Stopping {
@@ -902,7 +905,7 @@ impl Run<'_> {
                 Some(stop) if stop.is_killed => return false,
                 Some(stop) => {
                     stop.is_killed = true;
-                    for group in &self.groups {
+                    for group in &mut self.groups {
                         group.stop(Force::Kill);
                     }
                 }
@@ -966,7 +969,7 @@ impl Run<'_> {
                 if !ends_soon(group)
                     && let Some(leader) = group.identity()
                 {
-                    let members = process::members(leader.pid);
+                    let members = process::to_end(leader.pid);
                     if !members.is_empty() {
                         self.left.push(Left {
                             group: leader.pid,
@@ -989,10 +992,23 @@ impl Run<'_> {
                     self.groups.iter_mut().for_each(Group::reap);
                     is_reaped = true;
                 }
-                if !self.groups.iter().any(Group::is_alive) {
+                if !self.groups.iter().any(Group::has_to_end) {
                     let gone_at = *all_gone_at.get_or_insert_with(Instant::now);
-                    if !self.is_output_open || gone_at.elapsed() > DRAIN {
+                    if !self.is_output_open {
                         break;
+                    }
+                    if gone_at.elapsed() > DRAIN {
+                        if !self.groups.iter().any(Group::is_alive) {
+                            break;
+                        }
+                        // Only the output tells what is in the background, whatever
+                        // wish it was started with.
+                        let is_killed = self.stop.as_ref().is_some_and(|stop| stop.is_killed);
+                        let force = if is_killed { Force::Kill } else { Force::Ask };
+                        for group in &mut self.groups {
+                            group.stop_all(force);
+                        }
+                        all_gone_at = None;
                     }
                 }
             }
