@@ -18,7 +18,7 @@ use crate::client::{Connection, Remote, Takes};
 use crate::cmdline::{Kind, Problem, Script};
 use crate::config::{Config, DEFAULT_READY_WAIT, Overrides};
 use crate::env_file;
-use crate::errors::{self, Found};
+use crate::errors::{self, Errors, FailedTest, Found};
 use crate::fold;
 use crate::http::Url;
 use crate::jobs::{self, Run};
@@ -210,6 +210,8 @@ struct RunValue {
     errors: Vec<Found>,
     /// How many more there are.
     more_errors: usize,
+    /// All of them, also those that `errors` has no room for.
+    failed_tests: Vec<FailedTest>,
     /// Why tests of Gradle and Maven have failed, if only a result file says it.
     reasons: Vec<ReasonValue>,
     status: Status,
@@ -864,13 +866,25 @@ fn run_value(target: &Target, place: &Place, mode: Mode) -> RunValue {
     let mut notes = target.notes();
     // To look through a long log takes time, and here nothing has failed.
     let size = target.log.metadata().map_or(0, |log| log.len());
-    let (errors, more_errors) = if target.outcome.is_ok() && size > MAX_LOOKED_THROUGH {
+    let Errors {
+        first: errors,
+        more: more_errors,
+        mut failed_tests,
+    } = if target.outcome.is_ok() && size > MAX_LOOKED_THROUGH {
         notes.push("the log is long, so nobody has looked for errors in it".to_owned());
         Default::default()
     } else {
         errors::find(&target.log, place.dir.as_path()).unwrap_or_default()
     };
-    let reasons = results::load(&target.log).into_iter().take(MAX_REASONS);
+    let reasons = results::load(&target.log);
+    let unnamed = reasons.iter().filter(|reason| reason.line == 0);
+    failed_tests.extend(unnamed.map(|reason| FailedTest {
+        name: reason.test.clone(),
+        file: None,
+        line: None,
+        log_line: None,
+    }));
+    let reasons = reasons.into_iter().take(MAX_REASONS);
     let reasons = reasons.map(|reason| ReasonValue {
         text: reason.lines().join("\n"),
         test: reason.test,
@@ -880,6 +894,7 @@ fn run_value(target: &Target, place: &Place, mode: Mode) -> RunValue {
         errors,
         reasons: reasons.collect(),
         more_errors,
+        failed_tests,
         code: target.outcome.exit_code.filter(|_| !is_open),
         stdout,
         stderr,

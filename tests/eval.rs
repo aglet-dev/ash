@@ -835,3 +835,32 @@ return [first, after.stdout, (await ash.status('slow')).status];
     let jobs = workspace.noted("pids", 2);
     assert!(jobs.iter().all(common::is_running));
 }
+
+/// Criterion 81: the list has every test, also if `errors` ends long before.
+#[test]
+fn every_failed_test_is_in_the_result() {
+    let workspace = Workspace::new();
+    std::fs::create_dir(workspace.path("src")).unwrap();
+    workspace.put("src/lib.rs", "");
+    let mut log = String::new();
+    for n in 0..70 {
+        // Each has several lines that look like errors.
+        log += &format!(
+            "---- tests::t{n} stdout ----\nthread 'tests::t{n}' panicked at src/lib.rs:{}:9:\n\
+             error: a\nerror: b\n\n",
+            n + 10
+        );
+    }
+    workspace.put(
+        "log",
+        log + "\nfailures:\n    tests::t0\n\ntest result: FAILED.\n",
+    );
+    let code = "
+const { errors, moreErrors, failedTests } = await ash.run('cat log && aid fail 1');
+const good = await ash.run(['aid', 'out', 'fine']);
+return [errors.length, moreErrors > 0, failedTests.length, failedTests[69], good.failedTests];
+";
+    let last = json!({ "name": "tests::t69", "file": "src/lib.rs", "line": 79, "logLine": 346 });
+    let expected = json!([50, true, 70, last, []]);
+    assert_eq!(returned(&script(&workspace, &[], code)), expected);
+}
