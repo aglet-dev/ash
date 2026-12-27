@@ -27,6 +27,9 @@ pub struct Item {
     pub last: usize,
     /// Tests that have passed, if it stands for some.
     pub passed: usize,
+    /// Whether it only tells of tests that have passed, so that a number can stand
+    /// for it.
+    pub is_about_passed: bool,
     /// Shown after the line, for those that are like it.
     pub alike: Option<Alike>,
     /// Whether it belongs to a finding that is no warning.
@@ -61,6 +64,7 @@ pub fn condense(lines: &[String]) -> Vec<Item> {
             first: index,
             last: index + length - 1,
             passed,
+            is_about_passed: passed > 0,
             alike: alike.marks.remove(&index),
             is_finding: alike.findings[index],
         });
@@ -88,6 +92,10 @@ static PASSED: LazyLock<Regex> = LazyLock::new(|| {
     ))
 });
 
+/// Vitest has a line for each file, with the number of its tests.
+static FILE_OF_TESTS: LazyLock<Regex> =
+    LazyLock::new(|| regex(r"^\s*✓ .*\S \((?P<count>\d+) tests?\)(?: \d+m?s)?$"));
+
 /// What stands between them and says nothing by itself.
 static AROUND: LazyLock<Regex> = LazyLock::new(|| {
     regex(concat!(
@@ -109,7 +117,10 @@ fn passed_tests(lines: &[String]) -> (usize, usize) {
     for (index, line) in lines.iter().enumerate() {
         if PASSED.is_match(line) {
             length = index + 1;
-            passed += 1;
+            passed += FILE_OF_TESTS.captures(line).map_or(1, |found| {
+                let count = found["count"].parse();
+                count.unwrap_or(1)
+            });
         } else if passed == 0 && !is_start || !AROUND.is_match(line) {
             break;
         }
@@ -368,6 +379,11 @@ mod tests {
             (
                 "  ✓ a (1 ms)\n  ✓ b\n  ✓ c\n  ✓ d\n  ✕ e\n",
                 "(4 passed, 1-4)\n  ✕ e\n",
+            ),
+            (
+                " ✓ a.test.js (7 tests) 3ms\n ✓ b.test.js (1 test) 13ms\n ✓ c.test.js (2 tests)\n \
+                 ✓ d.test.js (30 tests) 1ms\n",
+                "(40 passed, 1-4)\n",
             ),
             // Not every line with `ok` is a test.
             (

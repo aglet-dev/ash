@@ -46,6 +46,7 @@ pub mod jobs;
 pub mod model;
 #[doc(hidden)]
 pub mod output;
+mod passing;
 #[doc(hidden)]
 pub mod process;
 #[doc(hidden)]

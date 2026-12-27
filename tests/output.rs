@@ -299,8 +299,78 @@ fn tests_that_have_passed_are_counted() {
         .collect();
     let file = workspace.put("log", passed + "\ntest result: ok. 200 passed\n");
     let output = workspace.aid(&["print", &file, "0"]);
-    let expected = "[ash: lines 1-200 left out, 200 passed tests]\n\ntest result: ok. 200 passed\n";
-    assert!(output.out.contains(expected), "{}", output.out);
+    let expected = "\ntest result: ok. 200 passed\n[ash: 200 tests passed; their output in lines \
+                    1-201 is left out]\n[ash] Full log: ash log 2:1-201\n";
+    assert!(output.out.ends_with(expected), "{}", output.out);
+}
+
+/// What `cargo test` prints for a package with so many programs with tests.
+fn cargo_passes(programs: usize) -> String {
+    let program = |n: usize| {
+        let tests = (0..20).map(|test| format!("test reads_{n}_{test} ... ok\n"));
+        format!(
+            "     Running tests/t{n}.rs (target/debug/deps/t{n}-7f3a)\n\nrunning 21 tests\n{}\
+             test slow_{n} ... ignored, takes long\n\n\
+             test result: ok. 20 passed; 0 failed; 1 ignored; 0 measured; 2 filtered out; \
+             finished in 0.01s\n\n",
+            tests.collect::<String>()
+        )
+    };
+    (0..programs).map(program).collect()
+}
+
+const WARNING: &str = "warning: unused variable: `x`\n --> src/a.rs:3:5\n  |\n3 |     let x = 1;\n  \
+                       |         ^ help: prefix it with an underscore\n\n";
+
+/// Criterion 80
+#[test]
+fn one_line_stands_for_all_tests_if_they_have_passed() {
+    let workspace = Workspace::new();
+    let below = |log: &str, code: &str| {
+        let file = workspace.put("log", log);
+        let output = workspace.run(&["run", "--full", "--", "aid", "print", &file, code]);
+        assert_eq!(output.exit.to_string(), code);
+        output.out.split_once('\n').unwrap().1.to_owned()
+    };
+    // What is no test stays: a warning, tests that were ignored, and other output.
+    let log = format!("{WARNING}{}Uploaded the report\n", cargo_passes(12));
+    assert!(length(&log) > 8000);
+    let ignored: String = (0..12)
+        .map(|n| format!("test slow_{n} ... ignored, takes long\n"))
+        .collect();
+    let shown = below(&log, "0");
+    let warning = WARNING.trim_end();
+    let expected = format!(
+        "{warning}\n{ignored}Uploaded the report\n[ash: 240 tests passed in 12 test programs, 12 \
+         ignored, 24 filtered out; their output in lines 6-330 is left out]\n[ash] Full log: "
+    );
+    assert!(shown.starts_with(&expected), "{shown}");
+
+    // What does not fit is cut as before, and all tests still count.
+    let steps: String = (0..900).map(|n| format!("step {n} is done\n")).collect();
+    let shown = below(&(steps + &log), "0");
+    assert!(shown.starts_with("[ash: lines 1-"), "{shown}");
+    assert!(
+        shown.contains("240 tests passed in 12 test programs"),
+        "{shown}"
+    );
+    assert!(shown.contains(&ignored) && length(&shown) < 1500, "{shown}");
+
+    // With a failure, whether the exit code tells it or not, nothing says that
+    // tests have passed as a whole.
+    for (more, code) in [
+        ("", "1"),
+        ("test bad ... FAILED\n", "0"),
+        ("test result: FAILED. 3 passed; 1 failed\n", "0"),
+    ] {
+        let shown = below(&(log.clone() + more), code);
+        assert!(!shown.contains("tests passed in"), "{more}: {shown}");
+    }
+
+    // A short one is shown as it is.
+    let log = cargo_passes(2);
+    assert!(length(&log) < 2000);
+    assert_eq!(below(&log, "0"), log);
 }
 
 /// Criterion 52: what `ash` prints without its header is never longer than what

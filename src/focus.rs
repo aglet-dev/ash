@@ -14,6 +14,7 @@ use regex::Regex;
 use crate::condense::{Item, condense};
 use crate::failures::{self, Failed, Finder};
 use crate::fold::{self, Body, Chosen, MARK, MAX_LINE_CHARS, SUCCESS_LINES, plural};
+use crate::passing::Tally;
 use crate::results::{Shown as Reasons, Text as Reason};
 use crate::voice::name;
 
@@ -82,23 +83,37 @@ impl Whole {
     }
 
     /// The last lines of a success, or all if they fit once those that say the
-    /// same are put together.
+    /// same are put together. One line stands for all tests, if they have passed.
     pub fn of_success(&self, max: usize) -> Body {
-        let items = condense(&self.lines);
-        let none = Reasons::default();
-        let body = self.lay_out(&items, &self.rows(&items, max), &none);
-        if length(&body.text) <= max {
-            return body;
-        }
-        self.lay_out_ends(&items, max, 0, SUCCESS_LINES)
+        let mut items = condense(&self.lines);
+        let all = |items: &[Item], tally: Option<&str>| {
+            let body = self.lay_out(items, &self.rows(items, max), &Reasons::default(), tally);
+            (length(&body.text) <= max).then_some(body)
+        };
+        let whole = all(&items, None);
+        let tally = Tally::take(&self.lines, &mut items);
+        let tally = tally.map(|tally| tally.text(self.first));
+        // What is too long is not shown for having fewer lines around the tests.
+        let body = match &tally {
+            Some(_) => whole.and_then(|_| all(&items, tally.as_deref())),
+            None => whole,
+        };
+        body.unwrap_or_else(|| self.lay_out_ends(&items, max, 0, SUCCESS_LINES, tally.as_deref()))
     }
 
     /// The lines at both ends, or not even a mark if there is no room for it.
-    fn lay_out_ends(&self, items: &[Item], max: usize, head: usize, max_tail: usize) -> Body {
-        let mut room = max;
+    fn lay_out_ends(
+        &self,
+        items: &[Item],
+        max: usize,
+        head: usize,
+        max_tail: usize,
+        tally: Option<&str>,
+    ) -> Body {
+        let mut room = max.saturating_sub(tally.map_or(0, length));
         for _ in 0..TRIES {
             let ends = self.ends(items, room, head, max_tail);
-            let body = self.lay_out(items, &ends, &Reasons::default());
+            let body = self.lay_out(items, &ends, &Reasons::default(), tally);
             let chars = length(&body.text);
             if chars <= max {
                 return body;
@@ -106,7 +121,7 @@ impl Whole {
             // There can be more than one mark.
             room = room.saturating_sub(chars - max);
         }
-        let mut body = self.lay_out(items, &[], &Reasons::default());
+        let mut body = self.lay_out(items, &[], &Reasons::default(), None);
         body.text.clear();
         body
     }
@@ -122,14 +137,14 @@ impl Whole {
         let is_clear = self.says_why(&items) || !failed.is_empty();
         if self.total_errors() == 0 && !is_clear {
             let head = max.saturating_sub(MARK) / 5;
-            return self.lay_out_ends(&items, max, head, usize::MAX);
+            return self.lay_out_ends(&items, max, head, usize::MAX, None);
         }
 
         let text: String = items.iter().fold(String::new(), |mut text, item| {
-            text += match item.passed {
-                0 => &self.lines[item.first],
+            text += match item.is_about_passed {
+                false => &self.lines[item.first],
                 // It only takes up the place.
-                _ => "",
+                true => "",
             };
             text.push('\n');
             text
@@ -160,7 +175,7 @@ impl Whole {
                 true => self.relevant(candidate, &failed),
                 false => candidate.rows,
             };
-            let mut body = self.lay_out(&items, &rows, reasons);
+            let mut body = self.lay_out(&items, &rows, reasons, None);
             let shown = rows.iter().flat_map(|row| row.first..=row.last);
             let shown: HashSet<usize> = shown.map(|index| self.number(index)).collect();
             let missing: Vec<Failed> = failed
@@ -183,7 +198,7 @@ impl Whole {
         // Nothing but names, or the end.
         let names = list(&failed, &HashSet::new(), reasons, max);
         let left = max - length(&names.text);
-        let mut body = self.lay_out_ends(&items, left, 0, LAST_LINES);
+        let mut body = self.lay_out_ends(&items, left, 0, LAST_LINES, None);
         names.add_to(&mut body);
         body.failed_tests = failed.len();
         body
@@ -200,7 +215,7 @@ impl Whole {
     /// Every item as it is.
     fn rows(&self, items: &[Item], width: usize) -> Vec<Row> {
         let lines = items.iter().enumerate();
-        let lines = lines.filter(|(_, item)| item.passed == 0);
+        let lines = lines.filter(|(_, item)| !item.is_about_passed);
         lines.map(|(item, of)| self.row(item, of, width)).collect()
     }
 
@@ -227,7 +242,7 @@ impl Whole {
             length(&row.text) + alike.map_or(0, |alike| length(&alike.mark) + 1)
         };
         let lines = items.iter().enumerate();
-        let mut lines = lines.filter(|(_, item)| item.passed == 0);
+        let mut lines = lines.filter(|(_, item)| !item.is_about_passed);
         let (mut start, mut end, mut used) = (Vec::new(), Vec::new(), 0);
         let mut next = lines.next().map(|(item, of)| self.row(item, of, width));
         while let Some(row) = next.take_if(|row| used + cost(row) <= head) {
@@ -259,7 +274,7 @@ impl Whole {
             // Equal lines of the log can have others between them that are gone.
             let is_together = items[last].last - items[first].first == last - first;
             let mut add = |first: usize, last: usize, text: String| {
-                if items[first].passed > 0 {
+                if items[first].is_about_passed {
                     return;
                 }
                 let is_error = self.errors[items[first].first];
@@ -362,7 +377,7 @@ impl Whole {
 
     /// One before each row, and one behind the last.
     fn gaps(&self, items: &[Item], rows: &[Row], named: &[bool]) -> Vec<Gap> {
-        let passed = items.iter().filter(|item| item.passed > 0);
+        let passed = items.iter().filter(|item| item.is_about_passed);
         let passed: BTreeMap<usize, &Item> = passed.map(|item| (item.first, item)).collect();
         let ends = rows.iter().map(|row| row.first).chain([self.lines.len()]);
         let starts = [0].into_iter().chain(rows.iter().map(|row| row.last + 1));
@@ -455,8 +470,15 @@ impl Whole {
         gaps
     }
 
-    /// Prints the rows, with a mark for what is left out between them.
-    fn lay_out(&self, items: &[Item], rows: &[Row], reasons: &Reasons) -> Body {
+    /// Prints the rows, with a mark for what is left out between them. `tally` stands
+    /// below them for all tests that have passed, which then need no marks.
+    fn lay_out(
+        &self,
+        items: &[Item],
+        rows: &[Row],
+        reasons: &Reasons,
+        tally: Option<&str>,
+    ) -> Body {
         let mut body = Body {
             total_lines: self.number(self.lines.len()) - 1,
             error_lines: self.total_errors(),
@@ -474,7 +496,15 @@ impl Whole {
             body.push_mark((1, self.first - 1), 0, 0);
             body.gaps.push((1, self.first - 1));
         }
-        let gaps = self.gaps(items, rows, &named);
+        let mut gaps = self.gaps(items, rows, &named);
+        if tally.is_some() {
+            for gap in &mut gaps {
+                gap.passed = 0;
+                if gap.is_passed && gap.kind != GapKind::Empty {
+                    gap.kind = GapKind::Counted;
+                }
+            }
+        }
         let is_marked = |gap: &&Gap| !matches!(gap.kind, GapKind::Empty | GapKind::Short);
         body.is_nearly_whole = gaps.iter().filter(is_marked).all(|gap| gap.is_harmless);
         // The reason of the last test, until everything of it is printed.
@@ -517,6 +547,7 @@ impl Whole {
                 body.text.push('\n');
             }
         }
+        body.text += tally.unwrap_or_default();
         let lines = shown.iter().zip(&named).zip(&self.errors);
         let is_shown = |((shown, named), is_error): &((&bool, &bool), &bool)| {
             **is_error && (**shown || **named)
