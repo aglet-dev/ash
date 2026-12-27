@@ -273,6 +273,137 @@ fn every_failed_test_is_named() {
     assert!(result["failed_tests_unlisted"].as_u64().unwrap() > 0);
 }
 
+/// Criterion 89: what these tools have printed names each test and says why, but not in
+/// lines that look like errors, or before the name.
+#[test]
+fn every_failed_test_says_why() {
+    let workspace = Workspace::new();
+    for (tool, tests) in [
+        ("go", &["TestTfail0", "TestTfail1", "TestTfailSub/a_b"][..]),
+        (
+            "testunit",
+            &["test_tfail_0", "test_tfail_1", "test_tfail_err"],
+        ),
+        ("bun", &["tfail 0 now", "tfail 1 now"]),
+        ("ctest", &["tfail_0", "tfail_1"]),
+        ("node", &["tfail 0 now", "tfail 1 now", "tfail inner"]),
+        (
+            "jest",
+            &["tfail 0 now", "tfail 1 now", "tfail in group", "tfail obj"],
+        ),
+    ] {
+        let file = format!(
+            "{}/tests/logs/details-{tool}.txt",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let log = std::fs::read_to_string(file).unwrap();
+        let other = (100..200).map(|n| format!("one more line that says nothing, number {n}\n"));
+        let other: String = other.collect();
+        let file = workspace.put("log", other.clone() + &log + &other);
+        let output = workspace.run(&["run", "--full", "--", "aid", "print", &file, "1"]);
+        assert!(output.out.contains("left out]"), "{tool}: {}", output.out);
+        for test in tests {
+            assert!(output.out.contains(test), "{tool}, {test}: {}", output.out);
+        }
+        let reasons = log.split(|c: char| !c.is_alphanumeric() && c != '_');
+        for reason in reasons.filter(|word| word.starts_with("why_")) {
+            assert!(
+                output.out.contains(reason),
+                "{tool}, {reason}: {}",
+                output.out
+            );
+        }
+        assert!(length(&output.out) <= 8000, "{tool}");
+    }
+}
+
+/// Criterion 89: forms of scripts without any test runner, in the middle of a log.
+#[test]
+fn failures_in_the_words_of_a_script_are_found() {
+    let workspace = Workspace::new();
+    let lines = [
+        "case_a ... FAIL",
+        "[FAIL] case_b",
+        "KO case_c",
+        "case_d .......... NG",
+        "case_e failed",
+        "Test case_f failed!",
+        "Failed: case_g",
+        "case_h: expected 1 but got 2",
+        "case_i timed out after 5s",
+        "case_j - failed",
+        "失败: case_k",
+        "テスト失敗 case_l",
+    ];
+    let line = |number: usize| format!("this one is fine and says so, as does {number}\n");
+    let other: String = (100..120).map(line).collect();
+    let log: String = lines
+        .iter()
+        .map(|line| format!("{other}{line}\n"))
+        .collect();
+    let file = workspace.put("log", log.clone() + &other);
+    let output = workspace.aid(&["print", &file, "1"]);
+    for line in lines {
+        assert!(
+            output.out.contains(&format!("{line}\n")),
+            "{line}: {}",
+            output.out
+        );
+    }
+    assert!(
+        output.out.contains("12 error lines recognised, all shown"),
+        "{}",
+        output.out
+    );
+    // Each counts for itself when it fails again.
+    let file = workspace.put(
+        "log",
+        log.replace("case_e failed", "case_m failed") + &other,
+    );
+    let output = workspace.aid(&["print", &file, "1"]);
+    assert!(
+        output.out.contains(": 1 new, 11 unchanged, 1 not seen "),
+        "{}",
+        output.out
+    );
+
+    // Nothing has failed here.
+    let fine = "0 failed\nfailed: 0\n12 passed, 0 failed\nfailed: none\nall as expected, we got it\n\
+                0 个失败\n失败: 0\ntest_a (t.T.test_a) ... ok\nno test failed\n";
+    let file = workspace.put("log", other.repeat(12) + fine + &other);
+    let output = workspace.aid(&["print", &file, "1"]);
+    assert!(
+        output.out.contains("No error line recognised"),
+        "{}",
+        output.out
+    );
+}
+
+/// Criterion 90: the end of a long error often has the value that matters.
+#[test]
+fn a_long_error_is_whole_if_there_is_room() {
+    let workspace = Workspace::new();
+    let other = "one more line that says nothing\n".repeat(80);
+    let error = |chars: usize| format!("AssertionError: {} != the end\n", "x".repeat(chars));
+    let shown = |log: &str| {
+        let file = workspace.put("log", log);
+        workspace
+            .run(&["run", "--full", "--", "aid", "print", &file, "1"])
+            .out
+    };
+    let out = shown(&format!("{other}{}{other}", error(3000)));
+    assert!(
+        out.contains(" != the end\n") && !out.contains(" was cut: "),
+        "{out}"
+    );
+    // There is no room for that, but it says where the rest is.
+    let out = shown(&format!("{other}{}{other}", error(20_000)));
+    assert!(length(&out) <= 8000, "{}", length(&out));
+    assert!(out.contains("Line 81 was cut: ash log 2:81. "), "{out}");
+    let whole = workspace.run(&["log", "2:81"]).out;
+    assert!(whole.contains(&error(20_000)));
+}
+
 /// Criterion 51
 #[test]
 fn tests_that_have_passed_are_counted() {

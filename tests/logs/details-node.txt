@@ -1,0 +1,56 @@
+..XXXX
+
+Failed tests:
+
+✖ tfail 0 now (1.460604ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  
+  'x' !== 'why_0'
+  
+      at TestContext.<anonymous> (file:///work/node/t.test.mjs:2:71)
+      at Test.runInAsyncScope (node:async_hooks:214:14)
+      at Test.run (node:internal/test_runner/test:1047:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:744:18)
+      at Test.postRun (node:internal/test_runner/test:1173:19)
+      at Test.run (node:internal/test_runner/test:1101:12)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:744:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 'x',
+    expected: 'why_0',
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+✖ tfail 1 now (0.177042ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  
+  'x' !== 'why_1'
+  
+      at TestContext.<anonymous> (file:///work/node/t.test.mjs:3:31)
+      at Test.runInAsyncScope (node:async_hooks:214:14)
+      at Test.run (node:internal/test_runner/test:1047:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:744:18)
+      at Test.postRun (node:internal/test_runner/test:1173:19)
+      at Test.run (node:internal/test_runner/test:1101:12)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:744:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 'x',
+    expected: 'why_1',
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+✖ tfail inner (0.102364ms)
+  Error: why_inner
+      at TestContext.<anonymous> (file:///work/node/t.test.mjs:4:63)
+      at Test.runInAsyncScope (node:async_hooks:214:14)
+      at Test.run (node:internal/test_runner/test:1047:25)
+      at Test.start (node:internal/test_runner/test:944:17)
+      at TestContext.test (node:internal/test_runner/test:373:20)
+      at TestContext.<anonymous> (file:///work/node/t.test.mjs:4:33)
+      at Test.runInAsyncScope (node:async_hooks:214:14)
+      at Test.run (node:internal/test_runner/test:1047:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:744:18)
+      at Test.postRun (node:internal/test_runner/test:1173:19)
+✖ outer (1.49239ms)
+  '1 subtest failed'

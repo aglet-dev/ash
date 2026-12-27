@@ -51,6 +51,8 @@ const MAX_SUMMARIES: usize = 10;
 /// Characters shown of a line of a new failure, and of the line that stands for
 /// a known one.
 const MAX_LINE: usize = 300;
+/// Up to so many characters, the lines of new failures are shown whole.
+const MAX_NEW: usize = 4000;
 const MAX_NAME: usize = 120;
 
 /// Finds out for each target what has changed. Without that, its output is
@@ -397,8 +399,19 @@ fn compare(old: &Log, new: &Log, before: u64) -> String {
     );
     if !changed.is_empty() {
         text += "new:\n";
+        // What is new may stand at the end of a long line.
+        let chars: usize = changed
+            .iter()
+            .flatten()
+            .map(|line| line.chars().count())
+            .sum();
+        let width = if chars <= MAX_NEW {
+            usize::MAX
+        } else {
+            MAX_LINE
+        };
         for line in changed.iter().flatten() {
-            text += &fold::cut(line, MAX_LINE);
+            text += &fold::cut(line, width);
             text.push('\n');
         }
     }

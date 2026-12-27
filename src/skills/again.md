@@ -11,24 +11,30 @@ ash again 12               # the run with this number, in its one directory
 ash again 12 --full        # show the whole output, not only what has changed
 ```
 
-- Without a number, runs of `ard` and `aed` do not count, so it is what comes after a change:
-  `aed apply FILE <<'AED' && ash again`. The test only runs if the change went well.
-- Of a command line with `aed` and something else, the steps with `aed` are left out, so that no
-  change is made twice: after `aed undo && cargo test`, it runs `cargo test`. If it is not
-  clear what is left, as after `||` or in a loop, nothing runs. With a number, the run is repeated as
-  it was, also with its change.
+- Without a number, it is what comes after a change: `aed apply FILE <<'AED' && ash again`. The test
+  only runs if the change went well.
+- What counts is the latest build, test, check or linter, whatever else has run since: a tool such as
+  `cargo test`, `tsc` or `make`, or a script or task with such a word in its name, such as
+  `./run-tests.sh` or `npm run lint:css`. Any other script counts if its output ends as that of a
+  test runner, or once it has run twice, such as with `ash again 12`.
+- If there is none, nothing runs, and the message has the latest runs with their numbers.
+- Steps that change something are left out, so that nothing happens twice: after `aed undo && cargo
+  test && git push`, it runs `cargo test`. If it is not clear what is left, as after `||` or in a
+  loop, nothing runs. With a number, the run is repeated as it was, with everything in it.
+- It only looks at what was called from the same Git worktree or Jujutsu workspace, wherever that
+  ran. Other agents may use the same session in another one.
 - The command, the directory and the limits are those of that run. `--timeout`, `--detach-after`
   and the other options below replace one of them, or say what to show.
 - Variables are those that the session or the name has now. If the name stands for another
   directory by now, nothing runs, and the message has a command that names the directory.
   Files with variables are read again.
-- A job of `ash start` starts in the background again, under the same name and with the same
+- `ash again srv`: a job of `ash start` starts in the background again, under the same name and with the same
   condition for when it is ready. If it still runs, use `ash restart`.
 - What it has read with `--stdin` is not kept, so give that again.
 - After `ash end`, name the run by its number.
 
-`ash` cannot know whether a command may run twice. A test may, but look at the command first if
-it sends, deletes, publishes or migrates something. `ash status` lists the latest ones.
+With a number, `ash` does not know whether a command may run twice. Look at it first if it sends,
+deletes, publishes or migrates something. `ash status` lists the latest ones.
 
 ## When it fails again
 
