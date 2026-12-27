@@ -1,0 +1,75 @@
+FAIL ./a.test.js
+  ● tfail 0 now
+
+    expect(received).toBe(expected) // Object.is equality
+
+    Expected: "why_0"
+    Received: "x"
+
+    > 1 | test('ok 0',()=>{});test('ok 1',()=>{});test('tfail 0 now',()=>{ expect('x').toBe('why_0') });
+        |                                                                              ^
+      2 | test('tfail 1 now',()=>{ expect('x').toBe('why_1') });
+      3 | describe('group a',()=>{ test('tfail in group',()=>{ throw new Error('why_group') }); test('tfail obj',()=>{ expect({a:1,b:[1,2,{c:3}]}).toEqual({a:1,b:[1,2,{c:'why_obj'}]}) }) })
+      4 |
+
+      at Object.toBe (a.test.js:1:78)
+
+  ● tfail 1 now
+
+    expect(received).toBe(expected) // Object.is equality
+
+    Expected: "why_1"
+    Received: "x"
+
+      1 | test('ok 0',()=>{});test('ok 1',()=>{});test('tfail 0 now',()=>{ expect('x').toBe('why_0') });
+    > 2 | test('tfail 1 now',()=>{ expect('x').toBe('why_1') });
+        |                                      ^
+      3 | describe('group a',()=>{ test('tfail in group',()=>{ throw new Error('why_group') }); test('tfail obj',()=>{ expect({a:1,b:[1,2,{c:3}]}).toEqual({a:1,b:[1,2,{c:'why_obj'}]}) }) })
+      4 |
+
+      at Object.toBe (a.test.js:2:38)
+
+  ● group a › tfail in group
+
+    why_group
+
+      1 | test('ok 0',()=>{});test('ok 1',()=>{});test('tfail 0 now',()=>{ expect('x').toBe('why_0') });
+      2 | test('tfail 1 now',()=>{ expect('x').toBe('why_1') });
+    > 3 | describe('group a',()=>{ test('tfail in group',()=>{ throw new Error('why_group') }); test('tfail obj',()=>{ expect({a:1,b:[1,2,{c:3}]}).toEqual({a:1,b:[1,2,{c:'why_obj'}]}) }) })
+        |                                                            ^
+      4 |
+
+      at Object.<anonymous> (a.test.js:3:60)
+
+  ● group a › tfail obj
+
+    expect(received).toEqual(expected) // deep equality
+
+    - Expected  - 1
+    + Received  + 1
+
+    @@ -2,9 +2,9 @@
+        "a": 1,
+        "b": Array [
+          1,
+          2,
+          Object {
+    -       "c": "why_obj",
+    +       "c": 3,
+          },
+        ],
+      }
+
+      1 | test('ok 0',()=>{});test('ok 1',()=>{});test('tfail 0 now',()=>{ expect('x').toBe('why_0') });
+      2 | test('tfail 1 now',()=>{ expect('x').toBe('why_1') });
+    > 3 | describe('group a',()=>{ test('tfail in group',()=>{ throw new Error('why_group') }); test('tfail obj',()=>{ expect({a:1,b:[1,2,{c:3}]}).toEqual({a:1,b:[1,2,{c:'why_obj'}]}) }) })
+        |                                                                                                                                          ^
+      4 |
+
+      at Object.toEqual (a.test.js:3:138)
+
+Test Suites: 1 failed, 1 total
+Tests:       4 failed, 2 passed, 6 total
+Snapshots:   0 total
+Time:        0.355 s
+Ran all test suites.

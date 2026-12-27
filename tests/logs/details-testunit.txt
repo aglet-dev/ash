@@ -1,0 +1,45 @@
+Loaded suite t
+Started
+F
+===============================================================================
+Failure: test_tfail_0(TB)
+t.rb:5:in `test_tfail_0'
+     2: class TB < Test::Unit::TestCase
+     3: def test_ok_0; end
+     4: def test_ok_1; end
+  => 5: def test_tfail_0; assert_equal 'why_0', 'x'; end
+     6: def test_tfail_1; assert_equal 'why_1', 'x'; end
+     7: def test_tfail_err; raise 'why_err'; end
+     8: end
+<"why_0"> expected but was
+<"x">
+===============================================================================
+F
+===============================================================================
+Failure: test_tfail_1(TB)
+t.rb:6:in `test_tfail_1'
+     3: def test_ok_0; end
+     4: def test_ok_1; end
+     5: def test_tfail_0; assert_equal 'why_0', 'x'; end
+  => 6: def test_tfail_1; assert_equal 'why_1', 'x'; end
+     7: def test_tfail_err; raise 'why_err'; end
+     8: end
+<"why_1"> expected but was
+<"x">
+===============================================================================
+E
+===============================================================================
+Error: test_tfail_err(TB): RuntimeError: why_err
+t.rb:7:in `test_tfail_err'
+     4: def test_ok_1; end
+     5: def test_tfail_0; assert_equal 'why_0', 'x'; end
+     6: def test_tfail_1; assert_equal 'why_1', 'x'; end
+  => 7: def test_tfail_err; raise 'why_err'; end
+     8: end
+===============================================================================
+Finished in 0.008007841 seconds.
+-------------------------------------------------------------------------------
+5 tests, 2 assertions, 2 failures, 1 errors, 0 pendings, 0 omissions, 0 notifications
+40% passed
+-------------------------------------------------------------------------------
+624.39 tests/s, 249.76 assertions/s

@@ -233,13 +233,29 @@ ash again --full       # with the whole output
 ```
 
 `ash again` takes the command, the directory and the limits of an earlier run. Variables are
-those that the session or the name of the directory has now. Whether a command may run twice,
-only you can know.
+those that the session or the name of the directory has now.
 
-Without a number, it is for going on after a change. So it passes over runs of `ard` and `aed`, and repeats
-no change: of `aed undo && cargo test`, it only runs `cargo test`, and says so. If it is not clear what is left
-without `aed`, as after `||` or in a loop of a shell, nothing runs. `ash again 12` repeats run 12 as it was, with
-its change. A change and its test are one call:
+Without a number, it is for going on after a change, so it only repeats a build, a test, a check or a
+linter, whatever else has run since. `ash` knows one
+
+- by its tool, such as `cargo test`, `tsc`, `pytest` or `make`,
+- by a word in the name of a script or a task, as in `./run-tests.sh` or `npm run lint:css`,
+- by its output, if that ends with what a test runner says, or
+- because it has run twice already, such as with `ash again 12`.
+
+If there is none, nothing runs, and the latest runs are listed with their numbers. If something newer could have been
+meant, a line says so. A server of `ash start` is none: use `ash restart`.
+
+Nothing that changes something happens twice: of `aed undo && cargo test && git push`, only `cargo test` runs, and
+the first line says what was left out. If it is not clear what is left, as after `||` or in a loop of a
+shell, nothing runs. `ash again 12` repeats run 12 as it was, with everything in it. Whether that may run twice, only
+you can know.
+
+Agents that work at the same time often share a session, each in a worktree of its own. So `ash again` only looks at
+what was called from the same Git worktree or Jujutsu workspace, also if it ran somewhere else, as with `-C ../lib`.
+Outside of any repository, the directory and those in it count.
+
+A change and its test are one call:
 
 ```text
 aed apply src/lib.rs <<'AED' && ash again
@@ -488,9 +504,15 @@ the time limit, all processes of the command are asked to end, and killed 2 seco
   one. `ash status` lists it as `lost`, and `ash stop` ends it.
 - A daemon starts a session of its own, as that of Gradle does. `ash` finds it by the variable
   `ASH_RUN`, which every process of a command inherits, and treats it in the same way. A daemon that ran
-  before is left alone. `env -u ASH_RUN tmux` starts something that has to outlive the session.
-- A process that clears its variables, or a program of macOS itself, is out of reach once it has left
-  the command.
+  before is left alone.
+- `env -u ASH_RUN COMMAND &` starts something in the background that has to outlive the session. Neither `ash end`
+  nor `ash stop` or the time limit ends it, and `ash` does not list it. Send its output to a file or to
+  `/dev/null`: as long as it holds that of the command, it is a part of it.
+- That does not hold for the command that `ash` itself waits for, for a program that overwrites its own variables, such as
+  a server that changes its title, or for the programs of macOS itself, such as `/bin/sleep`, whose variables nobody
+  can read. On Linux, `env -u ASH_RUN setsid COMMAND` works for all of them.
+- A process that has lost all of its variables ends with the others, but like the programs of macOS, it is out of
+  reach once it has left the command.
 
 - On Linux, some systems end everything of a user who logs out, such as systemd with
   `KillUserProcesses=yes`. That also ends jobs in the background.

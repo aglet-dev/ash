@@ -157,6 +157,9 @@ const OTHERS: &str = " add clean clone config dev down drop env exec fetch fmt f
     remove reset restart search seed serve server setup show start status stop sync uninstall up \
     update upgrade version watch ";
 
+/// Those of `OTHERS` that nothing can turn into a check.
+const RISKY: &str = " drop kill migrate migration remove reset restart seed stop uninstall ";
+
 /// Whether a list of words has this one.
 fn has(list: &str, word: &str) -> bool {
     let is_there = |(at, _): (usize, &str)| {
@@ -182,7 +185,12 @@ fn is_check(part: &str) -> bool {
 fn judge(name: &str) -> Purpose {
     let parts = parts(name);
     let any = |is: &dyn Fn(&str) -> bool| parts.iter().any(|part| is(part));
-    if any(&|part| has(ACTS, part)) {
+    // `assembleRelease` only builds one.
+    let is_release = parts.first().is_some_and(|part| part == "release")
+        && parts[1..]
+            .iter()
+            .all(|part| has(" js mjs py rb sh ts ", part));
+    if is_release || any(&|part| has(ACTS, part)) {
         Act
     } else if any(&is_check) {
         Check
@@ -509,6 +517,7 @@ fn of_file(path: &str, args: &[&str]) -> Purpose {
     };
     match judge(&name) {
         Unknown if is_of_tests() || has(CHECKERS, &name) => Check,
+        Other if parts(&name).iter().any(|part| has(RISKY, part)) => Other,
         known @ (Unknown | Other) => match plain(args, VALUES).first().map(|word| judge(word)) {
             Some(Other) | None => known,
             Some(purpose) => purpose,
@@ -610,6 +619,7 @@ mod tests {
                 "sh tests/all.sh",
                 "./check.sh --fast",
                 "./x.py test library/std",
+                "./dev test",
                 "sh -c 'cargo test'",
                 "bash -lc 'cd a && npm test'",
                 "timeout 60 cargo test",
@@ -669,6 +679,8 @@ mod tests {
                 "./gradlew --stop --version",
                 "pip install pytest",
                 "find . -name test",
+                "sh migrate.sh test",
+                "node server.js",
             ],
         );
     }
@@ -685,6 +697,8 @@ mod tests {
                 "jj new",
                 "cargo publish",
                 "npm publish",
+                "npm run release",
+                "./release.sh build",
                 "npm run deploy",
                 "make deploy",
                 "make test deploy",

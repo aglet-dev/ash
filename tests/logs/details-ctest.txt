@@ -1,0 +1,23 @@
+Internal ctest changing into directory: /work/ctest/b
+Test project /work/ctest/b
+    Start 1: ok_0
+1/4 Test #1: ok_0 .............................   Passed    0.00 sec
+    Start 2: ok_1
+2/4 Test #2: ok_1 .............................   Passed    0.00 sec
+    Start 3: tfail_0
+3/4 Test #3: tfail_0 ..........................***Failed    0.00 sec
+why_0
+
+    Start 4: tfail_1
+4/4 Test #4: tfail_1 ..........................***Failed    0.00 sec
+why_1
+
+
+50% tests passed, 2 tests failed out of 4
+
+Total Test time (real) =   0.01 sec
+
+The following tests FAILED:
+	  3 - tfail_0 (Failed)
+	  4 - tfail_1 (Failed)
+Errors while running CTest

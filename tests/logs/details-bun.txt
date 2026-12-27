@@ -1,0 +1,29 @@
+bun test v1.4.5 (a7733435c)
+
+a.test.js:
+1 | import {test,expect} from 'bun:test'
+2 | test('ok 0',()=>{});test('ok 1',()=>{});test('tfail 0 now',()=>{ expect('x').toBe('why_0') });
+                                                                                 ^
+error: expect(received).toBe(expected)
+
+Expected: "why_0"
+Received: "x"
+
+      at <anonymous> (/work/bun/a.test.js:2:78)
+(fail) tfail 0 now [2.64ms]
+1 | import {test,expect} from 'bun:test'
+2 | test('ok 0',()=>{});test('ok 1',()=>{});test('tfail 0 now',()=>{ expect('x').toBe('why_0') });
+3 | test('tfail 1 now',()=>{ expect('x').toBe('why_1') });
+                                         ^
+error: expect(received).toBe(expected)
+
+Expected: "why_1"
+Received: "x"
+
+      at <anonymous> (/work/bun/a.test.js:3:38)
+(fail) tfail 1 now [0.09ms]
+
+ 2 pass
+ 2 fail
+ 2 expect() calls
+Ran 4 tests across 1 file. [52.00ms]
