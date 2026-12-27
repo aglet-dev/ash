@@ -101,8 +101,8 @@ If you know the change, `aed apply FILE <<'AED' && ash again` is enough.
 - The array has what stands after `ard` or `aed` on a command line, with their options, as in
   `ash.ard(['symbol', 'src/a.rs', 'open_file'])` or `ash.aed(['replace', 'old', 'new', 'a.rs'])`.
 - `--edit` names each file or directory that `ash.aed` may change, once for each: `--edit a.rs
-  --edit docs`. It counts from where you call `ash`, and paths in the script from `-C`. It
-  is no protection: `ash.run` can still change any file.
+  --edit @lib/docs`. It counts from where you call `ash`, paths in the script from `-C`. Both take
+  names of `ash bind`. `ash.run` can change any file.
 - `ard read` returns `{ path, lines: [{ n, text }] }`, or `{ files }` with several of these. `aed`
   returns `{ files: [{ path, diff }], undo }` and more.
 - What a tool reports as an error is thrown, with its `code` and `data`. After `aed` has failed,

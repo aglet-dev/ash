@@ -123,11 +123,11 @@ officially supported:
 | Linux on x86_64 | `ash-VERSION-x86_64-unknown-linux-musl.tar.gz` |
 | Linux on aarch64 | `ash-VERSION-aarch64-unknown-linux-musl.tar.gz` |
 
-This takes version 0.6.4 for the system that it runs on, checks it, and puts the program into
+This takes version 0.6.5 for the system that it runs on, checks it, and puts the program into
 `~/.local/bin`, which has to be on your `PATH`:
 
 ```sh
-version=0.6.4
+version=0.6.5
 check() { sha256sum "$@"; }
 case "$(uname -s) $(uname -m)" in
   "Darwin arm64") system=aarch64-apple-darwin; check() { shasum -a 256 "$@"; } ;;
@@ -364,6 +364,9 @@ EOF
   they answer. An error of theirs is an exception.
 - `--edit` names the files and directories that `ash.aed` may change. Whoever approves the command
   sees them. It is no protection, since `ash.run` can change any file.
+- With aed 0.4.0 or newer, names of `ash bind` work in both, as in `--edit @lib` and
+  `ash.aed(['replace', 'old', 'new', '@lib/a.rs'])`. In `--edit`, a name stands for the directory that it had
+  when the script began. For a directory that is called `@lib` itself, write `./@lib`.
 
 ## Sessions
 
