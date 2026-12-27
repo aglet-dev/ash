@@ -56,6 +56,7 @@ pub fn compare_all(targets: &mut [Target], session: &Session) {
     };
     for target in targets {
         if target.standing() == Standing::Failed
+            && !target.is_chosen
             && let Some(record) = session.load(target.run)
         {
             let secrets = &target.secrets;

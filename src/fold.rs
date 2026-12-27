@@ -85,6 +85,15 @@ impl Body {
         gaps.max_by_key(|(start, end)| end - start)
     }
 
+    /// The same for an output in which nobody looks for errors.
+    pub fn without_errors(self) -> Self {
+        Self {
+            error_lines: 0,
+            error_lines_shown: 0,
+            ..self
+        }
+    }
+
     /// Marks lines that are left out.
     pub fn push_mark(&mut self, (start, end): (usize, usize), errors: usize, passed: usize) {
         let lines = match start == end {
@@ -212,6 +221,41 @@ pub fn fold(
     }
     let folded = guarded(|| focused(&reasons, log, secrets, kind, max, &hint));
     better(folded, whole, log, secrets, max, hint)
+}
+
+/// The log as it is, but for colours and secrets, or as much of its beginning as
+/// fits into `max` characters together with `hint`. Nobody looks for errors in it.
+/// `None` if it is no text, or the log of a service that has begun anew.
+pub fn as_it_is(
+    log: &Path,
+    secrets: &Secrets,
+    max: usize,
+    hint: impl Fn(&Body) -> usize,
+) -> io::Result<Option<Body>> {
+    if is_binary(log)? || first_line(log)? > 1 {
+        return Ok(None);
+    }
+    let mut parts = open_log(log)?;
+    let mut fit = |max| part(&mut parts, secrets, (1, usize::MAX), Keep::Start, max);
+    let whole = fit(max)?;
+    if !whole.is_truncated {
+        return Ok(Some(whole.without_errors()));
+    }
+    // How long the hint is depends on what is left out.
+    let widest = Body {
+        gaps: vec![(99_999_999, 199_999_999)],
+        is_truncated: true,
+        ..Body::default()
+    };
+    let mut body = fit(max.saturating_sub(hint(&widest) + MARK))?.without_errors();
+    // Its own words on how to read on are at the end, and come with the rest.
+    if let Some(gap) = body.gaps.first().copied() {
+        body.push_mark(gap, 0, 0);
+    }
+    if body.text.chars().count() > max {
+        body.text.clear();
+    }
+    Ok(Some(body))
 }
 
 /// The folded log, or the whole one if that is hardly longer. Whatever has gone

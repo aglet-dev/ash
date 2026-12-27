@@ -47,7 +47,8 @@ pub fn text(log: &mut jobs::Log, part: jobs::Part, max: usize) -> Result<String,
     let used = used + cut(99_999_999).len();
     let used = used + (head.clone() + &gone + &later).chars().count();
     let room = max.saturating_sub(used);
-    let body = fold::part(&mut log.files, &target.secrets, lines, part.keep, room)
+    let body = target
+        .lines(&mut log.files, lines, part.keep, room)
         .map_err(|error| jobs::cannot_read(target, &error))?;
     head += &gone;
     if lines.0 > lines.1 {

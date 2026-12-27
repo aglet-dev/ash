@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::model::Error;
 
 const DEFAULT_MAX_CHARS: usize = 8000;
-/// For lines of a log that somebody has asked for by their numbers.
+/// For lines of a log that somebody has asked for by their numbers, and for what
+/// `ard` and `aed` have chosen.
 pub const RANGE_MAX_CHARS: usize = 30_000;
 const DEFAULT_MAX_TOTAL_CHARS: usize = 24_000;
 const DEFAULT_CONCURRENCY: usize = 4;
@@ -76,6 +77,9 @@ pub struct Config {
     pub max_chars: usize,
     /// Characters of one call.
     pub max_total_chars: usize,
+    /// The same two for what is shown as it is, see [`crate::chosen`].
+    pub chosen_chars: usize,
+    pub chosen_total_chars: usize,
     pub concurrency: usize,
     /// `None` if `ash` waits for the end, however long that takes.
     pub detach_after: Option<Duration>,
@@ -100,6 +104,8 @@ impl Config {
         env: impl Fn(&str) -> Option<OsString>,
     ) -> Result<Self, Error> {
         let number = |given, name: &str, default: usize| number_or(given, name, default, &env);
+        let chars = |default| number(given.max_chars, "ASH_MAX_CHARS", default);
+        let total_chars = |default| number(given.max_total_chars, "ASH_MAX_TOTAL_CHARS", default);
         let is_set = |duration: &Duration| !duration.is_zero();
         let detach_after = match given.detach_after {
             Some(time) => time,
@@ -112,12 +118,10 @@ impl Config {
             (None, None) => from_env(&env, "ASH_TIMEOUT", DEFAULT_TIMEOUT, parse_duration)?,
         };
         Ok(Self {
-            max_chars: number(given.max_chars, "ASH_MAX_CHARS", DEFAULT_MAX_CHARS)?,
-            max_total_chars: number(
-                given.max_total_chars,
-                "ASH_MAX_TOTAL_CHARS",
-                DEFAULT_MAX_TOTAL_CHARS,
-            )?,
+            max_chars: chars(DEFAULT_MAX_CHARS)?,
+            max_total_chars: total_chars(DEFAULT_MAX_TOTAL_CHARS)?,
+            chosen_chars: chars(RANGE_MAX_CHARS)?,
+            chosen_total_chars: total_chars(RANGE_MAX_CHARS)?,
             concurrency: number(given.concurrency, "ASH_CONCURRENCY", DEFAULT_CONCURRENCY)?,
             detach_after,
             timeout: Some(timeout).filter(is_set),
@@ -271,6 +275,8 @@ mod tests {
         let vars = [("ASH_MAX_CHARS", "500"), ("ASH_JOB_TIMEOUT", "0")];
         let config = Config::resolve(&Overrides::default(), env_of(&vars)).unwrap();
         assert_eq!((config.max_chars, config.timeout), (500, None));
+        assert_eq!(config.chosen_chars, 500);
+        assert_eq!(config.chosen_total_chars, RANGE_MAX_CHARS);
         assert_eq!(config.detach_after, Some(DEFAULT_DETACH_AFTER));
         // Without the background, another limit counts.
         let vars = [vars[1], ("ASH_DETACH_AFTER", "off"), ("ASH_TIMEOUT", "7")];

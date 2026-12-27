@@ -87,21 +87,15 @@ fn answer(context: &Context, args: LogArgs) -> Result<Response, Error> {
     }
     let Some(part) = log.part else {
         if context.is_json {
-            let body = target.body(config.max_chars, |_| 0);
+            let body = target.body(target.max_chars(&config), |_| 0);
             return Ok(log_json(target, &body, None, &log.extent));
         }
-        let text = target.render(config.max_chars).map_err(failed)?;
+        let text = target.render(target.max_chars(&config)).map_err(failed)?;
         return Ok(Response::said(text));
     };
     if context.is_json {
         let lines = (part.lines.0.max(log.extent.first), part.lines.1);
-        let body = fold::part(
-            &mut log.files,
-            &target.secrets,
-            lines,
-            part.keep,
-            config.max_chars,
-        );
+        let body = target.lines(&mut log.files, lines, part.keep, config.max_chars);
         let mut body = body.map_err(failed)?;
         body.total_lines = part.total;
         return Ok(log_json(target, &body, Some(lines), &log.extent));

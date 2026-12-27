@@ -204,6 +204,28 @@ fn a_service_runs_until_it_is_stopped() {
     assert!(row.starts_with("1 stopped=143 "), "{row}");
 }
 
+/// Criterion 78: as the program `ash` shows it, with the limit of the caller.
+#[test]
+fn what_ard_has_chosen_is_shown_as_it_is() {
+    let machine = Machine::new();
+    let line = |n: usize| format!("error: {n} is what the document says about it\n");
+    let text: String = (0..100).map(line).collect();
+    assert!((3000..7000).contains(&text.len()));
+    fs::write(machine.path("work/doc"), &text).unwrap();
+    fs::copy(AID, machine.path("work/ard")).unwrap();
+    machine.call(&["start", ".", "60", "./ard print doc 1"]);
+    let shown = machine.call(&["wait", "1", "20"]);
+    assert!(shown.ends_with(&text), "{shown}");
+    let printed = machine.json(&["json", "1"]);
+    assert_eq!(printed["output"], *text);
+    assert_eq!(printed["error_lines"], 0);
+    assert_eq!(printed["truncated"], false);
+
+    machine.call(&["start", ".", "60", "aid print doc 1"]);
+    let printed = machine.json(&["json", "2"]);
+    assert!(printed["error_lines"].as_u64() > Some(0), "{printed}");
+}
+
 /// Every hint works as it stands, and nothing says `ash`.
 #[test]
 fn texts_are_in_the_name_of_the_program() {

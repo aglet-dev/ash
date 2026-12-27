@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::capture::{Part, STREAMS, open_log, stream_log};
+use crate::chosen;
 use crate::config::Config;
 use crate::fold::{self, Body, Extent, Keep, Kind, plural};
 use crate::model::exit;
@@ -47,6 +48,8 @@ pub struct Target {
     /// What has changed since the last time, to show in place of the output if
     /// that is shorter.
     pub changes: Option<String>,
+    /// Whether `ard` or `aed` has chosen the output, which is shown as it is then.
+    pub is_chosen: bool,
     /// What not to show.
     pub secrets: Secrets,
 }
@@ -91,6 +94,7 @@ pub enum Standing {
 impl Target {
     pub fn new(job: &Job, outcome: Outcome) -> Self {
         Self {
+            is_chosen: chosen::is_all_theirs(&job.script),
             run: job.run,
             label: job.place.label.clone(),
             slot: job.place.slot.clone(),
@@ -335,7 +339,16 @@ impl Target {
     /// What is shown of the output of a command that has ended. If there is
     /// something wrong with the log, the result stays what it is.
     pub fn body(&self, max: usize, hint: impl Fn(&Body) -> usize) -> Body {
-        let body = fold::fold(&self.log, &self.secrets, self.kind(), max, hint);
+        let (log, secrets) = (&self.log, &self.secrets);
+        let body = match self.is_chosen {
+            true => fold::as_it_is(log, secrets, max, &hint),
+            false => Ok(None),
+        };
+        let body = match body {
+            Ok(None) => fold::fold(log, secrets, self.kind(), max, hint),
+            Ok(Some(body)) => Ok(body),
+            Err(error) => Err(error),
+        };
         body.unwrap_or_else(|error| Body {
             problem: Some(format!("cannot read the log: {error}")),
             ..Body::default()
@@ -446,6 +459,7 @@ impl Target {
         let log = |rest: &str| command("log", self.run, rest);
         let mut text = format!("[{}] ", name());
         text += &match (body.error_lines, self.kind()) {
+            _ if self.is_chosen => String::new(),
             (0, Kind::Failure) => {
                 "No error line recognised, which does not prove success. ".to_owned()
             }
@@ -490,11 +504,34 @@ impl Target {
         text
     }
 
+    /// Some lines of its log, as [`fold::part`] has them.
+    pub fn lines(
+        &self,
+        parts: &mut [Part],
+        lines: (usize, usize),
+        keep: Keep,
+        max: usize,
+    ) -> io::Result<Body> {
+        let body = fold::part(parts, &self.secrets, lines, keep, max)?;
+        Ok(match self.is_chosen {
+            true => body.without_errors(),
+            false => body,
+        })
+    }
+
+    /// Characters to show of it.
+    pub fn max_chars(&self, config: &Config) -> usize {
+        match self.is_chosen {
+            true => config.chosen_chars,
+            false => config.max_chars,
+        }
+    }
+
     /// The last lines of a log that still grows.
     pub fn last_lines(&self, parts: &mut [Part], max: usize, extent: &Extent) -> io::Result<Body> {
         let total = extent.last;
         let start = (total.saturating_sub(RUNNING_LINES) + 1).max(extent.first);
-        let mut body = fold::part(parts, &self.secrets, (start, total), Keep::End, max)?;
+        let mut body = self.lines(parts, (start, total), Keep::End, max)?;
         body.total_lines = total;
         match body.gaps.first_mut() {
             Some(gap) => gap.0 = 1,
@@ -539,20 +576,27 @@ pub fn unfinished(extent: &Extent) -> String {
     own_line(&format!("line {line} has no end yet: {text}"))
 }
 
+/// Characters to show of all of them.
+fn max_total_chars(targets: &[Target], config: &Config) -> usize {
+    match targets.iter().any(|target| target.is_chosen) {
+        true => config.chosen_total_chars,
+        false => config.max_total_chars,
+    }
+}
+
 fn chars_of(text: &str) -> usize {
     text.chars().count()
 }
 
 /// The text of a whole call.
 pub fn text(targets: &[Target], config: &Config) -> io::Result<String> {
+    let max_total_chars = max_total_chars(targets, config);
     if let [target] = targets {
-        return target.render(config.max_chars.min(config.max_total_chars));
+        return target.render(target.max_chars(config).min(max_total_chars));
     }
-    let summary = summary(targets, config.max_total_chars);
+    let summary = summary(targets, max_total_chars);
     // An empty line follows each target.
-    let room = config
-        .max_total_chars
-        .saturating_sub(summary.chars().count());
+    let room = max_total_chars.saturating_sub(summary.chars().count());
     // The summary says how to go on with those that still run.
     let render = |target: &Target, max| match target.is_open() {
         true => target.explained(max, |max| target.render_open(max, false)),
@@ -560,7 +604,7 @@ pub fn text(targets: &[Target], config: &Config) -> io::Result<String> {
     };
     let wanted: Vec<String> = targets
         .iter()
-        .map(|target| render(target, config.max_chars))
+        .map(|target| render(target, target.max_chars(config)))
         .collect::<io::Result<_>>()?;
     let chars: Vec<usize> = wanted.iter().map(|text| chars_of(text)).collect();
     if chars.iter().sum::<usize>() + targets.len() <= room {
@@ -571,7 +615,7 @@ pub fn text(targets: &[Target], config: &Config) -> io::Result<String> {
     let least: Vec<usize> = targets
         .iter()
         .zip(&chars)
-        .map(|(target, chars)| chars_of(&target.smallest(config.max_chars)).min(*chars))
+        .map(|(target, chars)| chars_of(&target.smallest(target.max_chars(config))).min(*chars))
         .collect();
     let groups = by_standing(targets);
     // First a place for each, and then the output of those that have failed. If
@@ -816,15 +860,16 @@ pub fn json(
         }
     };
     let mut bodies = Vec::new();
-    for index in 0..targets.len() {
-        bodies.push(render(index, config.max_chars)?);
+    for (index, target) in targets.iter().enumerate() {
+        bodies.push(render(index, target.max_chars(config))?);
     }
+    let max_total_chars = max_total_chars(targets, config);
     let wanted: Vec<usize> = bodies
         .iter()
         .map(|body| body.text.chars().count())
         .collect();
-    if wanted.iter().sum::<usize>() > config.max_total_chars {
-        let (mut shares, mut left) = (vec![0; targets.len()], config.max_total_chars);
+    if wanted.iter().sum::<usize>() > max_total_chars {
+        let (mut shares, mut left) = (vec![0; targets.len()], max_total_chars);
         for group in by_standing(targets) {
             share_out(&group, &wanted, &mut shares, &mut left);
         }

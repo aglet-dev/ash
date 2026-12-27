@@ -11,6 +11,8 @@ pub mod background;
 #[doc(hidden)]
 pub mod capture;
 #[doc(hidden)]
+pub mod chosen;
+#[doc(hidden)]
 pub mod cleanup;
 #[doc(hidden)]
 pub mod client;

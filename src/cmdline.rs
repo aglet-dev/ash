@@ -108,6 +108,17 @@ impl Script {
         Parser::new(source).script()
     }
 
+    /// The commands in a text for the shell, only to know which these are. What the
+    /// shell would replace stands in their words as it was written. `None` if there
+    /// is more in it than commands one after the other.
+    pub fn outline(text: &str) -> Option<Self> {
+        let parser = Parser {
+            is_outline: true,
+            ..Parser::new(text)
+        };
+        parser.script().ok()
+    }
+
     /// One word that says what it does, such as `build` for `cargo build`.
     pub fn nickname(&self) -> String {
         let first = self.steps.first().and_then(|step| step.commands.first());
@@ -338,13 +349,19 @@ struct Spot {
 struct Parser<'a> {
     source: &'a str,
     at: usize,
+    /// Whether words can have variables and patterns, and `cd` is a command.
+    is_outline: bool,
 }
 
 type Parsed<T> = Result<T, Problem>;
 
 impl<'a> Parser<'a> {
     fn new(source: &'a str) -> Self {
-        Self { source, at: 0 }
+        Self {
+            source,
+            at: 0,
+            is_outline: false,
+        }
     }
 
     // ----- Grammar -----
@@ -495,6 +512,9 @@ impl<'a> Parser<'a> {
     /// program, but it does so with a keyword.
     fn check_program(&self, word: &Word, start: usize) -> Parsed<()> {
         let name = word.text();
+        if name == "cd" && self.is_outline {
+            return Ok(());
+        }
         if name == "cd" {
             return Err(self.change_of_directory(word, start));
         }
@@ -523,6 +543,7 @@ impl<'a> Parser<'a> {
         let mut ahead = Parser {
             source: self.source,
             at: word.at + "cd".len(),
+            is_outline: false,
         };
         let mut problem = self.unsupported(
             word.at,
@@ -552,6 +573,9 @@ impl<'a> Parser<'a> {
 
     /// Tildes are expanded after `=` and `:`, and patterns are not.
     fn check_assignment(&self, word: &Word) -> Parsed<()> {
+        if self.is_outline {
+            return Ok(());
+        }
         for (index, piece) in word.pieces.iter().enumerate() {
             if piece.c == '~'
                 && !piece.is_quoted
@@ -565,6 +589,9 @@ impl<'a> Parser<'a> {
     }
 
     fn check_expansions(&self, word: &Word) -> Parsed<()> {
+        if self.is_outline {
+            return Ok(());
+        }
         if word.is_plain('~', 0) {
             return Err(self.unsupported(word.at, "~", TILDE));
         }
@@ -818,6 +845,13 @@ impl<'a> Parser<'a> {
         let rest = &self.source[at + 1..];
         let is_word = |c: char| c == '_' || c.is_ascii_alphanumeric();
         let (found, reason) = match rest.chars().next() {
+            // `$NAME` and `${NAME}`, but nothing that can hold more words
+            Some(c) if self.is_outline && !"('{".contains(c) => return Ok(()),
+            Some('{')
+                if self.is_outline && rest[1..].trim_start_matches(is_word).starts_with('}') =>
+            {
+                return Ok(());
+            }
             Some('(') => (
                 "$(",
                 "ash does not put the output of a command into another",

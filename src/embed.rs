@@ -78,7 +78,7 @@ use crate::cmdline::Script;
 use crate::config::{DEFAULT_JOB_TIMEOUT, LOG_LIMIT, Overrides, ROTATE_AT};
 use crate::env_file;
 use crate::excerpt;
-use crate::fold::{self, Body};
+use crate::fold::Body;
 use crate::jobs::{self, Which};
 use crate::output::{RUNNING_LINES, Target, silent_ms};
 use crate::protocol::{Job, LogLimit, Start};
@@ -572,7 +572,8 @@ impl Host {
 
     /// What a run has printed, in at most `max_chars` characters: a header with
     /// the result, the errors with what stands around them, and how to see the
-    /// rest. Of a command that still runs, the last lines.
+    /// rest. Of a command that still runs, the last lines. If it only runs `ard`
+    /// or `aed`, the output is shown as it is, as much of it as fits.
     pub fn text(&self, number: u64, max_chars: usize) -> Result<String, Error> {
         self.voice.speaks(|| {
             let target = self.target(number)?;
@@ -619,8 +620,7 @@ impl Host {
                 true => Ok(target.body(max_chars, |_| 0)),
                 false if is_whole => target.last_lines(&mut log.files, max_chars, extent),
                 false => {
-                    let secrets = &target.secrets;
-                    let body = fold::part(&mut log.files, secrets, shown, part.keep, max_chars);
+                    let body = target.lines(&mut log.files, shown, part.keep, max_chars);
                     body.map(|body| Body {
                         total_lines: part.total,
                         ..body

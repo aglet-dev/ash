@@ -143,7 +143,7 @@ fn report(
     target.outcome.notes.push(note + &answer);
     let failed = |error: io::Error| jobs::cannot_read(&target, &error);
     if !context.is_json {
-        let text = target.render(config.max_chars).map_err(failed)?;
+        let text = target.render(target.max_chars(config)).map_err(failed)?;
         return Ok(Response {
             exit,
             ..Response::said(text)

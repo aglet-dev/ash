@@ -2,6 +2,9 @@
 
 mod common;
 
+use std::fs;
+use std::process::Command;
+
 use common::{Output, Workspace, finish};
 use serde_json::{Value, json};
 
@@ -233,6 +236,41 @@ return [see, link, made].map(({ files }) => files[0].outcome);
     assert_eq!(returned(&output), json!(["planned", "written", "written"]));
     assert_eq!(workspace.text("other.txt"), "x\n");
     assert_eq!(workspace.text("c/new.txt"), "new\n");
+}
+
+/// Criterion 75: what both print with `ash` is what they print without.
+#[test]
+fn both_are_shown_as_they_are() {
+    let workspace = Workspace::new();
+    let line = |n: usize| format!("{n}. error: the tool says so if there is no file {n}\n");
+    workspace.put("doc.md", (1..=400).map(line).collect::<String>());
+    for args in [
+        &["ard", "read", "doc.md:1-120"][..],
+        &["ard", "read", "no-such-file.md"],
+        &["aed", "replace", "--all", "the tool", "ash", "doc.md"],
+    ] {
+        // `aed` changes the file, so each has its own.
+        fs::copy(workspace.path("doc.md"), workspace.path("a/doc.md")).unwrap();
+        fs::copy(workspace.path("doc.md"), workspace.path("b/doc.md")).unwrap();
+        let alone = Command::new(args[0])
+            .args(&args[1..])
+            .current_dir(workspace.path("a"))
+            .output()
+            .unwrap();
+        let alone_exit = alone.status.code();
+        let alone = [alone.stdout, alone.stderr].concat();
+        let alone = String::from_utf8(alone).unwrap();
+        assert!(!alone.is_empty(), "{args:?}");
+        let output = workspace.run(&[&["run", "-C", "b", "--"], args].concat());
+        assert_eq!(Some(output.exit), alone_exit, "{output:?}");
+        let (_, shown) = output.out.split_once('\n').unwrap();
+        // The name with which `aed` takes back this change is another one.
+        let without_name = |text: &str| match text.split_once("(undo: ") {
+            Some((start, rest)) => format!("{start}{}", &rest[rest.find(')').unwrap()..]),
+            None => text.to_owned(),
+        };
+        assert_eq!(without_name(shown), without_name(&alone), "{args:?}");
+    }
 }
 
 #[test]
