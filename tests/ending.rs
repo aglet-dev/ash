@@ -404,6 +404,127 @@ fn a_daemon_is_found_and_ended() {
         .for_each(|process| ash::process::kill(*process));
 }
 
+/// A text for the shell with one process that is meant to go on, and one that is
+/// not, each in the background with its output elsewhere. Then it does the rest.
+#[cfg(unix)]
+fn with_wish(name: &str, rest: &str) -> String {
+    format!(
+        "env -u ASH_RUN aid hold {name}-kept 60000 > /dev/null 2>&1 &
+         aid hold {name}-ended 60000 > /dev/null 2>&1 &
+         while [ ! -s {name}-kept ] || [ ! -s {name}-ended ]; do sleep 0.01; done
+         {rest}"
+    )
+}
+
+/// Criterion 86: whatever ends the others, a process that was started without the
+/// variable of `ash` goes on, and nothing says that it was ended.
+#[cfg(unix)]
+#[test]
+fn a_process_can_outlive_the_session() {
+    let workspace = Workspace::new();
+    let mut kept = Vec::new();
+    let mut check = |name: &str| {
+        let ended = workspace.noted(&format!("{name}-ended"), 1);
+        assert!(all_gone(&ended, Duration::from_secs(5)), "{name}");
+        kept.extend(workspace.noted(&format!("{name}-kept"), 1));
+        assert!(kept.iter().all(is_running), "{name}");
+    };
+    // It ends with the command, which has nothing else to do.
+    let shell = |name: &str| ["run".into(), "--shell".into(), with_wish(name, "")];
+    let one = "left running in the background: 1 process (group ";
+    let output = workspace.run(&shell("end"));
+    assert!(output.out.contains(one), "{}", output.out);
+    let status = workspace.run(&["status"]).out;
+    assert!(status.contains(" 1 process "), "{status}");
+    let output = workspace.run(&["end"]);
+    assert!(output.out.contains("(stopped #1 "), "{}", output.out);
+    check("end");
+
+    workspace.run(&shell("stop"));
+    let output = workspace.run(&["stop", "2"]);
+    assert!(
+        output.out.contains("ended 1 process that #2 "),
+        "{output:?}"
+    );
+    check("stop");
+
+    // While the command still runs
+    let line = with_wish("limit", "aid sleep 60000");
+    let args = ["run", "--timeout", "1s", "--detach-after", "off", "--shell"];
+    let output = workspace.run(&[&args[..], &[&line]].concat());
+    assert_eq!(output.exit, 124, "{output:?}");
+    check("limit");
+    let line = with_wish("job", "aid sleep 60000");
+    workspace.run(&[
+        "start",
+        "job",
+        "--wait-pattern",
+        "x",
+        "--wait-timeout",
+        "1s",
+        "--shell",
+        &line,
+    ]);
+    workspace.noted("job-ended", 1);
+    let output = workspace.run(&["end"]);
+    assert!(output.out.contains("(stopped job #"), "{}", output.out);
+    check("job");
+
+    let expiring = |args: &[&str]| {
+        let mut command = workspace.command(args);
+        command.env("ASH_SESSION_TTL", "1s");
+        finish(command, "")
+    };
+    expiring(&["run", "--shell", &with_wish("time", "")]);
+    std::thread::sleep(Duration::from_millis(1200));
+    expiring(&["status"]);
+    check("time");
+
+    // Nothing is left, so nothing is said.
+    let shell = "env -u ASH_RUN aid hold alone 60000 > /dev/null 2>&1 &
+                 while [ ! -s alone ]; do sleep 0.01; done";
+    let output = workspace.run(&["run", "--shell", shell]);
+    assert!(!output.out.contains("left running"), "{}", output.out);
+    let status = workspace.run(&["status"]).out;
+    assert!(!status.contains("left:"), "{status}");
+    let output = workspace.run(&["end"]);
+    assert!(!output.out.contains("stopped"), "{}", output.out);
+    kept.extend(workspace.noted("alone", 1));
+    assert!(kept.iter().all(is_running));
+    kept.iter().for_each(|process| ash::process::kill(*process));
+}
+
+/// Criterion 86: the wish is for a process in the background that `ash` need not
+/// wait for, and one that has no variables at all has none.
+#[cfg(unix)]
+#[test]
+fn a_command_itself_does_not_outlive_its_limit() {
+    let workspace = Workspace::new();
+    let limited = |args: &[&str]| {
+        let options = ["run", "--timeout", "1s", "--detach-after", "off"];
+        let output = workspace.run(&[&options, args].concat());
+        assert_eq!(output.exit, 124, "{output:?}");
+        assert!(output.took < Duration::from_secs(4), "{:?}", output.took);
+    };
+    let inner = "aid hold direct 60000 > /dev/null 2>&1 & aid hold direct 60000";
+    limited(&["--", "env", "-u", "ASH_RUN", "sh", "-c", inner]);
+    assert!(all_gone(&workspace.noted("direct", 2), Duration::ZERO));
+    limited(&["--shell", "env -u ASH_RUN aid hold waited 60000; aid out x"]);
+    assert!(all_gone(&workspace.noted("waited", 1), Duration::ZERO));
+
+    let output = workspace.run(&["run", "--shell", "env -u ASH_RUN aid hold holds 60000 &"]);
+    assert!(output.out.contains("still held its output"), "{output:?}");
+    assert!(output.took < Duration::from_secs(4), "{:?}", output.took);
+    assert!(all_gone(&workspace.noted("holds", 1), Duration::ZERO));
+
+    let shell = "env -i PATH=\"$PATH\" aid hold cleared 60000 > /dev/null 2>&1 &
+                 while [ ! -s cleared ]; do sleep 0.01; done";
+    let output = workspace.run(&["run", "--shell", shell]);
+    assert!(output.out.contains("left running"), "{}", output.out);
+    workspace.run(&["end"]);
+    assert!(all_gone(&workspace.noted("cleared", 1), Duration::ZERO));
+}
+
 /// Nobody waits for a process that has left its group and holds the output.
 #[cfg(unix)]
 #[test]

@@ -442,7 +442,7 @@ fn inherited() -> Vec<String> {
     let is_own = |name: &String| {
         matches!(
             &**name,
-            "_" | "PWD" | "OLDPWD" | "SHLVL" | crate::process::MARK
+            "_" | "PWD" | "OLDPWD" | "SHLVL" | crate::process::MARK | crate::process::WITNESS
         )
     };
     let mut names: Vec<String> = names.filter(|name| !is_own(name)).collect();

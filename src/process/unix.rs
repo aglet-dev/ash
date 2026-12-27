@@ -8,7 +8,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
-use super::{Args, Exit, Force, Identity, Launch, MARK, Marked, spawn_lock};
+use super::{Args, Exit, Force, Identity, Launch, MARK, Marked, WITNESS, spawn_lock};
 
 /// A process group. Its first process gives it its number, and stays a zombie
 /// until `reap`, so that nothing else can get that number meanwhile.
@@ -16,6 +16,9 @@ use super::{Args, Exit, Force, Identity, Launch, MARK, Marked, spawn_lock};
 pub struct Group {
     children: Vec<Child>,
     leader: Option<i32>,
+    /// Whether processes stay that are meant to go on. Known from the first `stop`
+    /// on.
+    spares: Option<bool>,
 }
 
 impl Group {
@@ -61,13 +64,39 @@ impl Group {
         self.leader.map(|leader| Identity::of(leader as u32))
     }
 
-    pub fn stop(&self, force: Force) {
+    /// Ends the processes, except those that are meant to go on. If a command that
+    /// `ash` itself has started was given that wish, it is no process in the
+    /// background, and neither is what it has started.
+    pub fn stop(&mut self, force: Force) {
         let is_reaped = self.children.is_empty();
         if let Some(leader) = self.leader
             && (!is_reaped || self.is_alive())
         {
-            stop(leader, force);
+            let has_wish = |child: &Child| is_released(child.id());
+            let spares = *self
+                .spares
+                .get_or_insert_with(|| !self.children.iter().any(has_wish));
+            match spares {
+                true => drop(stop_members(leader, force, &[])),
+                false => stop(leader, force),
+            }
         }
+    }
+
+    /// Ends those as well that are meant to go on, because one of them still has the
+    /// output of the command.
+    pub fn stop_all(&mut self, force: Force) {
+        self.spares = Some(false);
+        self.stop(force);
+    }
+
+    /// Whether anything is left that `stop` ends.
+    pub fn has_to_end(&self) -> bool {
+        self.is_alive()
+            && (self.spares == Some(false)
+                || self
+                    .leader
+                    .is_some_and(|leader| !to_end(leader as u32).is_empty()))
     }
 
     /// Lets go of the processes that have ended. To be called once all of them
@@ -98,6 +127,23 @@ fn stop(group: i32, force: Force) {
         // SAFETY: takes numbers only.
         unsafe { libc::kill(-group, *signal) };
     }
+}
+
+/// The same for the members that are not meant to go on. Returns those that were
+/// asked, without those of `asked`, which get no signal.
+fn stop_members(group: i32, force: Force, asked: &[Identity]) -> Vec<Identity> {
+    let all = members(group as u32);
+    let mut chosen = to_end(group as u32);
+    if chosen.len() == all.len() && asked.is_empty() {
+        // At once, so that none can start another one meanwhile.
+        stop(group, force);
+        return chosen;
+    }
+    chosen.retain(|member| !asked.contains(member));
+    for member in &chosen {
+        stop(-(member.pid as i32), force);
+    }
+    chosen
 }
 
 fn group_exists(group: i32) -> bool {
@@ -191,26 +237,64 @@ pub fn is_from(process: Identity, supervisor: Identity) -> bool {
     session == supervisor.pid as i32 && !is_reused
 }
 
-/// Ends a group that belongs to a command of `ash` for sure.
+/// Ends a group that belongs to a command of `ash` for sure, except the processes
+/// in it that are meant to go on.
 pub fn end_group(group: u32, grace: Duration) {
-    let group = group as i32;
-    if !group_exists(group) {
+    let number = group as i32;
+    if !group_exists(number) {
         return;
     }
-    stop(group, Force::Ask);
+    let is_whole = to_end(group).len() == members(group).len();
+    if is_whole {
+        stop(number, Force::Ask);
+    }
+    let mut asked = Vec::new();
     let start = Instant::now();
     let mut is_killed = false;
     loop {
-        collect_orphans(group);
-        if !group_exists(group) || start.elapsed() > grace + Duration::from_secs(1) {
+        collect_orphans(number);
+        let is_over = match is_whole {
+            true => !group_exists(number),
+            false => to_end(group).is_empty(),
+        };
+        if is_over || start.elapsed() > grace + Duration::from_secs(1) {
             return;
         }
         if !is_killed && start.elapsed() > grace {
-            stop(group, Force::Kill);
             is_killed = true;
+            asked.clear();
+        }
+        match (is_whole, is_killed) {
+            (true, false) => {}
+            (true, true) => stop(number, Force::Kill),
+            // Others may have been started meanwhile.
+            (false, _) => {
+                let force = if is_killed { Force::Kill } else { Force::Ask };
+                asked.extend(stop_members(number, force, &asked));
+            }
         }
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// The processes of a group that end with what `ash` ends: all, except those that
+/// were started with `env -u ASH_RUN`. If the first one was, it is the command
+/// itself, and the wish says nothing about what goes on without it.
+pub fn to_end(group: u32) -> Vec<Identity> {
+    let mut members = members(group);
+    if !is_released(group) {
+        members.retain(|member| !is_released(member.pid));
+    }
+    members
+}
+
+/// Whether the process was started with the wish that it goes on. `false` if
+/// nobody can tell, as for the programs of macOS itself.
+fn is_released(pid: u32) -> bool {
+    let mut buffer = Vec::new();
+    environment(pid, &mut buffer).is_some_and(|environment| {
+        value_in(environment, WITNESS).is_some() && value_in(environment, MARK).is_none()
+    })
 }
 
 /// The processes of a group, except those that have ended.
@@ -277,11 +361,14 @@ pub fn has_mark(pid: u32, mark: &str) -> bool {
     environment.and_then(mark_in).as_deref() == Some(mark)
 }
 
-/// Looks for the mark among texts that each end with a zero.
 fn mark_in(environment: &[u8]) -> Option<String> {
+    String::from_utf8(value_in(environment, MARK)?.to_vec()).ok()
+}
+
+/// Looks for a variable among texts that each end with a zero.
+fn value_in<'a>(environment: &'a [u8], name: &str) -> Option<&'a [u8]> {
     let mut texts = environment.split(|byte| *byte == 0);
-    let found = texts.find_map(|text| text.strip_prefix(MARK.as_bytes())?.strip_prefix(b"="))?;
-    String::from_utf8(found.to_vec()).ok()
+    texts.find_map(|text| text.strip_prefix(name.as_bytes())?.strip_prefix(b"="))
 }
 
 /// Overwrites the mark in the environment that this process was started with,

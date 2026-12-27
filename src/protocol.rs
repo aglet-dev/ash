@@ -194,9 +194,9 @@ pub struct Detached {
 }
 
 impl Left {
-    /// The same with those that are there now.
+    /// The same with those that are there now, and that end with the session.
     pub fn now(&self) -> Self {
-        let members = process::members(self.group).into_iter();
+        let members = process::to_end(self.group).into_iter();
         let is_own = |member: &Identity| {
             self.members.contains(member)
                 || match &self.detached {
