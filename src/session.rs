@@ -966,8 +966,7 @@ fn id(
         let message = "the current directory is gone";
         return Err(Error::new(ErrorCode::Directory, message));
     }
-    let is_top = |dir: &&Path| dir.join(".git").exists();
-    let top = dir.ancestors().find(is_top).unwrap_or(dir);
+    let top = workspace(dir).unwrap_or(dir);
     let name = top.file_name().unwrap_or_default().to_string_lossy();
     let is_allowed = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
     let name = name.chars().take(40);
@@ -1102,12 +1101,22 @@ mod tests {
     fn all_directories_of_a_worktree_have_one_session() {
         let top = std::env::temp_dir().join(format!("ash-session-{}", std::process::id()));
         fs::create_dir_all(top.join("a/b")).unwrap();
+        let of = |dir: &Path| id(None, |_| None, dir).unwrap();
+        let outside = of(&top);
         // In a worktree and in a submodule, it is a file.
         fs::write(top.join(".git"), "gitdir: x\n").unwrap();
-        let of = |dir: &Path| id(None, |_| None, dir).unwrap();
         assert_eq!(of(&top), of(&top.join("a/b")));
-        fs::create_dir(top.join("a/.git")).unwrap();
-        assert_ne!(of(&top), of(&top.join("a/b")));
+        // A workspace of Jujutsu often has no `.git`, also if it is in a repository.
+        for name in [".git", ".jj"] {
+            fs::create_dir(top.join("a").join(name)).unwrap();
+            assert_ne!(of(&top), of(&top.join("a/b")), "{name}");
+            assert_eq!(of(&top.join("a")), of(&top.join("a/b")), "{name}");
+            fs::remove_dir(top.join("a").join(name)).unwrap();
+        }
+        // The ID of the top has always been the same, whatever is in it.
+        fs::remove_file(top.join(".git")).unwrap();
+        fs::create_dir(top.join(".jj")).unwrap();
+        assert_eq!([of(&top), of(&top.join("a/b"))], [&*outside, &*outside]);
         fs::remove_dir_all(top).unwrap();
     }
 }

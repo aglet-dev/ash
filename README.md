@@ -400,7 +400,7 @@ ash end --delete-logs                    # delete the logs too
 `ash` starts and ends with every call. What the calls share is in a small file for each
 session: the directories, the names, the numbers of runs. The session is that of `--session ID`
 or `ASH_SESSION`. Otherwise it is the session of Claude Code, and otherwise the Git worktree
-that you are in. Values of variables are kept there in plain text, but never printed.
+or Jujutsu workspace that you are in. Values of variables are kept there in plain text, but never printed.
 
 The directory of `ash use` holds for calls from the same Git worktree or Jujutsu workspace, so that agents
 with a worktree each do not send each other elsewhere. Calls from outside of any repository go by what was

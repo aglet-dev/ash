@@ -39,7 +39,7 @@ pub struct Cli {
     pub max_chars: Option<NonZeroUsize>,
 
     /// Use this session [env: ASH_SESSION] [default: that of Claude Code or of
-    /// the Git worktree]
+    /// the Git or jj workspace]
     #[arg(long, global = true, value_name = "ID")]
     pub session: Option<String>,
 }

@@ -59,11 +59,11 @@ What the script returns is printed as JSON, or else what it has written with `co
 - `failedTests` has every failed test that the log names, as `{ name, file, line, logLine }`.
 - `errors` has the lines that look like errors, 50 at most, as `{ text, logLine, file, line,
   column }`. `moreErrors` counts the others. In both, `file` is `null` unless it is sure, so use
-  `errors.filter(e => e.file)`. Only `code` tells whether it was a success. `logLine` is for `ash
+  `errors.filter(e => e.file)`. Only `code` tells whether it succeeded. `logLine` is for `ash
   log RUN:LINE`.
 - `reasons` has why tests of Gradle or Maven have failed, as `{ test, logLine, text }`.
 - Values from files with variables reach the script, but what it returns or prints has `***` instead.
-- `input` is a string that the command reads. It is not kept.
+- `input` is text that the command reads. It is not kept.
 - With `detachAfterMs`, a command that takes longer goes on in the background: `status` is
   `'detached'` and `jobId` its name.
 - 4 commands run at the same time, or as many as `-j` says.

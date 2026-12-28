@@ -818,6 +818,35 @@ fn older_versions_and_this_one_go_by_each_others_directory() {
     assert_eq!(place("a"), dir("a"));
 }
 
+/// Criterion 92: nothing but the directory says which session it is.
+#[test]
+fn a_workspace_without_git_has_one_session() {
+    let workspace = workspaces();
+    let ash = |dir: &str, args: &[&str]| {
+        let mut command = workspace.command(args);
+        command.current_dir(workspace.path(dir));
+        for name in ["ASH_SESSION", "CLAUDE_CODE_SESSION_ID"] {
+            command.env_remove(name);
+        }
+        finish(command, "")
+    };
+    let dir = |name: &str| shown(&workspace.path(name));
+    ash("b", &["bind", "c", "../c"]);
+    ash("b", &["use", "src"]);
+    for from in ["b", "b/src"] {
+        let output = ash(from, &["run", "--", "aid", "pwd"]);
+        assert_eq!(output.body().trim(), dir("b/src"), "{from}: {output:?}");
+        let output = ash(from, &["@c", "--", "aid", "pwd"]);
+        assert_eq!(output.body().trim(), dir("c"), "{from}: {output:?}");
+    }
+    // Another one has its own.
+    let output = ash("a/src", &["@c", "--", "aid", "pwd"]);
+    assert_eq!(output.exit, 125, "{output:?}");
+    for from in ["b/src", "a"] {
+        ash(from, &["end", "--delete-logs"]);
+    }
+}
+
 /// Criterion 91
 #[test]
 fn each_workspace_hears_of_its_own_expired_directory() {

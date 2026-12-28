@@ -402,9 +402,9 @@ ash end                                # [ash] session=task-42 ended (stopped ap
 
 2. `ASH_SESSION`。推荐由 Agent Runner 在每个任务开始时注入。
 
-3. 自动生成：有 `CLAUDE_CODE_SESSION_ID` 时由它生成，否则由当前目录所在 Git worktree 的根目录生成（`<目录名>-<路径哈希>`），不在仓库中则用当前目录。查找方式为向上寻找 `.git`，不调用 `git`。
+3. 自动生成：有 `CLAUDE_CODE_SESSION_ID` 时由它生成，否则由当前目录所在 Git worktree 或 jj workspace 的根目录生成（`<目录名>-<路径哈希>`），不在仓库中则用当前目录。查找方式为向上寻找最近的 `.git` 或 `.jj`，不调用 `git` 与 `jj`。根目录相同时，各版本生成的 ID 必须相同，否则升级会丢失会话。
 
-不使用固定的 `default`：会话保存着别名与编号，互不相干的工作不应共用。按 worktree 生成 ID 时，从另一个仓库调用 `ash` 会进入另一个会话，跨仓库工作应设置 `ASH_SESSION`。同一会话内的子 Agent 按共用会话处理：各在自己的 git worktree 或 jj workspace 中工作时，各有自己的会话目录；在同一工作区中同时工作时，应各自设置 `ASH_SESSION`，或使用 `-C`。
+不使用固定的 `default`：会话保存着别名与编号，互不相干的工作不应共用。按工作区生成 ID 时，从另一个仓库调用 `ash` 会进入另一个会话，跨仓库工作应设置 `ASH_SESSION`。同一会话内的子 Agent 按共用会话处理：各在自己的 git worktree 或 jj workspace 中工作时，各有自己的会话目录；在同一工作区中同时工作时，应各自设置 `ASH_SESSION`，或使用 `-C`。
 
 ID 只允许字母、数字、`.`、`_`、`-`，且不得为 `.` 或 `..`，避免逃逸状态目录。
 
@@ -1374,6 +1374,12 @@ Phase 6.1 中的合并、不多于原文、出错时显示原文与本地统计�
 
 * [ ] 折叠输出不漏失败的用例及其原因；覆盖第 7 节 Phase 6.8 各项。
 
+### Phase 6.9 — 没有 `.git` 的 jj workspace
+
+范围：3.6 中的会话 ID，来自读代码时的发现。
+
+* [ ] 只有 `.jj` 的工作区，各子目录使用同一个会话；覆盖第 7 节 Phase 6.9 各项。
+
 ### Phase 7 — 分发与生态 (v0.7.0)
 
 * [ ] 由 GitHub Actions 自动构建 `aarch64-apple-darwin`、`x86_64-unknown-linux-musl` 与 `aarch64-unknown-linux-musl` 的二进制。
@@ -1595,6 +1601,10 @@ Phase 6.1 中的合并、不多于原文、出错时显示原文与本地统计�
 90. **过长的报错**：3,000 字符的报错显示整行；20,000 字符的截断，并给出能看到整行的命令。
 
 91. **各工作区的会话目录**：两个工作区共用一个会话并同时执行 `use` 时，`run` 与 `again` 各自使用自己选定的目录与环境变量，`use -`、`status` 与过期提示也不混淆。从子目录调用时相同；没有选过的工作区在调用时的目录执行。0.6.5 之前写下的 `session.json` 照常使用，旧版本也能读取新的。
+
+**Phase 6.9**
+
+92. **没有 `.git` 的 jj workspace**：没有 `--session`、`ASH_SESSION` 与 `CLAUDE_CODE_SESSION_ID` 时，从只有 `.jj` 的工作区的根目录与子目录调用，使用同一个会话，`bind` 的别名、`use` 的目录与编号都相同；另一个工作区使用另一个会话。根目录的会话 ID 与 0.6.5 相同。
 
 ## 8. 待确认的默认值
 

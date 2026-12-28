@@ -19,8 +19,8 @@ runs:  #16 api exit=101 cargo test | #14 web exit=0 git status --short
 older: 3 runs from before the last end, as in: ash log 3
 ```
 
-- `cwd` is where `ash run` executes a command that names no directory. If `ash use` was never called, that
-  is the directory in which you call `ash`.
+- `cwd` is where `ash run` executes a command that names no directory. If `ash use` was never called in this
+  worktree, that is the directory in which you call `ash`.
 - `slots` are the names from `ash bind`, as in `ash @api`.
 - `jobs` are commands in the background, from `ash start` or because they took long: all that
   run, and the last 5 that have ended. After 30 seconds without output, it says for how long: a
