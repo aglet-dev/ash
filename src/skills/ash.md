@@ -27,7 +27,7 @@ of the command, so there is no need for `echo $?`.
 
 ```sh
 ash run -C api -- cargo test       # here or in other directories
-ash again                          # the last build or test once more, as after a fix
+ash again                          # the last build or test once more
 ash eval 'return ash.slots()'      # a script that runs commands and returns what matters
 ash log 12:22-240                  # lines 22 to 240 of what run 12 has printed
 ash log 12 --tail 50               # its last 50 lines
@@ -57,6 +57,7 @@ ash stats                          # how much of all output was shown
 
 - Name the directory with `ash use` or `-C`. A `cd` never lasts longer than its command.
 - If you send calls at the same time, give each its `-C` or `@NAME`.
+- With names, say what to test again: `ash @web again`.
 - After `--`, every argument reaches the program as it is.
 - Put quotes around a whole command line with `&&`, `|` or `>`, or your own shell takes these.
 - Do not add `| tail`, `| head` or `2>&1`. A long output is cut for you, around the lines that
@@ -67,7 +68,7 @@ ash stats                          # how much of all output was shown
 - For anything only a shell can do, such as `$VAR`, `*.rs` or `for`, use `--shell '...'`.
 - A command that takes more than 15 seconds goes on in the background. `ash` then returns with
   exit code 75 and prints the `ash wait` command that gets the result. Never start it again.
-- To run a server, use `ash start` instead of `&`. It can wait until the server answers.
+- To run a server, use `ash start` instead of `&`.
 - When you would need several calls and only a part of what they print, use `ash eval`.
 - Commands have no input, so one that asks a question does not hang.
 

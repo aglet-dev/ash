@@ -2,13 +2,13 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::env_file;
 use crate::model::{Error, ErrorCode};
-use crate::session::State;
+use crate::session::{State, is_name};
 use crate::text::Text;
 
 pub type Variables = BTreeMap<String, Text>;
@@ -98,6 +98,20 @@ impl Place {
         }
     }
 
+    /// A directory below that of a name, with the same variables.
+    pub fn within(self, rest: &Path) -> Result<Self, Error> {
+        if rest.as_os_str().is_empty() {
+            return Ok(self);
+        }
+        let label = format!("{}/{}", self.label, rest.display());
+        let dir = directory_as(&format!("@{label}"), &self.dir.as_path().join(rest))?;
+        Ok(Self {
+            label,
+            dir: dir.into(),
+            ..self
+        })
+    }
+
     /// The variables for its commands, as the files have them now.
     pub fn variables(&self) -> Result<Variables, Error> {
         let mut all = env_file::variables(&self.env)?;
@@ -131,9 +145,12 @@ fn plain(path: PathBuf) -> PathBuf {
 /// The whole path of a directory that was given relative to `current`, or why it
 /// cannot be used.
 pub fn directory(given: &Path, current: &Path) -> Result<PathBuf, Error> {
-    let shown = given.display();
+    directory_as(&given.display().to_string(), &current.join(given))
+}
+
+fn directory_as(shown: &str, path: &Path) -> Result<PathBuf, Error> {
     let failed = |problem: String| Err(Error::new(ErrorCode::Directory, problem));
-    match whole_path(&current.join(given)) {
+    match whole_path(path) {
         Ok(dir) if dir.is_dir() => Ok(dir),
         Ok(_) => failed(format!("not a directory: {shown}")),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -141,6 +158,51 @@ pub fn directory(given: &Path, current: &Path) -> Result<PathBuf, Error> {
         }
         Err(error) => failed(format!("cannot use the directory {shown}: {error}")),
     }
+}
+
+/// The name that a path starts with, and what follows, as in `@lib/src`. `./@lib/src`
+/// has none.
+pub fn split_name(path: &Path) -> Option<(&str, &Path)> {
+    let mut parts = path.components();
+    let Some(Component::Normal(first)) = parts.next() else {
+        return None;
+    };
+    let name = first.to_str()?.strip_prefix('@')?;
+    is_name(name).then_some((name, parts.as_path()))
+}
+
+/// The directory that somebody has given, which can be a name or start with one. It
+/// means the same as for `ard` and `aed`, and has the variables of the name.
+pub fn place_of(given: &Path, state: &State, current: &Path) -> Result<Place, Error> {
+    let plain = || {
+        let dir = directory(given, current).map_err(|error| Error {
+            message: error.message + &state.nearby(given),
+            ..error
+        });
+        dir.map(Place::new)
+    };
+    let Some((name, rest)) = split_name(given) else {
+        return plain();
+    };
+    let beside = current.join(format!("@{name}")).is_dir();
+    if !state.slots.contains_key(name) && beside {
+        return plain();
+    }
+    let slot = state.slot(name)?;
+    let failed = |problem: &str| {
+        let shown = given.display();
+        let message = format!("{shown}: '@{name}' is {}{problem}", slot.dir.shown());
+        Err(Error::new(ErrorCode::Slot, message))
+    };
+    if beside {
+        return failed(&format!(
+            ", and there is a directory called that here, too; for the latter, write ./@{name}"
+        ));
+    }
+    if rest.components().any(|part| part == Component::ParentDir) {
+        return failed("; '..' cannot follow a name");
+    }
+    slot.within(rest)
 }
 
 /// Finds every directory before anything runs. Two that are the same, with the
@@ -155,10 +217,13 @@ pub fn resolve(aims: &[Aim], state: &State, current: &Path) -> Result<Vec<Place>
     let mut code = ErrorCode::Directory;
     for aim in aims {
         let found = match aim {
-            Aim::Dir(dir) => match directory(dir, current) {
-                Ok(dir) => vec![Place::new(dir)],
+            Aim::Dir(dir) => match place_of(dir, state, current) {
+                Ok(place) => vec![place],
                 Err(error) => {
-                    problems.push(error.message + &state.nearby(dir));
+                    if error.code != ErrorCode::Directory {
+                        code = error.code;
+                    }
+                    problems.push(error.message);
                     continue;
                 }
             },
@@ -201,6 +266,25 @@ pub fn resolve(aims: &[Aim], state: &State, current: &Path) -> Result<Vec<Place>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_is_told_from_other_paths() {
+        for (path, expected) in [
+            ("@lib/src/a.rs", Some(("lib", "src/a.rs"))),
+            ("@lib", Some(("lib", ""))),
+            ("@lib/", Some(("lib", ""))),
+            ("./@lib/a", None),
+            ("x/@lib/a", None),
+            ("/@lib/a", None),
+            ("@Lib/a", None),
+            ("@12/a", None),
+            ("@lib.rs", None),
+            ("lib/a", None),
+        ] {
+            let expected = expected.map(|(name, rest)| (name, Path::new(rest)));
+            assert_eq!(split_name(Path::new(path)), expected, "{path}");
+        }
+    }
 
     #[test]
     fn verbatim_paths_become_plain_ones() {

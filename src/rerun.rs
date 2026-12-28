@@ -24,7 +24,7 @@ use crate::protocol::{Job, Status};
 use crate::record::Record;
 use crate::results::Shown as Reasons;
 use crate::secrets::Secrets;
-use crate::session::{Id, Position, Session, State};
+use crate::session::{Id, Position, Session, Slot, State, workspace};
 use crate::summary::{self, Summary};
 use crate::targets::{Origin, Place, directory};
 use crate::text::{ash, command_line, listed};
@@ -130,24 +130,40 @@ pub struct Chosen {
     pub note: Option<String>,
 }
 
+/// How somebody says what to repeat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Which {
+    /// The latest build, test or the like.
+    Latest,
+    /// The latest of those that ran in the directory with this name.
+    In(String),
+    /// This one, whatever it is.
+    Run(Id),
+}
+
 /// The runs that `ash again` repeats, each with what is to run of it: that one as
 /// it was, or all of the latest call since the session has begun that was a build, a
 /// test or the like. An older one may belong to another task, and one from another
 /// workspace to another agent.
 ///
 /// Without a number, it goes on after a change. So whatever else has run since does
-/// not count, and nothing that changes something happens twice.
-pub fn chosen(id: Option<&Id>, session: &Session, first_run: u64) -> Result<Chosen, Error> {
-    let latest = session.find(id)?;
-    if id.is_some() {
+/// not count, and nothing that changes something happens twice. If tests ran in
+/// several areas, nothing says where the change was, and those of another one could
+/// pass without it.
+pub fn chosen(which: &Which, session: &Session, state: &State) -> Result<Chosen, Error> {
+    if let Which::Run(id) = which {
         return Ok(Chosen {
-            records: vec![latest],
+            records: vec![session.find(Some(id))?],
             without: Vec::new(),
             note: None,
         });
     }
-    let latest = latest.job.run;
-    if latest < first_run {
+    let wanted = match which {
+        Which::In(name) => Some(state.slot(name)?),
+        _ => None,
+    };
+    let latest = session.find(None)?.job.run;
+    if latest < state.first_run {
         let message = format!(
             "nothing has run since the session has ended\nto repeat an earlier run: {}",
             again(latest)
@@ -157,34 +173,35 @@ pub fn chosen(id: Option<&Id>, session: &Session, first_run: u64) -> Result<Chos
     // Those that were passed over, with whether they could have been meant.
     let mut others: Vec<(Record, bool)> = Vec::new();
     let mut elsewhere: Vec<Record> = Vec::new();
-    let mut call = u64::MAX;
-    for run in session.runs() {
-        if run < first_run {
-            break;
-        }
-        // The rest of a call that was looked at
-        if run >= call {
-            continue;
-        }
-        let last = session.find(Some(&Id::Number(run)))?;
-        call = last.job.call;
-        if !session.is_own(&last.job) {
-            elsewhere.push(last);
-            continue;
-        }
-        let (rest, is_known) = match chosen::repeated(&last.job.script) {
-            Repeated::Known(rest) => (rest, true),
-            // What `ash start` runs is a server most of the time.
-            Repeated::Unknown(rest) => {
-                let is_known = last.job.ready.is_none()
-                    && (has_run_before(&last, &rest, session, first_run) || has_tested(&last));
-                (rest, is_known)
+    let mut calls = calls(session, state.first_run);
+    while let Some(records) = calls.next() {
+        let mut records = records?;
+        match &wanted {
+            // Wherever it was called from
+            Some(place) => {
+                records.retain(|record| area(record, state) == Some(place.dir.as_path()));
             }
-            Repeated::Nothing => {
-                others.push((last, false));
+            None if !records.iter().any(|record| session.is_own(&record.job)) => {
+                elsewhere.extend(records.pop());
                 continue;
             }
-            Repeated::Unclear(without) => {
+            None => {}
+        }
+        let Some(last) = records.last() else {
+            continue;
+        };
+        let run = last.job.run;
+        let Rest { script, without } = match judge(last, session, state.first_run) {
+            Judged::Known(rest) => rest,
+            Judged::Possible => {
+                others.extend(records.pop().map(|last| (last, true)));
+                continue;
+            }
+            Judged::Nothing => {
+                others.extend(records.pop().map(|last| (last, false)));
+                continue;
+            }
+            Judged::Unclear(without) => {
                 let without = listed(&without);
                 let message = format!(
                     "#{run} changes something with {without}, and what is left of it without \
@@ -194,14 +211,12 @@ pub fn chosen(id: Option<&Id>, session: &Session, first_run: u64) -> Result<Chos
                 return Err(Error::usage(message));
             }
         };
-        if !is_known {
-            others.push((last, true));
-            continue;
+        if wanted.is_none() {
+            let areas = areas(&records, calls, session, state);
+            if !areas.is_empty() {
+                return Err(Error::usage(choice(&areas, state)));
+            }
         }
-        let records = (call..run).filter_map(|run| session.load(run));
-        let records = records.filter(|record| record.job.call == call);
-        let mut records: Vec<Record> = records.chain([last]).collect();
-        let Rest { script, without } = rest;
         if !without.is_empty() {
             for Record { job, .. } in &mut records {
                 job.takes_stdin &= !chosen::takes_input(&job.script);
@@ -222,10 +237,133 @@ pub fn chosen(id: Option<&Id>, session: &Session, first_run: u64) -> Result<Chos
             note,
         });
     }
-    Err(Error::new(
-        ErrorCode::NotFound,
-        nothing_to_repeat(&others, elsewhere, session),
-    ))
+    let place = wanted.as_ref();
+    let message = nothing_to_repeat(&others, elsewhere, session, place);
+    Err(Error::new(ErrorCode::NotFound, message))
+}
+
+/// The calls since the session has begun, the latest first, each with its runs in
+/// their order.
+fn calls(session: &Session, first_run: u64) -> impl Iterator<Item = Result<Vec<Record>, Error>> {
+    let runs = session.runs().into_iter();
+    let mut runs = runs.take_while(move |run| *run >= first_run).peekable();
+    std::iter::from_fn(move || {
+        let last = match session.find(Some(&Id::Number(runs.next()?))) {
+            Ok(last) => last,
+            Err(error) => return Some(Err(error)),
+        };
+        // It has the number of its first run.
+        let call = last.job.call;
+        let mut records = vec![last];
+        while let Some(run) = runs.next_if(|run| *run >= call) {
+            let record = session.load(run);
+            records.extend(record.filter(|record| record.job.call == call));
+        }
+        records.reverse();
+        Some(Ok(records))
+    })
+}
+
+/// What a run is to `ash again` without a number.
+enum Judged {
+    /// A build, a test or the like, with what is left of it.
+    Known(Rest),
+    /// Maybe one
+    Possible,
+    Nothing,
+    /// What is left is not clear without these steps, which change something.
+    Unclear(Vec<String>),
+}
+
+fn judge(record: &Record, session: &Session, first_run: u64) -> Judged {
+    match chosen::repeated(&record.job.script) {
+        Repeated::Known(rest) => Judged::Known(rest),
+        // What `ash start` runs is a server most of the time.
+        Repeated::Unknown(rest)
+            if record.job.ready.is_none()
+                && (has_run_before(record, &rest, session, first_run) || has_tested(record)) =>
+        {
+            Judged::Known(rest)
+        }
+        Repeated::Unknown(_) => Judged::Possible,
+        Repeated::Nothing => Judged::Nothing,
+        Repeated::Unclear(without) => Judged::Unclear(without),
+    }
+}
+
+/// What a run was about: the innermost directory around it that has a name or is the
+/// top of a repository. Without either, nothing says where the work ends.
+fn area<'a>(record: &'a Record, state: &'a State) -> Option<&'a Path> {
+    let dir = record.job.place.dir.as_path();
+    let named = state.slots.values().map(|slot| slot.dir.as_path());
+    let named = named.filter(|named| dir.starts_with(named));
+    let around = named.chain(workspace(dir));
+    around.max_by_key(|dir| dir.components().count())
+}
+
+/// The latest run of each area in which something ran that could be meant: those of
+/// the call that was found, and of the older ones. None if that call was about all of
+/// them.
+fn areas(
+    found: &[Record],
+    older: impl Iterator<Item = Result<Vec<Record>, Error>>,
+    session: &Session,
+    state: &State,
+) -> Vec<Record> {
+    let is_new = |areas: &[Record], record: &Record| {
+        let is_same = |other: &Record| area(other, state) == area(record, state);
+        !areas.iter().any(is_same)
+    };
+    let mut areas: Vec<Record> = Vec::new();
+    for record in found.iter().rev() {
+        if is_new(&areas, record) {
+            areas.push(record.clone());
+        }
+    }
+    let known = areas.len();
+    for mut records in older.flatten() {
+        if !records.iter().any(|record| session.is_own(&record.job)) {
+            continue;
+        }
+        records.retain(|record| is_new(&areas, record));
+        let judged = records.last();
+        let judged = judged.map(|last| judge(last, session, state.first_run));
+        if !matches!(judged, Some(Judged::Known(_) | Judged::Unclear(_))) {
+            continue;
+        }
+        for record in records.into_iter().rev() {
+            if is_new(&areas, &record) {
+                areas.push(record);
+            }
+        }
+    }
+    match areas.len() == known {
+        true => Vec::new(),
+        false => areas,
+    }
+}
+
+/// Lets somebody choose one of the areas.
+fn choice(areas: &[Record], state: &State) -> String {
+    let lines = areas.iter().map(|record| {
+        let place = &record.job.place;
+        let is_it = |slot: &Slot| Some(slot.dir.as_path()) == area(record, state);
+        let own = place.slot.as_ref();
+        let own = own.filter(|name| state.slots.get(*name).is_some_and(is_it));
+        let named = || state.slots.iter().find(|(_, slot)| is_it(slot));
+        let name = own.or_else(|| named().map(|(name, _)| name));
+        let command = match name {
+            Some(name) => ash(&format!("@{name} again")),
+            None => again(record.job.run),
+        };
+        format!("{command}  # as {} in {}", shown(record), place.dir.shown())
+    });
+    format!(
+        "builds or tests ran in {} workspaces, and nothing says which one is meant\nto repeat the \
+         latest of one:\n{}",
+        areas.len(),
+        lines.collect::<Vec<_>>().join("\n")
+    )
 }
 
 fn again(run: u64) -> String {
@@ -244,6 +382,7 @@ fn nothing_to_repeat(
     others: &[(Record, bool)],
     mut elsewhere: Vec<Record>,
     session: &Session,
+    place: Option<&Place>,
 ) -> String {
     // Those of `ard` and `aed` say less than any other.
     let is_other = |(record, _): &&(Record, bool)| !chosen::is_all_theirs(&record.job.script);
@@ -266,11 +405,22 @@ fn nothing_to_repeat(
                  the same: {}",
                 again(run)
             ),
-            None => "nothing that can be repeated has run so far".to_owned(),
+            None => match place {
+                Some(Place { label, dir, .. }) => {
+                    format!(
+                        "nothing has run in {} so far, which is '@{label}'",
+                        dir.shown()
+                    )
+                }
+                None => "nothing that can be repeated has run so far".to_owned(),
+            },
         };
     };
     latest.truncate(MAX_LATEST);
     let mut text = match &session.caller {
+        _ if let Some(Place { label, .. }) = place => {
+            format!("no run in '@{label}' is known as a build, a test, a check or a linter")
+        }
         Some(caller) if !elsewhere.is_empty() => format!(
             "no run from {} is known as a build, a test, a check or a linter",
             caller.shown()
@@ -297,7 +447,7 @@ fn has_run_before(record: &Record, rest: &Rest, session: &Session, first_run: u6
     let is_same = |other: &Record| {
         let job = &other.job;
         job.place.dir == record.job.place.dir
-            && session.is_own(job)
+            && (session.is_own(job) || job.caller == record.job.caller)
             && job.call != record.job.call
             && match chosen::repeated(&job.script) {
                 Repeated::Unknown(other) => other.script == rest.script,
@@ -340,7 +490,11 @@ pub fn place(job: &Job, state: &State) -> Result<Place, Error> {
             };
             let slot = state.slots.get(name);
             match slot {
-                Some(slot) if slot.dir == place.dir => state.slot(name),
+                // The directory itself, or one below it as in `@api/src`
+                Some(slot) if place.dir.as_path().starts_with(slot.dir.as_path()) => {
+                    let rest = place.dir.as_path().strip_prefix(slot.dir.as_path());
+                    state.slot(name)?.within(rest.unwrap_or(Path::new("")))
+                }
                 Some(slot) => {
                     let now = format!("which now stands for {}", slot.dir.shown());
                     Err(Error::new(ErrorCode::Slot, why(&now)))

@@ -7,6 +7,7 @@ description: Runs an earlier command again in the same directory and with the sa
 
 ```sh
 ash again                  # the latest build, test or the like, in all of its directories
+ash @web again             # the latest that ran in the directory with this name
 ash again 12               # the run with this number, in its one directory
 ash again 12 --full        # show the whole output, not only what has changed
 ```
@@ -23,6 +24,9 @@ ash again 12 --full        # show the whole output, not only what has changed
   loop, nothing runs. With a number, the run is repeated as it was, with everything in it.
 - It only looks at what was called from the same Git worktree or Jujutsu workspace, wherever that
   ran. Other agents may use the same session in another one.
+- If builds or tests have run in several workspaces since the session began, nothing runs, since
+  those of another one could pass without your change. The exit code is 125, and the message has
+  one command for each. A directory with a name counts as a workspace, and so does a repository.
 - The command, the directory and the limits are those of that run. `--timeout`, `--detach-after`
   and the other options below replace one of them, or say what to show.
 - Variables are those that the session or the name has now. If the name stands for another
@@ -33,7 +37,15 @@ ash again 12 --full        # show the whole output, not only what has changed
 - What it has read with `--stdin` is not kept, so give that again.
 - After `ash end`, name the run by its number.
 
-With a number, `ash` does not know whether a command may run twice. Look at it first if it sends,
+## With names
+
+Say which one: `aed apply @web/src/a.ts <<'AED' && ash @web again`. That repeats the latest
+build or test in this directory or below it, whoever ran it and from wherever, and never one of
+another name. `ash @web -- again` runs a program called `again`.
+
+## With a number
+
+`ash` does not know whether that command may run twice. Look at it first if it sends,
 deletes, publishes or migrates something. `ash status` lists the latest ones.
 
 ## When it fails again

@@ -817,10 +817,26 @@ fn a_run_of_another_workspace_is_not_repeated() {
         ],
     );
     repeats("b", 4, "from-b");
-    let output = ash("a", &["again"]);
     let dir = |name: &str| workspace.path(name).display().to_string();
-    for text in ["again #6: ", "again #7: ", &dir("b"), &dir("c")] {
-        assert!(output.out.contains(text), "{text}: {}", output.out);
+    // It also has one of its own, and nothing says which of them is meant.
+    let output = ash("a", &["again"]);
+    assert_eq!((output.exit, &*output.out), (125, ""));
+    for text in [
+        "ran in 3 workspaces, ".to_owned(),
+        format!(
+            "\nash again 7  # as #7 {check} out over-there in {}\n",
+            dir("c")
+        ),
+        format!(
+            "\nash again 6  # as #6 {check} out over-there in {}\n",
+            dir("b")
+        ),
+        format!(
+            "\nash again 5  # as #5 {check} out from-a in {}\n",
+            dir("a")
+        ),
+    ] {
+        assert!(output.error.contains(&text), "{text}: {}", output.error);
     }
 
     // With nothing of its own, it names what the others have run.
@@ -838,7 +854,7 @@ fn a_run_of_another_workspace_is_not_repeated() {
     }
     // The number is enough, and it belongs to this one from then on.
     assert_eq!(ash("a/inner", &["again", "8"]).exit, 0);
-    repeats("a/inner", 11, "from-b");
+    repeats("a/inner", 9, "from-b");
 }
 
 /// Criterion 88: two at the same time, again and again.
@@ -898,4 +914,206 @@ fn without_a_repository_the_directory_counts() {
     fs::write(&record, old.to_string()).unwrap();
     assert_eq!(again("c").exit, 125);
     assert!(again("b").out.contains("again #1: "));
+}
+
+// ----- Names -----
+
+/// Repositories, two of them with a name, and a call from the first.
+fn named() -> (Workspace, String) {
+    let workspace = Workspace::new();
+    let check = check(&workspace);
+    for dir in ["main", "a", "b"] {
+        fs::create_dir_all(workspace.path(dir).join(".git")).unwrap();
+        fs::create_dir_all(workspace.path(dir).join("sub")).unwrap();
+        fs::write(workspace.path(dir).join("code"), format!("{dir} 1\n")).unwrap();
+    }
+    for name in ["a", "b"] {
+        workspace.run(&["bind", name, name]);
+    }
+    (workspace, check)
+}
+
+/// Criterion 93: nobody is told that the tests pass if those were of another one.
+#[test]
+fn again_does_not_guess_between_names() {
+    let (workspace, check) = named();
+    let ash = |args: &[&str]| {
+        let mut command = workspace.command(args);
+        command.current_dir(workspace.path("main"));
+        common::finish(command, "")
+    };
+    let test = ["--", &*check, "print", "code"];
+    let tests = |name: &str| ash(&[&[name], &test[..]].concat());
+    // One alone is clear, wherever it is.
+    tests("@a");
+    assert!(ash(&["again"]).out.contains("[ash] again #1: "));
+    tests("@b");
+    fs::write(workspace.path("a/code"), "a 2\n").unwrap();
+    let output = ash(&["again"]);
+    let dir = |name: &str| workspace.path(name).display().to_string();
+    let expected = format!(
+        "[ash] nothing was run: builds or tests ran in 2 workspaces, and nothing says which one \
+         is meant\nto repeat the latest of one:\nash @b again  # as #3 {check} print code in {}\n\
+         ash @a again  # as #2 {check} print code in {}\n",
+        dir("b"),
+        dir("a")
+    );
+    assert_eq!((output.exit, output.error), (125, expected));
+    assert_eq!(ash(&["again", "--json"]).json()["error"]["code"], "usage");
+
+    // From anywhere, and with options
+    let output = ash(&["@a", "again"]);
+    assert!(output.out.contains("[ash] again #2: "), "{output:?}");
+    assert!(output.out.contains("\na 2\n"), "{output:?}");
+    for args in [
+        &["again", "@a"][..],
+        &["@a", "again", "--full"],
+        &["@a", "--timeout", "1m", "again"],
+        &["--max-chars", "900", "@a", "again", "--fail-fast"],
+    ] {
+        let output = ash(args);
+        assert!(output.out.contains("\na 2\n"), "{args:?}: {output:?}");
+    }
+    let mut command = workspace.command(&["@b", "again"]);
+    command.current_dir(workspace.path("a/sub"));
+    assert!(common::finish(command, "").out.contains("\nb 1\n"));
+
+    // Those of all are one call. After it, one of them alone could be either.
+    ash(&[&["@all"], &test[..]].concat());
+    let output = ash(&["again"]);
+    assert!(output.out.contains("\na 2\n") && output.out.contains("\nb 1\n"));
+    assert!(ash(&["@b", "again"]).out.contains("\nb 1\n"));
+    assert_eq!(ash(&["again"]).exit, 125);
+    // What has no name has a number.
+    ash(&[&["run"], &test[..]].concat());
+    let error = ash(&["again"]).error;
+    let first = format!(
+        "\nash again 15  # as #15 {check} print code in {}\n",
+        dir("main")
+    );
+    assert!(error.contains(&first), "{error}");
+}
+
+/// Criterion 94
+#[test]
+fn again_with_a_name_stays_there() {
+    let (workspace, check) = named();
+    let run = |args: &[&str]| workspace.run(args);
+    let error = |args: &[&str]| {
+        let output = run(args);
+        assert_eq!((output.exit, &*output.out), (125, ""), "{args:?}");
+        output.error
+    };
+    run(&["@b", "--", &check, "print", "code"]);
+    let nothing = error(&["@a", "again"]);
+    assert!(nothing.contains("so far, which is '@a'\n"), "{nothing}");
+    run(&["@a", "aid out x"]);
+    let nothing = error(&["@a", "again"]);
+    assert!(
+        nothing.contains("no run in '@a' is known as a build"),
+        "{nothing}"
+    );
+    assert!(
+        nothing.contains("ash again 2\n") && !nothing.contains("#1"),
+        "{nothing}"
+    );
+
+    // Below it, in whichever way it was named, and without what changes something
+    run(&["run", "-C", "a/sub", "--", &check, "out", "below"]);
+    assert!(run(&["@a", "again"]).out.contains("\nbelow\n"));
+    run(&["@a/sub", "--", &check, "out", "deeper"]);
+    assert!(run(&["@a", "again"]).out.contains("\ndeeper\n"));
+    run(&["@a", &format!("{check} out tested && git push nowhere")]);
+    let output = run(&["@a", "again"]);
+    assert!(output.out.contains(" without git push: "), "{output:?}");
+    // What another agent has repeated there is known by that, too.
+    for _ in 0..2 {
+        let mut command = workspace.command(&["run", "aid out twice"]);
+        command.current_dir(workspace.path("a"));
+        common::finish(command, "");
+    }
+    assert!(run(&["@a", "again"]).out.contains("\ntwice\n"));
+    // The innermost name counts, also in one repository.
+    run(&["bind", "sub", "a/sub"]);
+    run(&["@sub", "--", &check, "out", "sub"]);
+    assert!(run(&["@a", "again"]).out.contains("\ntwice\n"));
+    assert!(run(&["@sub", "again"]).out.contains("\nsub\n"));
+
+    assert!(error(&["@c", "again"]).contains("no directory has the name 'c'"));
+    for args in [["@all", "again"], ["@a/sub", "again"]] {
+        assert!(error(&args).contains("ash @api again"), "{args:?}");
+    }
+    // A program of this name
+    fs::copy(env!("CARGO_BIN_EXE_aid"), workspace.path("a/again")).unwrap();
+    assert_eq!(run(&["@a", "--", "./again", "out", "x"]).body(), "x\n");
+    assert_eq!(run(&["@a", "--", "again"]).exit, 127);
+    assert_eq!(run(&["run", "-s", "a", "again"]).exit, 127);
+}
+
+/// Criterion 95: a directory by its name, as for `ard` and `aed`.
+#[test]
+fn a_name_can_start_a_directory() {
+    let (workspace, _) = named();
+    let run = |args: &[&str]| workspace.run(args);
+    let dir = |name: &str| workspace.path(name).display().to_string();
+    run(&["bind", "a", "a", "--env", "X=1", "--force"]);
+    let print = "aid pwd && aid env X";
+    for (args, expected) in [
+        (&["run", "-C", "@a"][..], "a"),
+        (&["run", "-C", "@a/"], "a"),
+        (&["run", "-C", "@a/sub"], "a/sub"),
+        (&["@a/sub"], "a/sub"),
+    ] {
+        let output = run(&[args, &[print]].concat());
+        let text = format!("{}\nX=1\n", dir(expected));
+        assert_eq!(output.body(), text, "{args:?}: {output:?}");
+    }
+    let json = run(&["run", "-C", "@a/sub", "--json", print]).json();
+    let result = &json["data"]["results"][0];
+    assert_eq!([&result["slot"], &result["dir"]], ["a", &*dir("a/sub")]);
+    // Again with the variables that the name has by then
+    run(&["bind", "a", "a", "--env", "X=2", "--force"]);
+    let output = run(&["again", "5"]);
+    assert!(output.out.contains("\nX=2\n"), "{output:?}");
+
+    let output = run(&["start", "-C", "@a/sub", "job", "--", "aid", "pwd"]);
+    assert!(output.out.contains(&dir("a/sub")), "{output:?}");
+    run(&["bind", "deep", "@a/sub"]);
+    assert_eq!(run(&["@deep", "aid pwd"]).body().trim(), dir("a/sub"));
+    run(&["use", "@a/sub"]);
+    let output = run(&["run", print]);
+    assert_eq!(output.body(), format!("{}\nX=2\n", dir("a/sub")));
+    run(&["end"]);
+
+    // Nothing runs if it is not clear.
+    run(&["bind", "a", "a"]);
+    fs::create_dir(workspace.path("@types")).unwrap();
+    for (given, problem) in [
+        ("@b", "no directory has the name 'b'; there is a\n"),
+        ("@b/sub", "no directory has the name 'b'; there is a\n"),
+        ("@a/../b", "'..' cannot follow a name"),
+        ("@a/none", "no such directory: @a/none\n"),
+        ("@a/code", "not a directory: @a/code\n"),
+        ("./@a", "no such directory: ./@a\n"),
+    ] {
+        let output = run(&["run", "-C", given, "aid touch ran"]);
+        assert_eq!(output.exit, 125, "{given}: {output:?}");
+        assert!(output.error.contains(problem), "{given}: {}", output.error);
+    }
+    // A real directory that no name stands for
+    let types = run(&["run", "-C", "@types", "aid pwd"]);
+    assert_eq!(types.body().trim(), dir("@types"));
+    fs::create_dir(workspace.path("@a")).unwrap();
+    let output = run(&["run", "-C", "@a", "aid pwd"]);
+    assert_eq!(output.exit, 125);
+    assert!(
+        output.error.contains("for the latter, write ./@a\n"),
+        "{output:?}"
+    );
+    assert_eq!(
+        run(&["run", "-C", "./@a", "aid pwd"]).body().trim(),
+        dir("@a")
+    );
+    // This has always been the name.
+    assert_eq!(run(&["@a", "aid pwd"]).body().trim(), dir("a"));
 }

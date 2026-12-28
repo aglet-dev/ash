@@ -17,23 +17,20 @@ use super::tools::Answer;
 use crate::model::{Error, ErrorCode};
 use crate::process;
 use crate::program;
-use crate::session::{Session, is_name};
-use crate::targets::Place;
+use crate::session::Session;
+use crate::targets::{Place, split_name};
 
 /// The first one that knows names.
 const NEEDS: &str = "names such as @lib need aed 0.4.0 or newer";
 /// It only asks two programs for their names, which takes some milliseconds.
 const LIMIT: Duration = Duration::from_secs(10);
 
-/// The name that a path starts with, and what follows. `./@lib/a.rs` has none.
+/// The first part of a path that starts with a name, and what follows.
+/// `./@lib/a.rs` has none.
 pub fn split(path: &Path) -> Option<(&str, &Path)> {
-    let mut parts = path.components();
-    let Some(Component::Normal(first)) = parts.next() else {
-        return None;
-    };
-    let first = first.to_str()?;
-    let name = first.strip_prefix('@')?;
-    is_name(name).then_some((first, parts.as_path()))
+    let (_, rest) = split_name(path)?;
+    let first = path.components().next()?;
+    Some((first.as_os_str().to_str()?, rest))
 }
 
 /// The same place for a program that looks up names itself. It could take
@@ -165,28 +162,4 @@ fn output(args: &[&str], input: &str, place: &Place) -> Result<Vec<u8>, String> 
     let _ = child.wait();
     let text = text.map_err(|_| format!("aed did not answer within {} s", LIMIT.as_secs()))?;
     Ok(text.unwrap_or_default())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_name_is_told_from_other_paths() {
-        for (path, expected) in [
-            ("@lib/src/a.rs", Some(("@lib", "src/a.rs"))),
-            ("@lib", Some(("@lib", ""))),
-            ("@lib/", Some(("@lib", ""))),
-            ("./@lib/a", None),
-            ("x/@lib/a", None),
-            ("/@lib/a", None),
-            ("@Lib/a", None),
-            ("@12/a", None),
-            ("@lib.rs", None),
-            ("lib/a", None),
-        ] {
-            let expected = expected.map(|(name, rest)| (name, Path::new(rest)));
-            assert_eq!(split(Path::new(path)), expected, "{path}");
-        }
-    }
 }

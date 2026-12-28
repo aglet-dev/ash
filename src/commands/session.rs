@@ -11,7 +11,7 @@ use ash::output::{self, Target};
 use ash::protocol::{Left, Status};
 use ash::record::Record;
 use ash::session::{Expired, Position, Session, Slot, State};
-use ash::targets::{Env, directory};
+use ash::targets::{Env, directory, place_of, split_name};
 use ash::text::{Text, ash};
 use serde::Serialize;
 
@@ -82,17 +82,24 @@ fn find(context: &Context, state: &State, given: &Text, env: Env) -> Result<Posi
         let env = if env.is_empty() { previous.env } else { env };
         return Ok(Position { env, ..previous });
     }
-    if let Some(name) = text.strip_prefix('@') {
-        let place = state.slot(name)?;
+    let path = given.as_path();
+    let is_there = || context.current.join(path).is_dir();
+    let name = text.strip_prefix('@').filter(|name| !name.contains('/'));
+    let place = match name {
+        Some(name) if state.slots.contains_key(name) || !is_there() => Some(state.slot(name)?),
+        _ if split_name(path).is_some() => Some(place_of(path, state, &context.current)?),
+        _ => None,
+    };
+    if let Some(place) = place {
         let mut all = place.env;
         all.extend(env);
         return Ok(Position {
             cwd: place.dir,
-            cwd_slot: place.slot,
+            // Not for one below that of the name
+            cwd_slot: place.slot.filter(|slot| *slot == place.label),
             env: all,
         });
     }
-    let path = given.as_path();
     let dir = directory(path, &context.current).map_err(|error| {
         let near = match state.slots.contains_key(&*text) {
             true => format!("\nthe name needs an @: {}", ash(&format!("use @{text}"))),
@@ -160,12 +167,8 @@ pub fn bind(context: &Context, args: BindArgs) -> Result<Response, Error> {
     let env = env.parse(&context.current)?;
     let session = context.session()?;
     let (slot, note) = session.update(|state| {
-        let dir = directory(&dir, &context.current).map_err(|error| Error {
-            message: error.message + &state.nearby(&dir),
-            ..error
-        })?;
         let slot = Slot {
-            dir: dir.into(),
+            dir: place_of(&dir, state, &context.current)?.dir,
             env,
         };
         let old = state.slots.get(&name).filter(|old| **old != slot);

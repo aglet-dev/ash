@@ -49,8 +49,8 @@ What the script returns is printed as JSON, or else what it has written with `co
 - `['git', 'status']` is a program with its arguments.
 - `'cargo build && cargo test'` is a command line, as after `ash run`.
 - `{ shell: 'echo $HOME' }` goes to the shell.
-- `cwd` counts from where you call `ash`, and `slot` is a name from `ash bind`. Without them, it is
-  the directory of `-C`, `-s` or `ash use`.
+- `cwd` counts from where you call `ash`, or is as `@api/src`. `slot` is a name of `ash bind`.
+  Without them, that of `-C`, `-s` or `ash use`.
 - A command that fails is a result with its `code`, and no exception: 124 is a time limit, 127 an
   unknown program. What throws is a wrong call, and a job that ends or is not ready in time. The
   error has a `code` and often a `logPath`.

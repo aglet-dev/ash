@@ -40,9 +40,9 @@ most, and `-j 1` runs one after the other. The output comes in the order of the 
 line, never mixed. One failure does not stop the others, unless you add `--fail-fast`: then the
 others are ended or not started.
 
-If `ash bind` has given directories names, `ash @api -- cargo test` runs in one of them with its
-variables, and `ash @all -- git status` in all. Options come before the command. `-s api` does
-the same, also next to `-C`.
+With names of `ash bind`, `ash @api -- cargo test` runs in one of them with its variables,
+ and `ash @all -- git status` in all. Options come before the command. `-s api` and
+`-C @api` do the same, and `-C @api/src` is below it.
 
 ## Variables
 

@@ -230,6 +230,7 @@ refused.
 ash again              # the latest build, test or the like, in all of its directories
 ash again 12           # run 12, in its one directory
 ash again --full       # with the whole output
+ash @web again         # the latest one in the directory with this name
 ```
 
 `ash again` takes the command, the directory and the limits of an earlier run. Variables are
@@ -255,7 +256,23 @@ Agents that work at the same time often share a session, each in a worktree of i
 what was called from the same Git worktree or Jujutsu workspace, also if it ran somewhere else, as with `-C ../lib`.
 Outside of any repository, the directory and those in it count.
 
-A change and its test are one call:
+If builds or tests have run in several workspaces since the session began, `ash again` runs nothing. The tests of
+another one would pass without your change, and look as if it was right. The message has a command for each:
+
+```text
+$ ash again
+[ash] nothing was run: builds or tests ran in 2 workspaces, and nothing says which one is meant
+to repeat the latest of one:
+ash @web again  # as #14 npm test in /repo/web
+ash @api again  # as #13 cargo test in /repo/api
+```
+
+A directory with a name counts as a workspace here, and so does the top of a repository; the innermost one around a
+run is its own. A call for several directories at once, as with `ash @all`, is repeated in all of them. `ash @web again`
+repeats the latest build or test in this directory, whoever ran it and from wherever, and never one of another
+name. `ash @web -- again` runs a program called `again`.
+
+A change and its test are one call. With names, it ends in `&& ash @web again`:
 
 ```text
 aed apply src/lib.rs <<'AED' && ash again
@@ -392,6 +409,7 @@ ash run -- cargo test
 ash use -                                # back to the directory before
 ash bind web ./web                       # a name for a directory
 ash @web -- git status --short           # run there; ash @all for all names
+ash run -C @web/src -- ls                # in a directory below it
 ash status                               # where am I, what runs, what ran last
 ash end                                  # end all processes, keep the logs
 ash end --delete-logs                    # delete the logs too
@@ -404,7 +422,13 @@ or Jujutsu workspace that you are in. Values of variables are kept there in plai
 
 The directory of `ash use` holds for calls from the same Git worktree or Jujutsu workspace, so that agents
 with a worktree each do not send each other elsewhere. Calls from outside of any repository go by what was
-chosen last, unless something was chosen there. The names are shared, and `ash end` ends the session for all.
+chosen last, unless something was chosen there.
+
+A directory can start with a name wherever `ash` takes one, as for `ard` and `aed`: `-C @web/src`, `ash use @web/src`,
+`ash bind src @web/src`, or `cwd` in a script. A name that nobody has given is an error, and so is one that is also
+the name of a directory right there. For the latter, write `./@web`.
+
+The names are shared by all of a session, and `ash end` ends it for all.
 
 `ash end` forgets the directories and the names, and `ash run` then runs where it is called. The logs stay
 for 7 days after each run, and the numbers go on, so `ash log 12` still prints run 12, and `ash again 12`

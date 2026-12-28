@@ -21,7 +21,11 @@ pub fn again(context: &Context, args: AgainArgs, called_at: Instant) -> Result<R
     let given = args.how.limits(&context.limits)?;
     let session = context.session()?;
     let state = session.state()?;
-    let chosen = rerun::chosen(args.run.as_ref(), &session, state.first_run)?;
+    let chosen = rerun::chosen(
+        &args.which.unwrap_or(rerun::Which::Latest),
+        &session,
+        &state,
+    )?;
     let records = chosen.records.into_iter();
     let jobs: Vec<Job> = records.map(|record| record.job).collect();
     let places = jobs.iter().map(|job| rerun::place(job, &state));

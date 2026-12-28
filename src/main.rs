@@ -19,9 +19,13 @@ fn main() -> ExitCode {
     let called_at = Instant::now();
     ash::embed::init();
     let mut args: Vec<OsString> = std::env::args_os().collect();
+    let as_given = args.clone();
     args = cli::replace_slot(args);
     let mut definition = Cli::definition();
-    let given = cli::given_command(&definition, &args);
+    let mut given = cli::given_command(&definition, &args);
+    if let Some(again) = given.and_then(|given| cli::replace_again(&as_given, &args, given)) {
+        (args, given) = (again, None);
+    }
     let own = &args[..given.map_or(args.len(), |given| given.start)];
     let is_json = own.iter().any(|arg| arg == "--json");
     if let Some((name, rest)) = cli::command_of(&args)

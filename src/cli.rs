@@ -12,8 +12,9 @@ use ash::env_file;
 use ash::http::Url;
 use ash::jobs::Which;
 use ash::model::Error;
+use ash::rerun;
 use ash::session::{Id, is_name};
-use ash::targets::{Aim, Env};
+use ash::targets::{Aim, Env, split_name};
 use ash::text::Text;
 use clap::{Arg, ArgMatches, Command, CommandFactory, Parser};
 
@@ -52,7 +53,7 @@ pub enum Subcommand {
     )]
     Run(RunArgs),
     /// Run a command again, in the same directory and with the same options
-    #[command(override_usage = "ash again [OPTIONS] [RUN]")]
+    #[command(override_usage = "ash again [OPTIONS] [RUN]\nash @NAME again [OPTIONS]")]
     Again(AgainArgs),
     /// Run a script that runs commands and returns what matters
     #[command(
@@ -224,9 +225,9 @@ pub struct RunArgs {
 #[derive(clap::Args)]
 pub struct AgainArgs {
     /// The number of a run or the name of a job [default: all runs of the latest
-    /// call]
-    #[arg(value_name = "RUN", value_parser = Id::parse)]
-    pub run: Option<Id>,
+    /// call]. `ash again @NAME` is the same as `ash @NAME again`
+    #[arg(value_name = "RUN", value_parser = parse_repeated)]
+    pub which: Option<rerun::Which>,
 
     #[command(flatten)]
     pub how: HowArgs,
@@ -500,6 +501,15 @@ impl EnvArgs {
     }
 }
 
+/// `12`, `api-srv` or `@api`
+fn parse_repeated(text: &str) -> Result<rerun::Which, String> {
+    match text.strip_prefix('@') {
+        Some(name) if is_name(name) && name != "all" => Ok(rerun::Which::In(name.to_owned())),
+        Some(_) => Err("it takes one name and nothing else, as in: ash @api again".to_owned()),
+        None => Id::parse(text).map(rerun::Which::Run),
+    }
+}
+
 fn parse_slot(name: &str) -> Result<String, String> {
     if name == "all" {
         return Err("'all' stands for every directory that has a name".to_owned());
@@ -546,11 +556,34 @@ pub fn replace_slot(args: Vec<OsString>) -> Vec<OsString> {
     };
     let words = match name {
         "all" => vec!["run".into(), "--all".into()],
+        _ if name.contains('/') && split_name(Path::new(&args[at])).is_some() => {
+            vec!["run".into(), "-C".into(), args[at].clone()]
+        }
         name => vec!["run".into(), "-s".into(), name.into()],
     };
     let mut args = args;
     args.splice(at..=at, words);
     args
+}
+
+/// `ash @api again --full` becomes `ash again @api --full`, while `ash @api -- again`
+/// runs a program. `args` is as it was given, and `replaced` as `replace_slot` has
+/// made it.
+pub fn replace_again(
+    args: &[OsString],
+    replaced: &[OsString],
+    given: Given,
+) -> Option<Vec<OsString>> {
+    let at = command_index(args)?;
+    // What stands before the command is the same length in both, seen from its end.
+    let rest = &replaced[given.start..];
+    if given.has_dashes || args[at].to_str()?.strip_prefix('@').is_none() || rest[0] != "again" {
+        return None;
+    }
+    let options = &args[at + 1..args.len() - rest.len()];
+    let words = [OsString::from("again"), args[at].clone()];
+    let all = args[..at].iter().chain(&words).chain(options);
+    Some(all.chain(&rest[1..]).cloned().collect())
 }
 
 fn parse_job(name: &str) -> Result<String, String> {

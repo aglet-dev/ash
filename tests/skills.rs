@@ -231,7 +231,7 @@ fn project() -> Workspace {
     for _ in 2..12 {
         workspace.aid(&["print", &file]);
     }
-    std::fs::create_dir_all(workspace.path("services/api")).unwrap();
+    std::fs::create_dir_all(workspace.path("services/api/src")).unwrap();
     // `npm run dev -- --port PORT` is a server.
     let npm = workspace.put("bin-npm", "#!/bin/sh\nexec aid http \"$5\" 200\n");
     let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
@@ -262,6 +262,13 @@ fn every_example_works() {
         for example in examples(&text) {
             if example.contains("SKILL.md") || !done.insert(example.clone()) {
                 continue;
+            }
+            // What it repeats
+            if let Some((name, _)) = example.split_once(" again ")
+                && let Some(name) = name.strip_prefix("ash @")
+            {
+                let test = format!("@{name}");
+                workspace.run(&[&test, "--", "cargo", "test", "--offline"]);
             }
             // Through a shell, which is where an agent writes it.
             let mut command = std::process::Command::new("sh");

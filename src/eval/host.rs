@@ -31,7 +31,7 @@ use crate::results;
 use crate::secrets::Secrets;
 use crate::session::{Id, Session};
 use crate::supervisor::STOP_GRACE;
-use crate::targets::{Place, directory};
+use crate::targets::{Place, place_of};
 use crate::text::Text;
 
 /// Bytes that a script gets of each stream. What came before is in the log.
@@ -465,7 +465,7 @@ impl Host {
         let mut place = match (slot, cwd) {
             (Some(_), Some(_)) => return Err(args.wrong("give either slot or cwd")),
             (Some(slot), None) => self.session.state()?.slot(&slot)?,
-            (None, Some(cwd)) => Place::new(directory(Path::new(&cwd), &self.current)?),
+            (None, Some(cwd)) => place_of(Path::new(&cwd), &self.session.state()?, &self.current)?,
             (None, None) => self.place.clone(),
         };
         for (name, value) in env.unwrap_or_default() {
