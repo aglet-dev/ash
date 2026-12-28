@@ -179,7 +179,7 @@ fn given_dirs(aims: &[Aim], session: &Session, context: &Context) -> Vec<PathBuf
         return given.unwrap_or_default();
     };
     match given {
-        Some(given) if !given.is_empty() || state.current.is_none() => given,
+        Some(given) if !given.is_empty() || state.current().is_none() => given,
         _ => {
             let places = targets::resolve(aims, &state, &context.current);
             let places = places.into_iter().flatten();

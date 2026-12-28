@@ -39,12 +39,16 @@ const LOCK_TRIES: usize = 1000;
 pub struct State {
     schema: u32,
     pub session_id: String,
-    /// What `ash use` has chosen.
+    /// What `ash use` has chosen last, from wherever. Versions before 0.6.5 only know
+    /// this one, and see `older`.
     #[serde(default)]
-    pub current: Option<Position>,
-    /// Where `ash use -` goes back to.
+    current: Option<Position>,
+    /// Where `ash use -` goes back to from there.
     #[serde(default)]
-    pub previous: Option<Position>,
+    previous: Option<Position>,
+    /// What it has chosen in each workspace, the latest at the end.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    choices: Vec<Choice>,
     #[serde(default)]
     pub slots: BTreeMap<String, Slot>,
     pub next_run: u64,
@@ -65,6 +69,9 @@ pub struct State {
     /// What a newer version keeps here. This one only hands it on.
     #[serde(flatten)]
     others: serde_json::Map<String, serde_json::Value>,
+    /// The workspace of the call that has read this, if it came from one.
+    #[serde(skip)]
+    caller: Option<Text>,
 }
 
 fn default_ttl_ms() -> u64 {
@@ -79,6 +86,29 @@ pub struct Position {
     pub cwd_slot: Option<String>,
     #[serde(default, skip_serializing_if = "Env::is_empty")]
     pub env: Env,
+}
+
+/// What `ash use` has chosen in a workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Choice {
+    /// All calls from outside of any repository share one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    caller: Option<Text>,
+    current: Position,
+    /// Where `ash use -` goes back to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous: Option<Position>,
+}
+
+impl Choice {
+    fn lose(self) -> Lost {
+        Lost {
+            caller: self.caller,
+            env: self.current.env.names(),
+            env_files: self.current.env.paths(),
+            cwd: self.current.cwd,
+        }
+    }
 }
 
 /// A directory with a name.
@@ -101,6 +131,40 @@ pub struct Expired {
     /// Jobs that ran until then.
     pub stopped: Vec<String>,
     pub ttl_ms: u64,
+    /// What was chosen in each workspace, while `cwd` is what was chosen last.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    choices: Vec<Lost>,
+}
+
+/// A choice of an expired session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Lost {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    caller: Option<Text>,
+    cwd: Text,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    env: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    env_files: Vec<String>,
+}
+
+/// Which of the choices counts for a call, each with its workspace and its directory.
+///
+/// Agents that share a session work in a workspace each, and none of them goes where
+/// another has. Outside of any repository, nothing says whose call it is.
+fn chosen<'a, T>(
+    choices: &'a [T],
+    caller: Option<&Text>,
+    of: impl Fn(&'a T) -> (Option<&'a Text>, &'a Text),
+) -> Option<&'a T> {
+    let own = choices.iter().find(|choice| of(choice).0 == caller);
+    own.or_else(|| match caller.map(Text::as_path) {
+        Some(caller) => choices.iter().find(|choice| {
+            let (from, cwd) = of(choice);
+            from.is_none() && workspace(cwd.as_path()) == Some(caller)
+        }),
+        None => choices.last(),
+    })
 }
 
 impl State {
@@ -110,6 +174,7 @@ impl State {
             session_id: session_id.to_owned(),
             current: None,
             previous: None,
+            choices: Vec::new(),
             slots: BTreeMap::new(),
             next_run: 1,
             first_run: 1,
@@ -117,13 +182,133 @@ impl State {
             expired: None,
             ttl_ms: default_ttl_ms(),
             others: serde_json::Map::new(),
+            caller: None,
         }
+    }
+
+    fn choice(&self) -> Option<&Choice> {
+        chosen(&self.choices, self.caller.as_ref(), |choice| {
+            (choice.caller.as_ref(), &choice.current.cwd)
+        })
+    }
+
+    /// What a version before 0.6.5 has chosen, which did not write down from where. It
+    /// holds for every call that has nothing of its own.
+    fn older(&self) -> Option<&Position> {
+        let last = self.choices.last().map(|choice| &choice.current);
+        self.current
+            .as_ref()
+            .filter(|current| last != Some(current))
+    }
+
+    /// Before something else takes its place, it goes to the workspace that it is in,
+    /// which has most likely chosen it.
+    fn keep_older(&mut self) {
+        let Some(current) = self.older().cloned() else {
+            return;
+        };
+        let caller = workspace(current.cwd.as_path()).map(|dir| Text::from(dir.to_owned()));
+        if caller.is_some() && self.choices.iter().all(|choice| choice.caller != caller) {
+            self.choices.push(Choice {
+                caller,
+                current,
+                previous: self.previous.clone(),
+            });
+        }
+    }
+
+    /// What `ash use` has chosen for calls like this one.
+    pub fn current(&self) -> Option<&Position> {
+        let choice = self.choice().map(|choice| &choice.current);
+        choice.or_else(|| self.older())
+    }
+
+    /// Where `ash use -` goes back to.
+    pub fn previous(&self) -> Option<&Position> {
+        match self.choice() {
+            Some(choice) => choice.previous.as_ref(),
+            None => self.older().and(self.previous.as_ref()),
+        }
+    }
+
+    /// Goes to a directory. `called_in` is where commands ran until then, if none was
+    /// chosen.
+    pub fn choose(&mut self, position: Position, called_in: Option<PathBuf>) {
+        let old = self.current().cloned().or_else(|| {
+            Some(Position {
+                cwd: called_in?.into(),
+                cwd_slot: None,
+                env: Env::default(),
+            })
+        });
+        let previous = match old.filter(|old| old.cwd != position.cwd) {
+            Some(old) => Some(old),
+            // Going to the same directory again does not forget the one before.
+            None => self.previous().cloned(),
+        };
+        self.keep_older();
+        (self.current, self.previous) = (Some(position.clone()), previous.clone());
+        self.choices.retain(|choice| choice.caller != self.caller);
+        self.choices.push(Choice {
+            caller: self.caller.clone(),
+            current: position,
+            previous,
+        });
+        // Those from other workspaces still have to hear that theirs is gone.
+        self.expired = self.expired.take().and_then(|mut expired| {
+            expired.choices.retain(|lost| lost.caller != self.caller);
+            (expired.cwd, expired.env, expired.env_files) = Default::default();
+            (!expired.choices.is_empty()).then_some(expired)
+        });
+    }
+
+    /// What calls like this one have lost when the session expired.
+    pub fn expired(&self) -> Option<Expired> {
+        let mut expired = self.expired.clone()?;
+        let choices = std::mem::take(&mut expired.choices);
+        let lost = chosen(&choices, self.caller.as_ref(), |lost| {
+            (lost.caller.as_ref(), &lost.cwd)
+        });
+        let last = choices.last().map(|lost| &lost.cwd);
+        if let Some(lost) = lost.cloned() {
+            expired.cwd = Some(lost.cwd);
+            (expired.env, expired.env_files) = (lost.env, lost.env_files);
+        } else if last.is_some() && last == expired.cwd.as_ref() {
+            // Chosen by others, see `older`
+            (expired.cwd, expired.env, expired.env_files) = Default::default();
+        }
+        Some(expired)
+    }
+
+    /// What to say about a session that expires after `ttl_ms`, if it was about
+    /// anything. `stopped` are its jobs that ran until now.
+    pub fn expire(self, stopped: Vec<String>, ttl_ms: u64) -> Option<Expired> {
+        let slots = self.slots.into_iter();
+        let (cwd, env) = match self.current {
+            Some(position) => (Some(position.cwd), position.env),
+            None => Default::default(),
+        };
+        let note = Expired {
+            env: env.names(),
+            env_files: env.paths(),
+            cwd,
+            slots: slots.map(|(name, slot)| (name, slot.dir)).collect(),
+            stopped,
+            ttl_ms,
+            choices: self.choices.into_iter().map(Choice::lose).collect(),
+        };
+        let is_needed = note.cwd.is_some()
+            || !note.choices.is_empty()
+            || !note.slots.is_empty()
+            || !note.stopped.is_empty();
+        is_needed.then_some(note)
     }
 
     /// Whether nothing was done since the session has ended, or ever.
     pub fn is_unused(&self) -> bool {
         self.current.is_none()
             && self.previous.is_none()
+            && self.choices.is_empty()
             && self.slots.is_empty()
             && self.jobs.is_empty()
             && self.first_run == self.next_run
@@ -132,12 +317,14 @@ impl State {
     /// Where a command runs that names no directory. `called_in` is where `ash`
     /// was called.
     pub fn place(&self, called_in: &Path) -> Result<Place, Error> {
-        if let Some(expired) = &self.expired
+        // After it has chosen again, the note is only there for others.
+        let is_chosen = self.current().is_some();
+        if let Some(expired) = self.expired().filter(|_| !is_chosen)
             && let Some(cwd) = &expired.cwd
         {
-            return Err(Error::new(ErrorCode::Expired, self.explain(expired, cwd)));
+            return Err(Error::new(ErrorCode::Expired, self.explain(&expired, cwd)));
         }
-        let Some(position) = &self.current else {
+        let Some(position) = self.current() else {
             let dir = crate::targets::whole_path(called_in).map_err(|error| {
                 let message = format!("cannot use the current directory: {error}");
                 Error::new(ErrorCode::Directory, message)
@@ -233,7 +420,7 @@ impl State {
 
     /// A relative path may have been meant from the directory of the session.
     pub fn nearby(&self, given: &Path) -> String {
-        let place = self.current.as_ref().filter(|_| given.is_relative());
+        let place = self.current().filter(|_| given.is_relative());
         let place = place.map(|position| position.cwd.as_path().join(given));
         match place.filter(|dir| dir.is_dir()) {
             Some(dir) => format!(
@@ -347,6 +534,12 @@ impl Session {
         is_same(caller) || workspace(caller).is_none() && workspace(own).is_some() && is_same(place)
     }
 
+    /// From which this call came, if it was one.
+    fn workspace(&self) -> Option<Text> {
+        let is_one = |dir: &&Text| workspace(dir.as_path()).is_some();
+        self.caller.as_ref().filter(is_one).cloned()
+    }
+
     /// Finds the session of this call. It only comes into being with something
     /// to keep. `given` is the ID from the command line, and `dir` is where `ash`
     /// was called.
@@ -454,6 +647,7 @@ impl Session {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let mut state = State::new(&self.id);
+                state.caller = self.workspace();
                 // No number is given out twice.
                 state.next_run = self.unused_number();
                 return Ok(state);
@@ -464,7 +658,11 @@ impl Session {
             return Err(self.newer(&path.display().to_string()));
         }
         // Going on without it could run a command in another directory.
-        serde_json::from_slice(&bytes).map_err(|error| {
+        let state = serde_json::from_slice(&bytes).map(|state| State {
+            caller: self.workspace(),
+            ..state
+        });
+        state.map_err(|error| {
             let message = match voice::is_own() {
                 true => format!(
                     "the state of session {} is damaged: {error}\nto start it anew: {}",
