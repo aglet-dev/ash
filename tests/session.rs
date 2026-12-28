@@ -654,6 +654,222 @@ fn a_process_with_a_used_number_is_left_alone() {
     assert!(all_gone(&processes, Duration::ZERO));
 }
 
+// ----- Workspaces that share a session -----
+
+/// Two repositories, one inside of the first, and one directory outside of any.
+fn workspaces() -> Workspace {
+    let workspace = Workspace::new();
+    for dir in ["a/src", "a/inner/.git", "b/.jj", "b/src"] {
+        std::fs::create_dir_all(workspace.path(dir)).unwrap();
+    }
+    std::fs::write(workspace.path("a/.git"), "gitdir: elsewhere\n").unwrap();
+    workspace
+}
+
+fn call_from(workspace: &Workspace, dir: &str, env: &[(&str, &str)], args: &[&str]) -> Output {
+    let mut command = workspace.command(args);
+    command.current_dir(workspace.path(dir));
+    command.envs(env.iter().copied());
+    finish(command, "")
+}
+
+/// Criterion 91
+#[test]
+fn each_workspace_has_a_directory_of_its_own() {
+    let workspace = workspaces();
+    let ash = |dir: &str, args: &[&str]| call_from(&workspace, dir, &[], args);
+    let dir = |name: &str| shown(&workspace.path(name));
+    let runs_in = |from: &str, expected: &str| {
+        let output = ash(from, &["run", "--", "aid", "pwd"]);
+        assert_eq!(output.body().trim(), dir(expected), "{from}: {output:?}");
+    };
+    ash("a", &["use", "src", "--env", "X=from-a"]);
+    runs_in("a", "a/src");
+    // From anywhere in it
+    runs_in("a/src", "a/src");
+    // Not from others, which have none
+    runs_in("b", "b");
+    runs_in("b/src", "b/src");
+    runs_in("a/inner", "a/inner");
+    let output = ash("b", &["run", "--", "aid", "env", "X"]);
+    assert!(!output.out.contains("from-a"), "{output:?}");
+    let output = ash("b", &["status"]);
+    let none = "[ash] session=test cwd: the current directory, ";
+    assert!(output.out.starts_with(none), "{}", output.out);
+    let output = ash("b", &["use", "-"]);
+    assert_eq!(output.exit, 125);
+    assert!(output.error.contains("no directory to go back to"));
+
+    // Into another one on purpose, which stays as it is
+    ash("b", &["use", "src"]);
+    ash("a", &["use", "../b"]);
+    runs_in("a", "b");
+    runs_in("b", "b/src");
+    let json = ash("a", &["status", "--json"]).json();
+    assert_eq!(json["data"]["cwd"], dir("b"));
+    let json = ash("b", &["status", "--json"]).json();
+    assert_eq!(json["data"]["cwd"], dir("b/src"));
+
+    // Each goes back to where it was itself.
+    assert_eq!(ash("b", &["use", "-"]).exit, 0);
+    runs_in("b", "b");
+    assert_eq!(ash("a", &["use", "-"]).exit, 0);
+    let output = ash("a", &["run", "aid pwd && aid env X"]);
+    assert_eq!(output.body(), format!("{}\nX=from-a\n", dir("a/src")));
+
+    // Names are there for all.
+    ash("a", &["bind", "web", "../c"]);
+    ash("b", &["use", "@web"]);
+    runs_in("b", "c");
+    runs_in("a", "a/src");
+    ash("b", &["end"]);
+    runs_in("a", "a");
+}
+
+/// Criterion 91: the same command as before, wherever others have gone.
+#[test]
+fn ash_again_goes_by_the_directory_of_its_workspace() {
+    let workspace = workspaces();
+    let ash = |dir: &str, args: &[&str]| call_from(&workspace, dir, &[], args);
+    let check = workspace.path("check");
+    std::fs::copy(env!("CARGO_BIN_EXE_aid"), &check).unwrap();
+    let check = shown(&check);
+    ash("a", &["use", "src", "--env", "X=1"]);
+    ash("a", &["run", "--", &check, "env", "X"]);
+    // Both have chosen the same one, with other variables.
+    ash("b", &["use", "../a/src", "--env", "X=2"]);
+    let output = ash("a", &["again"]);
+    assert!(output.out.contains("\nX=1\n"), "{output:?}");
+    ash("a", &["use", "src", "--env", "X=3"]);
+    let output = ash("a", &["again"]);
+    assert!(output.out.contains("\nX=3\n"), "{output:?}");
+}
+
+/// Criterion 91: without a repository, nothing says whose call it is.
+#[test]
+fn a_directory_chosen_outside_of_any_repository() {
+    let workspace = workspaces();
+    let ash = |dir: &str, args: &[&str]| call_from(&workspace, dir, &[], args);
+    let place = |from: &str| {
+        let output = ash(from, &["run", "--", "aid", "pwd"]);
+        output.body().trim().to_owned()
+    };
+    let dir = |name: &str| shown(&workspace.path(name));
+    // It goes by what was chosen last, wherever that was,
+    ash("a", &["use", "src"]);
+    ash("b", &["use", "src"]);
+    assert_eq!([place("c"), place(".")], [dir("b/src"), dir("b/src")]);
+    // until something is chosen there.
+    ash(".", &["use", "c"]);
+    ash("a", &["use", "."]);
+    assert_eq!([place("c"), place(".")], [dir("c"), dir("c")]);
+
+    // In a repository, it only counts if it is about that one.
+    ash(".", &["end"]);
+    ash(".", &["use", "a/src", "--env", "X=1"]);
+    let output = ash("a", &["run", "aid pwd && aid env X"]);
+    assert_eq!(output.body(), format!("{}\nX=1\n", dir("a/src")));
+    assert_eq!(place("b"), dir("b"));
+    assert_eq!(place("a/inner"), dir("a/inner"));
+}
+
+/// Criterion 91: versions before 0.6.5 share the files of a session with this one.
+#[test]
+fn older_versions_and_this_one_go_by_each_others_directory() {
+    let workspace = workspaces();
+    let ash = |dir: &str, args: &[&str]| call_from(&workspace, dir, &[], args);
+    let place = |from: &str| {
+        let output = ash(from, &["run", "--", "aid", "pwd"]);
+        output.body().trim().to_owned()
+    };
+    let dir = |name: &str| shown(&workspace.path(name));
+    let change = |change: &dyn Fn(&mut Value)| {
+        let mut state = state(&workspace);
+        change(&mut state);
+        std::fs::write(workspace.session().join("session.json"), state.to_string()).unwrap();
+    };
+    ash("a", &["use", "src"]);
+    // They read what was chosen last, and write nothing about from where.
+    let new = state(&workspace);
+    assert_eq!(new["current"]["cwd"], dir("a/src"));
+    assert_eq!(new["previous"]["cwd"], dir("a"));
+    change(&|state| {
+        state.as_object_mut().unwrap().remove("choices").unwrap();
+    });
+    for from in ["a", "b", "c"] {
+        assert_eq!(place(from), dir("a/src"));
+    }
+    assert_eq!(ash("b", &["use", "-"]).exit, 0);
+    assert_eq!(place("b"), dir("a"));
+
+    // One chooses while this one has a directory in `b`.
+    change(&|state| {
+        state["previous"] = state["current"].clone();
+        state["current"] = serde_json::json!({"cwd": dir("c"), "cwd_slot": null});
+    });
+    assert_eq!([place("a"), place("b")], [dir("c"), dir("a")]);
+    assert_eq!(ash("a", &["use", "-"]).exit, 0);
+    assert_eq!(place("a"), dir("a"));
+}
+
+/// Criterion 91
+#[test]
+fn each_workspace_hears_of_its_own_expired_directory() {
+    let workspace = workspaces();
+    let ash = |dir: &str, args: &[&str]| call_from(&workspace, dir, &SHORT, args);
+    let dir = |name: &str| shown(&workspace.path(name));
+    let pwd = ["run", "--", "aid", "pwd"];
+    ash("a", &["use", "src", "--env", "X=secret"]);
+    ash("b", &["use", "src"]);
+    thread::sleep(Duration::from_millis(1200));
+    let refuses = |from: &str, hint: &str| {
+        let output = ash(from, &pwd);
+        assert_eq!(output.exit, 125, "{output:?}");
+        let hint = format!("to go on there: ash use {hint}\n");
+        assert!(output.error.ends_with(&hint), "{}", output.error);
+    };
+    let (a, b) = (dir("a/src"), dir("b/src"));
+    refuses("a", &format!("{a} --env X=VALUE"));
+    refuses("b", &b);
+    let status = ash("b", &["status", "--json"]).json();
+    assert_eq!(status["data"]["expired"]["cwd"], b);
+    // Nothing of the others is shown, and what has none runs where it is.
+    assert!(!status.to_string().contains(&a), "{status}");
+    assert_eq!(ash("a/inner", &pwd).body().trim(), dir("a/inner"));
+    // That one goes on does not make the other go astray.
+    assert_eq!(ash("a", &["use", "src"]).exit, 0);
+    assert_eq!(ash("a", &pwd).body().trim(), a);
+    refuses("b", &b);
+    // An older version would stop at this, although there is a directory again.
+    assert_eq!(state(&workspace)["expired"]["cwd"], Value::Null);
+    assert_eq!(ash("b", &["use", "src"]).exit, 0);
+    assert_eq!(ash("b", &pwd).body().trim(), b);
+    assert_eq!(state(&workspace)["expired"], Value::Null);
+}
+
+/// Criterion 91: two at the same time, again and again.
+#[test]
+fn two_workspaces_choose_at_the_same_time() {
+    let workspace = workspaces();
+    thread::scope(|scope| {
+        for name in ["a", "b"] {
+            let workspace = &workspace;
+            scope.spawn(move || {
+                for at in 0..20 {
+                    let dir = if at % 2 == 0 { "src" } else { "." };
+                    let args = ["use", dir, "--env", &format!("X={name}{at}")];
+                    assert_eq!(call_from(workspace, name, &[], &args).exit, 0);
+                    let args = ["run", "aid pwd && aid env X"];
+                    let output = call_from(workspace, name, &[], &args);
+                    let dir = workspace.path(name).join(dir).canonicalize().unwrap();
+                    let expected = format!("{}\nX={name}{at}\n", shown(&dir));
+                    assert_eq!(output.body(), expected);
+                }
+            });
+        }
+    });
+}
+
 const SHORT: [(&str, &str); 1] = [("ASH_SESSION_TTL", "1s")];
 
 /// Criterion 20

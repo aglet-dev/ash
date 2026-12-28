@@ -348,7 +348,7 @@ pub fn place(job: &Job, state: &State) -> Result<Place, Error> {
                 None => Err(Error::new(ErrorCode::Slot, why("a name that is gone"))),
             }
         }
-        (Origin::Session, _) if state.current.as_ref().is_some_and(is_here) => {
+        (Origin::Session, _) if state.current().is_some_and(is_here) => {
             state.place(place.dir.as_path())
         }
         _ => directory(place.dir.as_path(), Path::new("/")).map(|_| place.clone()),

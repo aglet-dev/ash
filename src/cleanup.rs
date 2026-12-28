@@ -21,7 +21,7 @@ use crate::model::{Error, ErrorCode};
 use crate::process::{self, Identity};
 use crate::protocol::{Left, Status};
 use crate::record::Record;
-use crate::session::{Expired, Session, first_run, private_folder};
+use crate::session::{Session, first_run, private_folder};
 use crate::supervisor::{LAST_WAIT, STOP_GRACE, detached};
 
 /// The hidden command that runs `main`.
@@ -168,21 +168,8 @@ fn replace_with_note(session: &Session, ttl: Option<Duration>) -> Result<bool, E
     };
     let stopped = records(&session.folder, ALL).into_iter().filter(ran);
     let stopped = stopped.map(|record| record.title()).collect();
-    let slots = state.slots.into_iter();
-    let (cwd, env) = match state.current {
-        Some(position) => (Some(position.cwd), position.env),
-        None => Default::default(),
-    };
-    let note = Expired {
-        env: env.names(),
-        env_files: env.paths(),
-        cwd,
-        slots: slots.map(|(name, slot)| (name, slot.dir)).collect(),
-        stopped,
-        ttl_ms: ttl.map_or(state.ttl_ms, |ttl| ttl.as_millis() as u64),
-    };
-    let is_needed = note.cwd.is_some() || !note.slots.is_empty() || !note.stopped.is_empty();
-    session.begin_anew(is_needed.then_some(note))?;
+    let ttl_ms = ttl.map_or(state.ttl_ms, |ttl| ttl.as_millis() as u64);
+    session.begin_anew(state.expire(stopped, ttl_ms))?;
     Ok(true)
 }
 

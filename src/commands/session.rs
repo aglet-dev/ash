@@ -44,21 +44,8 @@ pub fn choose(context: &Context, args: UseArgs) -> Result<Response, Error> {
     let session = context.session()?;
     let position = session.update(|state| {
         let position = find(context, state, &given.into(), env)?;
-        // Until now, commands ran where they were called.
-        let old = state.current.take().or_else(|| {
-            let dir = directory(Path::new(""), &context.current).ok()?;
-            Some(Position {
-                cwd: dir.into(),
-                cwd_slot: None,
-                env: Env::default(),
-            })
-        });
-        // Going to the same directory again does not forget the one before.
-        if let Some(old) = old.filter(|old| old.cwd != position.cwd) {
-            state.previous = Some(old);
-        }
-        state.current = Some(position.clone());
-        state.expired = None;
+        let called_in = directory(Path::new(""), &context.current).ok();
+        state.choose(position.clone(), called_in);
         Ok(position)
     })?;
     let dir = position.cwd.shown().into_owned();
@@ -84,7 +71,7 @@ pub fn choose(context: &Context, args: UseArgs) -> Result<Response, Error> {
 fn find(context: &Context, state: &State, given: &Text, env: Env) -> Result<Position, Error> {
     let text = given.shown();
     if text == "-" {
-        let previous = state.previous.clone().ok_or_else(|| {
+        let previous = state.previous().cloned().ok_or_else(|| {
             let message = "there is no directory to go back to";
             Error::new(ErrorCode::Session, message)
         })?;
@@ -191,7 +178,7 @@ pub fn bind(context: &Context, args: BindArgs) -> Result<Response, Error> {
         }
         // What `ash use` has chosen does not change behind anybody's back.
         let is_chosen = |position: &Position| position.cwd_slot.as_ref() == Some(&name);
-        let note = match old.is_some() && state.current.as_ref().is_some_and(is_chosen) {
+        let note = match old.is_some() && state.current().is_some_and(is_chosen) {
             true => format!(
                 "[ash] the session stays as it was; to go on with the new one: {}\n",
                 ash(&format!("use @{name}"))
@@ -353,7 +340,7 @@ pub fn status(context: &Context) -> Result<Response, Error> {
         runs: runs(new).map(run_data).collect(),
         ended_runs: ended.len(),
         session: session.id,
-        expired: state.expired,
+        expired: state.expired(),
     };
     Ok(context.respond("status", data, text))
 }
@@ -419,7 +406,7 @@ fn status_text(
     max: usize,
 ) -> String {
     let mut text = format!("[ash] session={}", session.id);
-    text += &match (&state.expired, &state.current) {
+    text += &match (&state.expired(), state.current()) {
         (Some(expired), None) => match &expired.cwd {
             Some(cwd) => format!(" expired\n{}\n", state.explain(expired, cwd)),
             None => " expired\n".to_owned(),
